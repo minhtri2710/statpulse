@@ -18,14 +18,18 @@ import { useProcessList } from "./features/processes/useProcessList";
 import { usePortList } from "./features/ports/usePortList";
 import { useSystemTools } from "./features/system/useSystemTools";
 import { IslandAlertStrip } from "./features/island/IslandAlertStrip";
+import { IslandApprovalStrip } from "./features/island/IslandApprovalStrip";
 import { IslandNotchRow } from "./features/island/IslandNotchRow";
 import { useIslandAlert } from "./features/island/useIslandAlert";
 import {
+  AgentHookStatus,
   AlertPreferences,
   ApplicationPreferenceChange,
   ApplicationPreferences,
   AutoThermalTriggers,
   AwakeStatus,
+  ChargeControlState,
+  ChargeLimitPreferences,
   DevicesSnapshot,
   HardwareTelemetrySnapshot,
   KeepAwakeRules,
@@ -103,6 +107,10 @@ function App() {
   const [memHistory, setMemHistory] = useState<number[]>([]);
   const [devices, setDevices] = useState<DevicesSnapshot | null>(null);
   const [loadingDevices, setLoadingDevices] = useState(false);
+  const [chargeControl, setChargeControl] = useState<ChargeControlState | null>(null);
+  const [powerMode, setPowerMode] = useState<string>("auto");
+  const [agentHookStatus, setAgentHookStatus] = useState<AgentHookStatus | null>(null);
+  const [installingHooks, setInstallingHooks] = useState(false);
   const [showHealthReport, setShowHealthReport] = useState(false);
 
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -153,7 +161,9 @@ function App() {
     setHistoryWindow,
     recordSnapshot,
     recordedCount,
+    sessionComparison,
     toggleRecording,
+    exportHistory,
     sessionExportMsg,
   } = useTelemetryHistory(extras?.memory.used_gb ?? null, isCollapsedPill);
 
@@ -279,8 +289,14 @@ function App() {
     devicesInFlightRef.current = true;
     setLoadingDevices(true);
     try {
-      const snap = await invoke<DevicesSnapshot>("fetch_devices_snapshot");
+      const [snap, chargeRes, powerRes] = await Promise.all([
+        invoke<DevicesSnapshot>("fetch_devices_snapshot"),
+        invoke<ChargeControlState>("fetch_charge_control_status").catch(() => null),
+        invoke<string>("fetch_macos_power_mode").catch(() => null),
+      ]);
       setDevices(snap);
+      if (chargeRes) setChargeControl(chargeRes);
+      if (powerRes) setPowerMode(powerRes);
     } catch (error) {
       console.error("Devices fetch failed:", error);
     } finally {
@@ -396,6 +412,14 @@ function App() {
         }
       },
     );
+    invoke<AgentHookStatus>("fetch_agent_hook_status")
+      .then((status) => {
+        if (!cancelled) setAgentHookStatus(status);
+      })
+      .catch(() => {});
+    const unlistenHooks = listen<AgentHookStatus>("agent-hooks-updated", (event) => {
+      if (!cancelled) setAgentHookStatus(event.payload);
+    });
 
     const onFocusOrVisible = () => {
       if (document.hidden) return;
@@ -452,6 +476,7 @@ function App() {
       unlistenIslandHideReq.then((unlisten) => unlisten()).catch(() => {});
       unlistenNavigateTab.then((unlisten) => unlisten()).catch(() => {});
       unlistenAudioSync.then((unlisten) => unlisten()).catch(() => {});
+      unlistenHooks.then((unlisten) => unlisten()).catch(() => {});
       window.clearInterval(extrasInterval);
       window.clearInterval(devicesInterval);
     };
@@ -661,6 +686,76 @@ function App() {
       setExtras((prev) => (prev ? { ...prev, audio: updated } : prev));
     } catch (err) {
       flashShellFeedback({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleSetAppAudioVolume = async (
+    pid: number,
+    objectId: number,
+    volume: number,
+    muted: boolean,
+  ) => {
+    try {
+      const updated = await invoke<SystemExtrasSnapshot["audio"]>("set_app_audio_volume", {
+        pid,
+        objectId,
+        volume,
+        muted,
+      });
+      setExtras((prev) => (prev ? { ...prev, audio: updated } : prev));
+    } catch (err) {
+      flashShellFeedback({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleTriggerChargeTopUp = async (enabled: boolean) => {
+    try {
+      const next = await invoke<ChargeControlState>("trigger_charge_top_up", { enabled });
+      setChargeControl(next);
+      flashShellFeedback({
+        kind: "ok",
+        text: enabled ? "Battery Top Up to 100% enabled for this charge." : "Charge Limit resumed.",
+      });
+    } catch (err) {
+      flashShellFeedback({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleSetPowerMode = async (mode: "low" | "auto" | "high") => {
+    try {
+      const actual = await invoke<string>("set_macos_power_mode", { mode });
+      setPowerMode(actual);
+      setChargeControl((prev) => (prev ? { ...prev, power_mode: actual } : prev));
+      flashShellFeedback({ kind: "ok", text: `macOS Power Mode set to ${actual.toUpperCase()}.` });
+    } catch (err) {
+      flashShellFeedback({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleResolveApproval = async (id: string, decision: "allow" | "deny" | "defer") => {
+    try {
+      const status = await invoke<AgentHookStatus>("resolve_agent_approval", { id, decision });
+      setAgentHookStatus(status);
+    } catch (err) {
+      flashShellFeedback({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleInstallClaudeHooks = async (enable: boolean) => {
+    setInstallingHooks(true);
+    try {
+      const status = await invoke<AgentHookStatus>("install_claude_hooks", { enable });
+      setAgentHookStatus(status);
+      flashShellFeedback({
+        kind: "ok",
+        text: enable
+          ? "Installed Claude Code live hooks (~/.claude/settings.json)."
+          : "Removed StatPulse hooks from ~/.claude/settings.json.",
+      });
+    } catch (err) {
+      flashShellFeedback({ kind: "err", text: String(err) });
+    } finally {
+      setInstallingHooks(false);
     }
   };
 
@@ -929,7 +1024,11 @@ function App() {
                 islandCollapsing
                   ? "di-frame--collapsing"
                   : islandCollapsed
-                    ? `di-frame--pill${islandAlert ? " di-frame--alert" : ""}`
+                    ? `di-frame--pill${
+                        (agentHookStatus?.pending_approvals.length ?? 0) > 0 || islandAlert
+                          ? " di-frame--alert"
+                          : ""
+                      }`
                     : "di-frame--expanded"
               }`
             : "pp-main"
@@ -982,18 +1081,26 @@ function App() {
                 }
               />
 
-              {!islandCollapsing && islandAlert && (
-                <IslandAlertStrip
-                  alert={islandAlert}
-                  onClick={() => {
-                    const targetTab = islandAlert.tab;
-                    clearIslandAlert();
-                    if (targetTab) setActiveTab(targetTab);
-                    if (islandCollapsed) {
-                      void handleToggleIslandCollapsed(false);
-                    }
-                  }}
+              {!islandCollapsing && (agentHookStatus?.pending_approvals.length ?? 0) > 0 ? (
+                <IslandApprovalStrip
+                  request={agentHookStatus!.pending_approvals[0]!}
+                  onResolve={handleResolveApproval}
                 />
+              ) : (
+                !islandCollapsing &&
+                islandAlert && (
+                  <IslandAlertStrip
+                    alert={islandAlert}
+                    onClick={() => {
+                      const targetTab = islandAlert.tab;
+                      clearIslandAlert();
+                      if (targetTab) setActiveTab(targetTab);
+                      if (islandCollapsed) {
+                        void handleToggleIslandCollapsed(false);
+                      }
+                    }}
+                  />
+                )
               )}
 
               {!islandCollapsed && (
@@ -1136,11 +1243,13 @@ function App() {
               netHistory={netHistory}
               memHistory={memHistory}
               recordedCount={recordedCount}
+              sessionComparison={sessionComparison}
               sessionExportMsg={sessionExportMsg}
               showHealthReport={showHealthReport}
               setShowHealthReport={setShowHealthReport}
               setHistoryWindow={setHistoryWindow}
               handleToggleRecording={toggleRecording}
+              handleExportHistory={exportHistory}
               setActiveTab={setActiveTab}
               handleSelectPolicyMode={handleSelectPolicyMode}
               handleTerminateProcess={terminateProcess}
@@ -1204,6 +1313,12 @@ function App() {
               handleRunDiskBenchmark={systemTools.runDiskBenchmark}
               showLaunchAgents={systemTools.showLaunchAgents}
               setShowLaunchAgents={systemTools.setShowLaunchAgents}
+              thinningSnapshots={systemTools.thinningSnapshots}
+              handleThinSnapshots={systemTools.thinSnapshots}
+              togglingAgentPath={systemTools.togglingAgentPath}
+              handleToggleLaunchAgent={systemTools.toggleLaunchAgent}
+              copiedBrewCmd={systemTools.copiedBrewCmd}
+              handleCopyBrewUpgrade={systemTools.copyBrewUpgrade}
               handleRevealInFinder={handleRevealInFinder}
               batteryHealthPercent={devices?.battery_health.health_percent ?? null}
             />
@@ -1249,6 +1364,16 @@ function App() {
               onUpdateAlerts={(next: AlertPreferences) =>
                 handleUpdatePreferences({ type: "set_alerts", value: next })
               }
+              chargeLimit={preferences.charge_limit}
+              onUpdateChargeLimit={(next: ChargeLimitPreferences) =>
+                handleUpdatePreferences({ type: "set_charge_limit", value: next })
+              }
+              chargeControl={chargeControl}
+              onTriggerTopUp={handleTriggerChargeTopUp}
+              powerMode={powerMode}
+              onSetPowerMode={handleSetPowerMode}
+              fanActuationStatus={fanActuationStatus}
+              onEnableHelper={handleEnableHelper}
               loadingDevices={loadingDevices}
               refreshDevices={refreshDevices}
             />
@@ -1258,8 +1383,13 @@ function App() {
             <VolumeView
               extras={extras}
               micMuteShortcutLabel={micShortcutLabel}
+              autoDuckMedia={preferences.auto_duck_media_on_call}
+              onToggleAutoDuck={(next: boolean) =>
+                handleUpdatePreferences({ type: "set_auto_duck_media_on_call", value: next })
+              }
               handleUpdateAudio={handleUpdateAudio}
               handleSetAudioDevice={handleSetAudioDevice}
+              handleSetAppAudioVolume={handleSetAppAudioVolume}
               handleToggleMicMute={handleToggleMicMute}
               handleMediaControl={handleMediaControl}
             />
@@ -1297,6 +1427,11 @@ function App() {
               setActiveTab={setActiveTab}
               handleTerminateProcess={terminateProcess}
               handleOpenInEditor={handleOpenInEditor}
+              handleRevealInFinder={handleRevealInFinder}
+              agentHookStatus={agentHookStatus}
+              onResolveApproval={handleResolveApproval}
+              onInstallClaudeHooks={handleInstallClaudeHooks}
+              installingHooks={installingHooks}
             />
           )}
 
@@ -1460,6 +1595,11 @@ function App() {
         onCancelDustBlast={handleCancelDustBlast}
         onRunDiskBenchmark={systemTools.runDiskBenchmark}
         onToggleIslandCollapsed={handleToggleIslandCollapsed}
+        onTriggerChargeTopUp={() => handleTriggerChargeTopUp(true)}
+        onThinSnapshots={systemTools.thinSnapshots}
+        onSetPowerMode={handleSetPowerMode}
+        onInstallClaudeHooks={() => handleInstallClaudeHooks(true)}
+        onExportTelemetryMd={() => exportHistory("md")}
       />
       </Suspense>
       )}

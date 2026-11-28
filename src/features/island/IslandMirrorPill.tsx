@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AgentHookStatus,
   ApplicationPreferences,
   AwakeStatus,
   HardwareTelemetrySnapshot,
@@ -11,6 +12,7 @@ import { DEFAULT_PREFERENCES } from "../preferences/defaults";
 import { unwrapTelemetry } from "../thermals/display";
 import { computeIslandDotTone } from "./dotTone";
 import { IslandAlertStrip } from "./IslandAlertStrip";
+import { IslandApprovalStrip } from "./IslandApprovalStrip";
 import { IslandNotchRow } from "./IslandNotchRow";
 import type { IslandDisplayContext } from "./types";
 import { useIslandAlert } from "./useIslandAlert";
@@ -26,6 +28,7 @@ export function IslandMirrorPill() {
   const [awakeStatus, setAwakeStatus] = useState<AwakeStatus | null>(null);
   const [dustBlastSecs, setDustBlastSecs] = useState<number>(0);
   const [preferences, setPreferences] = useState<ApplicationPreferences>(DEFAULT_PREFERENCES);
+  const [agentHookStatus, setAgentHookStatus] = useState<AgentHookStatus | null>(null);
   const { islandAlert, clearAlert } = useIslandAlert();
 
   useEffect(() => {
@@ -33,6 +36,11 @@ export function IslandMirrorPill() {
     invoke<HardwareTelemetrySnapshot>("fetch_telemetry")
       .then((snap) => {
         if (!cancelled) setTelemetry(snap);
+      })
+      .catch(() => {});
+    invoke<AgentHookStatus>("fetch_agent_hook_status")
+      .then((status) => {
+        if (!cancelled) setAgentHookStatus(status);
       })
       .catch(() => {});
     invoke<SystemExtrasSnapshot>("fetch_pill_extras")
@@ -70,6 +78,9 @@ export function IslandMirrorPill() {
       if (cancelled || e.payload.display_index !== displayIndex) return;
       setHasNotch(e.payload.has_notch);
     });
+    const unlistenHooks = listen<AgentHookStatus>("agent-hooks-updated", (e) => {
+      if (!cancelled) setAgentHookStatus(e.payload);
+    });
 
     return () => {
       cancelled = true;
@@ -79,6 +90,7 @@ export function IslandMirrorPill() {
       unlistenAwake.then((u) => u()).catch(() => {});
       unlistenBlast.then((u) => u()).catch(() => {});
       unlistenCtx.then((u) => u()).catch(() => {});
+      unlistenHooks.then((u) => u()).catch(() => {});
     };
   }, [displayIndex]);
 
@@ -103,6 +115,20 @@ export function IslandMirrorPill() {
     void invoke("expand_island_on_display", { displayIndex }).catch(() => {});
   }, [clearAlert, displayIndex]);
 
+  const pendingApproval = agentHookStatus?.pending_approvals[0] ?? null;
+  const handleResolveApproval = useCallback(
+    async (id: string, decision: "allow" | "deny" | "defer") => {
+      try {
+        setAgentHookStatus(
+          await invoke<AgentHookStatus>("resolve_agent_approval", { id, decision }),
+        );
+      } catch {
+        // The main island surfaces the error; a mirror stays silent.
+      }
+    },
+    [],
+  );
+
   return (
     <div
       data-look={preferences.popover_look}
@@ -112,7 +138,7 @@ export function IslandMirrorPill() {
     >
       <div
         data-has-notch={hasNotch ? "true" : "false"}
-        className={`di-frame di-frame--pill${islandAlert ? " di-frame--alert" : ""}`}
+        className={`di-frame di-frame--pill${islandAlert || pendingApproval ? " di-frame--alert" : ""}`}
       >
         <div className="di-body">
           <IslandNotchRow
@@ -133,7 +159,11 @@ export function IslandMirrorPill() {
             onClick={handleOpenPanelHere}
           />
 
-          {islandAlert && <IslandAlertStrip alert={islandAlert} onClick={handleOpenPanelHere} />}
+          {pendingApproval ? (
+            <IslandApprovalStrip request={pendingApproval} onResolve={handleResolveApproval} />
+          ) : (
+            islandAlert && <IslandAlertStrip alert={islandAlert} onClick={handleOpenPanelHere} />
+          )}
         </div>
       </div>
     </div>

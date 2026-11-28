@@ -2,7 +2,7 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "statpulse",
   "title": "StatPulse",
-  "description": "Control macOS fans, inspect hardware thermals, manage listening TCP ports, toggle Keep Awake, and mute your microphone via StatPulse.",
+  "description": "Control macOS fans, inspect hardware thermals, manage listening TCP ports, toggle Keep Awake, limit battery charging, switch power modes, and mute your microphone via StatPulse.",
   "icon": "icon.png",
   "author": "minhtri2710",
   "categories": ["System", "Developer Tools", "Productivity"],
@@ -43,6 +43,18 @@
       "title": "Toggle Microphone Mute",
       "description": "Instantly mute or unmute the default macOS input microphone",
       "mode": "no-view"
+    },
+    {
+      "name": "charge-topup",
+      "title": "Charge Top Up to 100%",
+      "description": "Lift the StatPulse battery charge limit once and charge to 100%",
+      "mode": "no-view"
+    },
+    {
+      "name": "power-mode",
+      "title": "Set macOS Power Mode",
+      "description": "Switch between Low Power, Automatic, and High Power mode via StatPulse",
+      "mode": "view"
     },
     {
       "name": "cleanup-orphans",

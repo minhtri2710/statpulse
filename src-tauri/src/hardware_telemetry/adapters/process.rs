@@ -1,15 +1,17 @@
 use crate::hardware_telemetry::contract::{Availability, ProcessReading};
 use crate::proc_info::{canonical_process_name, round1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(3);
-const MAX_TOP_PROCESSES: usize = 8;
+const MAX_TOP_PROCESSES: usize = 24;
 
 type ProcessCacheEntry = Option<(Instant, Availability<Vec<ProcessReading>>)>;
+type RusagePrevMap = HashMap<u32, (Instant, u64, u64)>;
 
 static PROCESS_CACHE: OnceLock<Mutex<ProcessCacheEntry>> = OnceLock::new();
+static RUSAGE_PREV: OnceLock<Mutex<RusagePrevMap>> = OnceLock::new();
 
 pub struct ProcessAdapter;
 
@@ -47,9 +49,12 @@ impl ProcessAdapter {
 
 fn read_ps_top_processes() -> Availability<Vec<ProcessReading>> {
     match crate::proc_info::shared_ps_snapshot() {
-        Some(raw) => Availability::Available {
-            value: aggregate_ps_output(&normalize_shared_ps(&raw), MAX_TOP_PROCESSES),
-        },
+        Some(raw) => {
+            let norm = normalize_shared_ps(&raw);
+            let mut readings = aggregate_ps_output_multi(&norm, MAX_TOP_PROCESSES);
+            enrich_processes_with_rusage(&norm, &mut readings);
+            Availability::Available { value: readings }
+        }
         None => Availability::Unavailable {
             reason: "Failed to inspect processes with ps".into(),
         },
@@ -128,9 +133,10 @@ struct AppAccumulator {
     paused_count: u32,
     best_cpu_for_pid: f64,
     primary_pid: u32,
+    pids: Vec<u32>,
 }
 
-pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
+fn collect_grouped_apps(raw: &str) -> BTreeMap<String, AppAccumulator> {
     let mut grouped: BTreeMap<String, AppAccumulator> = BTreeMap::new();
 
     for line in raw.lines() {
@@ -151,11 +157,21 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
         if is_paused {
             entry.paused_count = entry.paused_count.saturating_add(1);
         }
-        if pid > 0 && pcpu >= entry.best_cpu_for_pid {
-            entry.best_cpu_for_pid = pcpu;
-            entry.primary_pid = pid;
+        if pid > 0 {
+            entry.pids.push(pid);
+            if pcpu >= entry.best_cpu_for_pid {
+                entry.best_cpu_for_pid = pcpu;
+                entry.primary_pid = pid;
+            }
         }
     }
+
+    grouped
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
+    let grouped = collect_grouped_apps(raw);
 
     let mut readings: Vec<ProcessReading> = grouped
         .into_iter()
@@ -173,6 +189,9 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
                 process_count: acc.process_count,
                 primary_pid: acc.primary_pid,
                 is_paused,
+                energy_mw: None,
+                disk_io_bps: 0.0,
+                phys_footprint_mb: None,
             })
         })
         .collect();
@@ -186,6 +205,168 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
     });
     readings.truncate(max_items);
     readings
+}
+
+/// Keeps the deduplicated union of top CPU and top RAM consumers (so memory-heavy
+/// idle processes like Docker/Ollama/Chrome never disappear under MEM sorting).
+pub fn aggregate_ps_output_multi(raw: &str, max_items: usize) -> Vec<ProcessReading> {
+    let grouped = collect_grouped_apps(raw);
+
+    let mut all: Vec<ProcessReading> = grouped
+        .into_iter()
+        .filter_map(|(name, acc)| {
+            let cpu_percent = round1(acc.cpu_sum);
+            let memory_mb = round1(acc.rss_kb_sum as f64 / 1024.0);
+            let is_paused = acc.paused_count > 0 && acc.paused_count == acc.process_count;
+            if cpu_percent < 0.1 && memory_mb < 32.0 && !is_paused {
+                return None;
+            }
+            Some(ProcessReading {
+                name,
+                cpu_percent,
+                memory_mb,
+                process_count: acc.process_count,
+                primary_pid: acc.primary_pid,
+                is_paused,
+                energy_mw: None,
+                disk_io_bps: 0.0,
+                phys_footprint_mb: None,
+            })
+        })
+        .collect();
+
+    all.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| b.memory_mb.total_cmp(&a.memory_mb))
+    });
+    let mut picked: Vec<ProcessReading> = Vec::with_capacity(max_items);
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in all.iter().take(12) {
+        if seen.insert(item.name.clone()) {
+            picked.push(item.clone());
+        }
+    }
+
+    all.sort_by(|a, b| {
+        b.memory_mb
+            .total_cmp(&a.memory_mb)
+            .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+    });
+    for item in all.iter().take(12) {
+        if picked.len() >= max_items {
+            break;
+        }
+        if seen.insert(item.name.clone()) {
+            picked.push(item.clone());
+        }
+    }
+
+    for item in all {
+        if picked.len() >= max_items {
+            break;
+        }
+        if seen.insert(item.name.clone()) {
+            picked.push(item);
+        }
+    }
+
+    picked.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| b.memory_mb.total_cmp(&a.memory_mb))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    picked
+}
+
+pub(crate) fn compute_rusage_deltas(
+    prev_map: &mut RusagePrevMap,
+    samples: &[(u32, u64, u64)],
+    now: Instant,
+) -> HashMap<u32, (Option<f64>, f64)> {
+    let active: HashSet<u32> = samples.iter().map(|(pid, _, _)| *pid).collect();
+    prev_map.retain(|pid, _| active.contains(pid));
+    let mut out = HashMap::new();
+    for &(pid, energy_nj, disk_bytes) in samples {
+        if let Some(&(prev_ts, prev_e, prev_d)) = prev_map.get(&pid) {
+            let dt = now.duration_since(prev_ts).as_secs_f64();
+            if dt >= 0.2 {
+                let mw = round1((energy_nj.saturating_sub(prev_e) as f64 / 1_000_000.0) / dt);
+                let disk_bps = (disk_bytes.saturating_sub(prev_d) as f64 / dt).round();
+                out.insert(pid, (Some(mw), disk_bps));
+            }
+        }
+        prev_map.insert(pid, (now, energy_nj, disk_bytes));
+    }
+    out
+}
+
+fn enrich_processes_with_rusage(norm_ps: &str, readings: &mut [ProcessReading]) {
+    if readings.is_empty() {
+        return;
+    }
+    let grouped = collect_grouped_apps(norm_ps);
+    let mut rusage_samples: Vec<(u32, u64, u64)> = Vec::new();
+    let mut rusage_by_pid: HashMap<u32, crate::macos_bridge::NativeProcRusage> = HashMap::new();
+
+    for reading in readings.iter() {
+        if let Some(acc) = grouped.get(&reading.name) {
+            for &pid in acc.pids.iter().take(12) {
+                if let Some(ru) = crate::macos_bridge::read_proc_rusage(pid) {
+                    rusage_samples.push((
+                        pid,
+                        ru.billed_energy_nj,
+                        ru.disk_read_bytes.saturating_add(ru.disk_write_bytes),
+                    ));
+                    rusage_by_pid.insert(pid, ru);
+                }
+            }
+        }
+    }
+
+    let deltas = {
+        let lock = RUSAGE_PREV.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        compute_rusage_deltas(&mut guard, &rusage_samples, Instant::now())
+    };
+
+    for reading in readings.iter_mut() {
+        let Some(acc) = grouped.get(&reading.name) else {
+            continue;
+        };
+        let mut footprint_bytes = 0_u64;
+        let mut has_footprint = false;
+        let mut energy_sum = 0.0_f64;
+        let mut has_energy = false;
+        let mut disk_sum = 0.0_f64;
+
+        for &pid in acc.pids.iter().take(12) {
+            if let Some(ru) = rusage_by_pid.get(&pid) {
+                if ru.phys_footprint_bytes > 0 {
+                    footprint_bytes = footprint_bytes.saturating_add(ru.phys_footprint_bytes);
+                    has_footprint = true;
+                }
+            }
+            if let Some(&(mw_opt, disk_bps)) = deltas.get(&pid) {
+                if let Some(mw) = mw_opt {
+                    energy_sum += mw;
+                    has_energy = true;
+                }
+                disk_sum += disk_bps;
+            }
+        }
+
+        if has_footprint {
+            let mb = round1(footprint_bytes as f64 / (1024.0 * 1024.0));
+            reading.phys_footprint_mb = Some(mb);
+            reading.memory_mb = mb;
+        }
+        if has_energy {
+            reading.energy_mw = Some(round1(energy_sum));
+        }
+        reading.disk_io_bps = disk_sum.round();
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +410,9 @@ mod tests {
                 process_count: 2,
                 primary_pid: 1002,
                 is_paused: false,
+                energy_mw: None,
+                disk_io_bps: 0.0,
+                phys_footprint_mb: None,
             }
         );
         assert_eq!(
@@ -240,6 +424,9 @@ mod tests {
                 process_count: 1,
                 primary_pid: 2001,
                 is_paused: false,
+                energy_mw: None,
+                disk_io_bps: 0.0,
+                phys_footprint_mb: None,
             }
         );
     }
@@ -272,5 +459,28 @@ mod tests {
         assert!(safari.is_paused);
         let node = top.iter().find(|p| p.name == "node").unwrap();
         assert!(!node.is_paused);
+    }
+
+    #[test]
+    fn retains_zero_cpu_memory_hog_and_computes_rusage_deltas() {
+        let mut lines = String::new();
+        for i in 0..14 {
+            let pid = 100 + i;
+            let cpu = 20.0 - f64::from(i);
+            lines.push_str(&format!("{pid} S {cpu:.1} 10240 /usr/bin/app{i}\n"));
+        }
+        // Heavy idle RAM process (8 GB RSS, 0.0% CPU)
+        lines.push_str("999 S 0.0 8388608 /Applications/Ollama.app/Contents/MacOS/Ollama\n");
+        let list = aggregate_ps_output_multi(&lines, 24);
+        assert!(list.iter().any(|p| p.name == "Ollama"));
+
+        let mut prev = HashMap::new();
+        let t0 = Instant::now();
+        assert!(compute_rusage_deltas(&mut prev, &[(999, 1_000_000_000, 4096)], t0).is_empty());
+        let t1 = t0 + Duration::from_secs(2);
+        let deltas = compute_rusage_deltas(&mut prev, &[(999, 3_000_000_000, 4096 + 20480)], t1);
+        let (mw, disk) = deltas.get(&999).copied().unwrap();
+        assert_eq!(mw, Some(1000.0)); // 2000 mJ over 2s = 1000 mW
+        assert_eq!(disk, 10240.0); // 20480 bytes over 2s = 10240 B/s
     }
 }

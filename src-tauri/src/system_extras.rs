@@ -9,36 +9,41 @@ mod storage;
 
 use crate::ports;
 use crate::proc_info::{cmd_stdout, round1};
-use developer_tools::{AiTokenUsageSummary, LaunchAgentItem, OrphanedProcessItem};
+use developer_tools::{AiTokenUsageSummary, GitWorktreeItem, OrphanedProcessItem};
 use devices::SiliconPowerBreakdown;
 use network::{NetworkSnapshot, TailscaleStatus, WifiDiagnostics};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use storage::{count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics, SsdHealthMetrics};
+use storage::{
+    count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics, HomebrewOutdatedInfo,
+    SsdHealthMetrics,
+};
 use ts_rs::TS;
 
 pub use audio::{
-    control_media_playback, is_camera_or_mic_active, list_audio_devices, set_audio_device,
-    set_audio_volume, toggle_mic_mute, AudioSnapshot, NowPlayingItem,
+    control_media_playback, is_camera_or_mic_active, list_audio_devices, set_app_audio_volume,
+    set_audio_device, set_audio_volume, sync_auto_ducking, toggle_mic_mute, AudioSnapshot,
+    NowPlayingItem,
 };
 pub use developer_tools::{
-    ai_agent_active, cached_containers_snapshot, cleanup_orphaned_dev_servers, collect_containers,
-    control_container, detect_ai_agents_fast, inspect_process_details, list_user_scripts,
-    open_in_editor, parse_container_port_map, reveal_in_finder, run_maintenance_action,
-    run_quick_switch, run_user_script, set_process_paused, terminate_user_process,
-    unload_ollama_model, AgentSessionItem, ContainerItem, OllamaModelItem, ProcessInspection,
-    QuickSwitchState, UserScriptCommand,
+    ai_agent_active, benchmark_local_llm, cached_containers_snapshot, cleanup_orphaned_dev_servers,
+    collect_containers, control_container, detect_ai_agents_fast, fetch_container_logs,
+    inspect_process_details, list_user_scripts, open_in_editor, parse_container_port_map,
+    reveal_in_finder, run_maintenance_action, run_quick_switch, run_user_script,
+    set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
+    unload_ollama_model, AgentSessionItem, ContainerItem, LaunchAgentItem, LlmBenchmarkResult,
+    OllamaModelItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
 };
-pub use devices::{collect_devices_snapshot, DevicesSnapshot};
+pub use devices::{collect_devices_snapshot, read_macos_power_mode, DevicesSnapshot};
 pub use network::{
     list_app_connections, probe_localhost_ports, run_network_quality, AppConnectionItem,
     PortHttpProbe, SpeedTestResult,
 };
 pub use storage::{
     clean_rebuildable_cache, clean_stale_rebuildable_caches, run_nvme_benchmark,
-    set_workspace_roots, DiskBenchmarkResult, RebuildableCacheItem,
+    set_workspace_roots, thin_apfs_snapshots, DiskBenchmarkResult, RebuildableCacheItem,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
@@ -92,6 +97,10 @@ pub struct SystemExtrasSnapshot {
     pub quick_switches: QuickSwitchState,
     #[serde(default)]
     pub ai_token_usage: AiTokenUsageSummary,
+    #[serde(default)]
+    pub homebrew_outdated: HomebrewOutdatedInfo,
+    #[serde(default)]
+    pub worktrees: Vec<GitWorktreeItem>,
 }
 
 static MEMSIZE_BYTES_CACHE: OnceLock<u64> = OnceLock::new();
@@ -378,6 +387,15 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
             .map(|guard| guard.value.clone())
             .unwrap_or_default()
     }
+
+    pub(super) fn invalidate(&'static self) {
+        if let Some(lock) = self.cell.get() {
+            if let Ok(mut guard) = lock.lock() {
+                guard.updated_at = None;
+                guard.in_flight = false;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -531,6 +549,8 @@ fn default_extras_snapshot(memsize_bytes: u64) -> SystemExtrasSnapshot {
             now_playing: None,
             output_devices: Vec::new(),
             input_devices: Vec::new(),
+            app_sessions: Vec::new(),
+            mixer_supported: false,
         },
         orphaned_servers: Vec::new(),
         thermal_pressure: "nominal".into(),
@@ -546,6 +566,8 @@ fn default_extras_snapshot(memsize_bytes: u64) -> SystemExtrasSnapshot {
         launch_agents: Vec::new(),
         quick_switches: QuickSwitchState::default(),
         ai_token_usage: AiTokenUsageSummary::default(),
+        homebrew_outdated: HomebrewOutdatedInfo::default(),
+        worktrees: Vec::new(),
     }
 }
 
@@ -702,7 +724,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
     // fanning them out bounds the cold path by the slowest probe. In GUI mode
     // each SWR check returns immediately without blocking.
     let (
-        (caches, ssd_health, apfs_snapshots_count),
+        (caches, ssd_health, apfs_snapshots_count, homebrew_outdated),
         (agents, orphaned_servers, audio),
         network,
         (silicon_power, thermal_pressure),
@@ -715,6 +737,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
                     storage::scan_rebuildable_caches(),
                     storage::collect_ssd_health(),
                     count_apfs_snapshots(),
+                    storage::collect_homebrew_outdated(),
                 )
             });
             let procs_h = s.spawn(|| {
@@ -753,6 +776,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
             storage::scan_rebuildable_caches(),
             storage::collect_ssd_health(),
             count_apfs_snapshots(),
+            storage::collect_homebrew_outdated(),
         );
         let procs_res = (
             developer_tools::detect_ai_agents(&ps_raw, &listening_ports),
@@ -780,6 +804,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         )
     };
     disk.apfs_snapshots_count = apfs_snapshots_count;
+    let worktrees = developer_tools::collect_git_worktrees(&agents);
     PILL_PROC_CACHE.store((self_cost.clone(), agents.clone()));
 
     SystemExtrasSnapshot {
@@ -799,6 +824,8 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         launch_agents,
         quick_switches,
         ai_token_usage,
+        homebrew_outdated,
+        worktrees,
     }
 }
 

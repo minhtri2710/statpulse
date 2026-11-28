@@ -53,6 +53,12 @@ interface SystemViewProps {
   handleRunDiskBenchmark: () => Promise<void>;
   showLaunchAgents: boolean;
   setShowLaunchAgents: (next: boolean | ((v: boolean) => boolean)) => void;
+  thinningSnapshots?: boolean;
+  handleThinSnapshots?: () => Promise<void>;
+  togglingAgentPath?: string | null;
+  handleToggleLaunchAgent?: (plistPath: string, enable: boolean) => Promise<void>;
+  copiedBrewCmd?: boolean | null;
+  handleCopyBrewUpgrade?: () => Promise<void>;
   handleRevealInFinder: (path: string) => Promise<void>;
   batteryHealthPercent?: number | null;
 }
@@ -85,6 +91,12 @@ export const SystemView = ({
   handleRunDiskBenchmark,
   showLaunchAgents,
   setShowLaunchAgents,
+  thinningSnapshots = false,
+  handleThinSnapshots,
+  togglingAgentPath = null,
+  handleToggleLaunchAgent,
+  copiedBrewCmd = false,
+  handleCopyBrewUpgrade,
   handleRevealInFinder,
   batteryHealthPercent = null,
 }: SystemViewProps) => {
@@ -323,8 +335,41 @@ export const SystemView = ({
                           ? ` · ${extras.disk.apfs_snapshots_count} APFS snaps`
                           : ""}
                       </em>
+                      {extras.disk.apfs_snapshots_count > 0 && handleThinSnapshots && (
+                        <button
+                          type="button"
+                          disabled={thinningSnapshots}
+                          onClick={() => void handleThinSnapshots()}
+                          className="pp-btn text-[9px] py-0.5 px-1.5 disabled:opacity-40"
+                          title="Thin local Time Machine APFS snapshots"
+                        >
+                          {thinningSnapshots ? "Thinning..." : "Thin Snaps"}
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {extras.homebrew_outdated && extras.homebrew_outdated.count > 0 && (
+                    <div className="pp-kv text-[9.5px] px-2 py-1 rounded bg-amber-500/10 border border-amber-500/20">
+                      <span className="truncate text-amber-200">
+                        🍺 {extras.homebrew_outdated.count} outdated Homebrew pkg
+                        {extras.homebrew_outdated.count === 1 ? "" : "s"}:{" "}
+                        <span className="font-mono text-[var(--sec)]">
+                          {extras.homebrew_outdated.packages.slice(0, 4).join(", ")}
+                          {extras.homebrew_outdated.count > 4 ? "…" : ""}
+                        </span>
+                      </span>
+                      {handleCopyBrewUpgrade && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBrewUpgrade()}
+                          className="pp-btn shrink-0"
+                        >
+                          {copiedBrewCmd ? "Copied!" : "brew upgrade"}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {cacheMsg && (
                     <div className="text-[10px] font-mono text-[var(--good)]">{cacheMsg}</div>
@@ -516,7 +561,7 @@ export const SystemView = ({
                       </div>
                     ) : (
                       <div className="text-[10px] text-[var(--sec)]">
-                        Measures cached sequential NVMe write &amp; read throughput in temp storage.
+                        Measures uncached (F_NOCACHE) sequential NVMe write &amp; read throughput in temp storage.
                       </div>
                     )}
                   </div>
@@ -554,17 +599,33 @@ export const SystemView = ({
                                 {a.label}
                               </div>
                               <div className="text-[8.5px] font-mono text-[var(--sec)] truncate">
-                                {a.scope} · {a.authority ?? (a.signed ? "Signed" : "Unsigned")}
+                                {a.scope} · {a.enabled ? "Enabled" : "Disabled"} · {a.authority ?? (a.signed ? "Signed" : "Unsigned")}
                                 {!a.binary_exists ? " · Missing binary" : ""}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleRevealInFinder(a.plist_path)}
-                              className="pp-btn shrink-0"
-                            >
-                              Reveal
-                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {a.scope === "User" && handleToggleLaunchAgent && (
+                                <button
+                                  type="button"
+                                  disabled={togglingAgentPath === a.plist_path}
+                                  onClick={() => void handleToggleLaunchAgent(a.plist_path, !a.enabled)}
+                                  className={`pp-btn ${a.enabled ? "pp-btn--danger" : "pp-btn--acc"}`}
+                                >
+                                  {togglingAgentPath === a.plist_path
+                                    ? "..."
+                                    : a.enabled
+                                      ? "Disable"
+                                      : "Enable"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleRevealInFinder(a.plist_path)}
+                                className="pp-btn"
+                              >
+                                Reveal
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>

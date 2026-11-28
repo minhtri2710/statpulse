@@ -43,6 +43,37 @@ pub struct NativeAudioDevice {
     pub is_default_input: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeProcRusage {
+    pub phys_footprint_bytes: u64,
+    pub billed_energy_nj: u64,
+    #[allow(dead_code)]
+    pub serviced_energy_nj: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeAudioProcess {
+    pub pid: u32,
+    pub object_id: u32,
+    pub name: String,
+    #[allow(dead_code)]
+    pub bundle_id: String,
+    #[allow(dead_code)]
+    pub is_running_output: bool,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeNowPlaying {
+    pub app: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::{AppleSiliconMetrics, NativeAudioDevice, NativeWifiReading};
@@ -100,6 +131,38 @@ mod native {
         is_default_input: u8,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcRusageC {
+        phys_footprint_bytes: u64,
+        billed_energy_nj: u64,
+        serviced_energy_nj: u64,
+        disk_read_bytes: u64,
+        disk_write_bytes: u64,
+        valid: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioProcessNativeC {
+        pid: i32,
+        object_id: u32,
+        name: [c_char; 96],
+        bundle_id: [c_char; 128],
+        is_running_output: u8,
+        volume: f32,
+        muted: u8,
+    }
+
+    #[repr(C)]
+    struct NowPlayingNativeC {
+        app: [c_char; 64],
+        title: [c_char; 128],
+        artist: [c_char; 128],
+        playing: u8,
+        valid: u8,
+    }
+
     extern "C" {
         fn sp_sample_apple_silicon_metrics(out: *mut AppleSiliconMetricsC) -> c_int;
         fn sp_read_thermal_pressure_level() -> c_int;
@@ -124,6 +187,19 @@ mod native {
         ) -> c_int;
         fn sp_post_user_notification(title: *const c_char, subtitle: *const c_char) -> c_int;
         fn sp_read_apfs_disk_space(out: *mut ApfsDiskSpaceC) -> c_int;
+        fn sp_read_proc_rusage(pid: i32, out: *mut ProcRusageC) -> c_int;
+        fn sp_audio_mixer_supported() -> c_int;
+        fn sp_list_audio_processes_native(out: *mut AudioProcessNativeC, max_count: c_int)
+            -> c_int;
+        fn sp_set_app_audio_volume_native(
+            pid: i32,
+            object_id: u32,
+            volume: f32,
+            muted: c_int,
+        ) -> c_int;
+        fn sp_cleanup_audio_taps();
+        fn sp_rebind_audio_taps_to_default_output() -> c_int;
+        fn sp_read_now_playing_mediaremote(out: *mut NowPlayingNativeC) -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -285,6 +361,94 @@ mod native {
             let _ = sp_post_user_notification(c_title.as_ptr(), c_sub.as_ptr());
         }
     }
+
+    pub fn read_proc_rusage(pid: u32) -> Option<super::NativeProcRusage> {
+        let mut raw = ProcRusageC::default();
+        if unsafe { sp_read_proc_rusage(pid as i32, &mut raw) } == 1 && raw.valid != 0 {
+            Some(super::NativeProcRusage {
+                phys_footprint_bytes: raw.phys_footprint_bytes,
+                billed_energy_nj: raw.billed_energy_nj,
+                serviced_energy_nj: raw.serviced_energy_nj,
+                disk_read_bytes: raw.disk_read_bytes,
+                disk_write_bytes: raw.disk_write_bytes,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn audio_mixer_supported() -> bool {
+        unsafe { sp_audio_mixer_supported() == 1 }
+    }
+
+    pub fn list_audio_processes() -> Vec<super::NativeAudioProcess> {
+        let mut buf: Vec<AudioProcessNativeC> = vec![unsafe { std::mem::zeroed() }; 32];
+        let n = unsafe { sp_list_audio_processes_native(buf.as_mut_ptr(), 32) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        buf.into_iter()
+            .take(n as usize)
+            .map(|raw| {
+                let name = unsafe { CStr::from_ptr(raw.name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let bundle_id = unsafe { CStr::from_ptr(raw.bundle_id.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                super::NativeAudioProcess {
+                    pid: raw.pid.max(0) as u32,
+                    object_id: raw.object_id,
+                    name,
+                    bundle_id,
+                    is_running_output: raw.is_running_output != 0,
+                    volume: raw.volume,
+                    muted: raw.muted != 0,
+                }
+            })
+            .collect()
+    }
+
+    pub fn set_app_audio_volume(pid: u32, object_id: u32, volume: f32, muted: bool) -> bool {
+        unsafe {
+            sp_set_app_audio_volume_native(pid as i32, object_id, volume, if muted { 1 } else { 0 })
+                == 1
+        }
+    }
+
+    pub fn cleanup_audio_taps() {
+        unsafe { sp_cleanup_audio_taps() }
+    }
+
+    pub fn rebind_audio_taps_to_default_output() -> usize {
+        unsafe { sp_rebind_audio_taps_to_default_output().max(0) as usize }
+    }
+
+    pub fn read_now_playing_mediaremote() -> Option<super::NativeNowPlaying> {
+        let mut raw: NowPlayingNativeC = unsafe { std::mem::zeroed() };
+        if unsafe { sp_read_now_playing_mediaremote(&mut raw) } != 1 || raw.valid == 0 {
+            return None;
+        }
+        let app = unsafe { CStr::from_ptr(raw.app.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let title = unsafe { CStr::from_ptr(raw.title.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let artist = unsafe { CStr::from_ptr(raw.artist.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if title.is_empty() {
+            None
+        } else {
+            Some(super::NativeNowPlaying {
+                app,
+                title,
+                artist,
+                playing: raw.playing != 0,
+            })
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -340,11 +504,39 @@ mod native {
     pub fn read_native_apfs_space() -> Option<super::NativeApfsSpace> {
         None
     }
+
+    pub fn read_proc_rusage(_pid: u32) -> Option<super::NativeProcRusage> {
+        None
+    }
+
+    pub fn audio_mixer_supported() -> bool {
+        false
+    }
+
+    pub fn list_audio_processes() -> Vec<super::NativeAudioProcess> {
+        Vec::new()
+    }
+
+    pub fn set_app_audio_volume(_pid: u32, _object_id: u32, _volume: f32, _muted: bool) -> bool {
+        false
+    }
+
+    pub fn cleanup_audio_taps() {}
+
+    pub fn rebind_audio_taps_to_default_output() -> usize {
+        0
+    }
+
+    pub fn read_now_playing_mediaremote() -> Option<super::NativeNowPlaying> {
+        None
+    }
 }
 
 pub use native::{
-    get_input_mute_native, get_native_audio_volume, list_audio_devices, post_user_notification,
-    read_native_apfs_space, read_native_thermal_pressure, read_native_wifi, register_global_hotkey,
-    register_mic_mute_hotkey, sample_apple_silicon_metrics, set_default_audio_device,
+    audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
+    list_audio_devices, list_audio_processes, post_user_notification, read_native_apfs_space,
+    read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
+    rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
+    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
     set_input_mute_native, set_native_audio_volume,
 };

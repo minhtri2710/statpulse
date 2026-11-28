@@ -4,6 +4,8 @@ import type { AiTokenUsageSummary } from "./AiTokenUsageSummary";
 import type { AudioSnapshot } from "./AudioSnapshot";
 import type { ContainerItem } from "./ContainerItem";
 import type { DiskMetrics } from "./DiskMetrics";
+import type { GitWorktreeItem } from "./GitWorktreeItem";
+import type { HomebrewOutdatedInfo } from "./HomebrewOutdatedInfo";
 import type { LaunchAgentItem } from "./LaunchAgentItem";
 import type { MemoryMetrics } from "./MemoryMetrics";
 import type { NetworkSnapshot } from "./NetworkSnapshot";
@@ -15,4 +17,4 @@ import type { SelfCostMetrics } from "./SelfCostMetrics";
 import type { SiliconPowerBreakdown } from "./SiliconPowerBreakdown";
 import type { SsdHealthMetrics } from "./SsdHealthMetrics";
 
-export type SystemExtrasSnapshot = { memory: MemoryMetrics, disk: DiskMetrics, caches: Array<RebuildableCacheItem>, self_cost: SelfCostMetrics, network: NetworkSnapshot, agents: Array<AgentSessionItem>, audio: AudioSnapshot, orphaned_servers: Array<OrphanedProcessItem>, thermal_pressure: string, silicon_power: SiliconPowerBreakdown, ssd_health: SsdHealthMetrics, ollama_models: Array<OllamaModelItem>, containers: Array<ContainerItem>, launch_agents: Array<LaunchAgentItem>, quick_switches: QuickSwitchState, ai_token_usage: AiTokenUsageSummary, };
+export type SystemExtrasSnapshot = { memory: MemoryMetrics, disk: DiskMetrics, caches: Array<RebuildableCacheItem>, self_cost: SelfCostMetrics, network: NetworkSnapshot, agents: Array<AgentSessionItem>, audio: AudioSnapshot, orphaned_servers: Array<OrphanedProcessItem>, thermal_pressure: string, silicon_power: SiliconPowerBreakdown, ssd_health: SsdHealthMetrics, ollama_models: Array<OllamaModelItem>, containers: Array<ContainerItem>, launch_agents: Array<LaunchAgentItem>, quick_switches: QuickSwitchState, ai_token_usage: AiTokenUsageSummary, homebrew_outdated: HomebrewOutdatedInfo, worktrees: Array<GitWorktreeItem>, };

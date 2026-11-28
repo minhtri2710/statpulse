@@ -155,6 +155,50 @@ pub fn maybe_handle_cli_args() -> bool {
             }
             true
         }
+        "hook" => {
+            let source = args.get(1).map(String::as_str).unwrap_or("claude-code");
+            match crate::agent_hooks::handle_hook_cli(source) {
+                Ok(code) => {
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "history" => {
+            let mut window = "24h";
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--window" {
+                    if let Some(w) = args.get(i + 1) {
+                        window = w.as_str();
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            let Ok(dir) = crate::profile_files::default_macos_app_data_dir() else {
+                eprintln!("Telemetry history directory unavailable.");
+                std::process::exit(1);
+            };
+            let path = dir.join("telemetry-history.json");
+            let payload = crate::telemetry_history::read_persisted_payload(&path, window);
+            if json_flag {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                print_cli_history(&payload);
+            }
+            true
+        }
         "--help" | "-h" | "help" => {
             print_help();
             true
@@ -181,9 +225,34 @@ USAGE:
   {cli} cleanup-orphans   Terminate orphaned dev servers (ppid == 1)
   {cli} metrics           Export live telemetry in Prometheus / OpenMetrics format
   {cli} export-csv        Print live hardware & power telemetry as CSV
+  {cli} history [--window 2m|1h|24h|7d] [--json]  Inspect stored telemetry history
+  {cli} hook <claude-code|codex>  Handle AI coding agent hook event over stdin
   {cli} fan <mode>        Set Thermal policy (auto, quiet, performance)
 "
     );
+}
+
+fn print_cli_history(payload: &crate::telemetry_history::TelemetryHistoryPayload) {
+    println!(
+        "StatPulse History ({} · {} samples)",
+        payload.window,
+        payload.samples.len()
+    );
+    if payload.samples.is_empty() {
+        println!("No samples persisted yet.");
+        return;
+    }
+    let avg_temp =
+        payload.samples.iter().map(|s| s.temp).sum::<f64>() / payload.samples.len() as f64;
+    let peak_temp = payload
+        .samples
+        .iter()
+        .map(|s| s.temp)
+        .fold(0.0_f64, f64::max);
+    let avg_cpu = payload.samples.iter().map(|s| s.cpu).sum::<f64>() / payload.samples.len() as f64;
+    let avg_pwr =
+        payload.samples.iter().map(|s| s.sys_power).sum::<f64>() / payload.samples.len() as f64;
+    println!("Temp: avg {avg_temp:.1}°C / peak {peak_temp:.1}°C · CPU avg {avg_cpu:.1}% · Power avg {avg_pwr:.1}W");
 }
 
 fn capture_full_status_pair() -> (
@@ -223,7 +292,7 @@ fn capture_seeded_with(
     snap
 }
 
-fn format_prometheus_metrics() -> String {
+pub fn format_prometheus_metrics() -> String {
     let (snap, extras) = capture_metrics_pair(true);
     let mut lines = Vec::new();
     if let Availability::Available { value } = &snap.temperatures {
@@ -659,6 +728,37 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                             },
                             "required": ["min_age_days"]
                         }
+                    },
+                    {
+                        "name": "set_charge_limit",
+                        "description": "Configure battery hardware charge limit preferences (requires privileged helper for SMC actuation).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "enabled": { "type": "boolean" },
+                                "limit_percent": { "type": "integer", "minimum": 50, "maximum": 100 },
+                                "sailing_mode": { "type": "boolean" },
+                                "heat_protection": { "type": "boolean" }
+                            },
+                            "required": ["enabled"]
+                        }
+                    },
+                    {
+                        "name": "get_container_logs",
+                        "description": "Fetch recent stdout/stderr log lines from a Docker or OrbStack container by ID.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "tail": { "type": "integer", "minimum": 10, "maximum": 500 }
+                            },
+                            "required": ["id"]
+                        }
+                    },
+                    {
+                        "name": "thin_apfs_snapshots",
+                        "description": "Reclaim purgeable disk space by thinning local Time Machine APFS snapshots.",
+                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     }
                 ]
             }
@@ -797,6 +897,19 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                         },
                     )
                 }
+                "set_charge_limit" => apply_mcp_charge_limit(&args),
+                "get_container_logs" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let tail = args
+                        .get("tail")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(100);
+                    system_extras::fetch_container_logs(id, tail)
+                        .map(|logs| json!({ "logs": logs }))
+                }
+                "thin_apfs_snapshots" => system_extras::thin_apfs_snapshots()
+                    .map(|freed| json!({ "freed_snapshots": freed })),
                 _ => Err(format!("Unknown tool: {tool_name}")),
             };
 
@@ -827,6 +940,42 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
             "error": { "code": -32601, "message": format!("Method not found: {method}") }
         })),
     }
+}
+
+fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
+    use crate::application_preferences::contract::{
+        ApplicationPreferenceChange, ApplicationPreferences,
+    };
+    use crate::application_preferences::preferences::PreferencesStore;
+
+    let enabled = args
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "Missing `enabled` boolean".to_string())?;
+    let dir = crate::profile_files::default_macos_app_data_dir()?;
+    let files = crate::profile_files::ProfileFiles::new(dir);
+    let mut current =
+        PreferencesStore::load(&files)?.unwrap_or_else(ApplicationPreferences::default);
+    current.charge_limit.enabled = enabled;
+    if let Some(limit) = args.get("limit_percent").and_then(|v| v.as_u64()) {
+        current.charge_limit.limit_percent =
+            u8::try_from(limit).map_err(|_| "Invalid limit_percent")?;
+    }
+    if let Some(sailing) = args.get("sailing_mode").and_then(|v| v.as_bool()) {
+        current.charge_limit.sailing_enabled = sailing;
+    }
+    if let Some(heat) = args.get("heat_protection").and_then(|v| v.as_bool()) {
+        current.charge_limit.heat_protection_enabled = heat;
+    }
+    let login = crate::application_preferences::adapters::MacLoginItem::running()?;
+    let mut module =
+        crate::application_preferences::preferences::ApplicationPreferencesModule::load(
+            files, login,
+        )?;
+    let updated = module.update(ApplicationPreferenceChange::SetChargeLimit {
+        value: current.charge_limit,
+    })?;
+    Ok(json!({ "charge_limit": updated.charge_limit }))
 }
 
 #[cfg(test)]
@@ -862,6 +1011,7 @@ mod tests {
                 "cleanup_orphans",
                 "export_telemetry_csv",
                 "get_ai_token_usage",
+                "get_container_logs",
                 "get_devices_health",
                 "get_prometheus_metrics",
                 "get_system_status",
@@ -872,8 +1022,10 @@ mod tests {
                 "list_ports",
                 "probe_http_ports",
                 "set_audio_device",
+                "set_charge_limit",
                 "set_process_paused",
                 "set_thermal_mode",
+                "thin_apfs_snapshots",
                 "toggle_mic_mute",
                 "unload_ollama_model",
             ]

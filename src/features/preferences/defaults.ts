@@ -27,6 +27,7 @@ export const DEFAULT_PREFERENCES: ApplicationPreferences = {
     charge_limit_percent: 80,
     battery_heat_celsius: 38,
     ai_burn_rate_usd_per_hour: 0,
+    ai_5h_token_quota: 0,
     notify_agent_runaway: true,
   },
   auto_thermal: {
@@ -34,7 +35,18 @@ export const DEFAULT_PREFERENCES: ApplicationPreferences = {
     quiet_on_battery: false,
     performance_apps: [],
   },
+  charge_limit: {
+    enabled: false,
+    limit_percent: 80,
+    sailing_enabled: true,
+    sailing_delta_percent: 5,
+    heat_protection_enabled: true,
+    heat_protection_celsius: 35,
+  },
   mic_mute_shortcut: false,
   mic_mute_shortcut_custom: null,
+  auto_duck_media_on_call: false,
+  prometheus_exporter_enabled: false,
+  prometheus_exporter_port: 9108,
   workspace_roots: ["Work"],
 };

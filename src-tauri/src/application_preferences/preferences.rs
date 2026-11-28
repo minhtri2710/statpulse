@@ -133,6 +133,16 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
             ApplicationPreferenceChange::SetWorkspaceRoots { value } => {
                 updated.workspace_roots = value;
             }
+            ApplicationPreferenceChange::SetChargeLimit { value } => {
+                updated.charge_limit = value;
+            }
+            ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
+                updated.auto_duck_media_on_call = value;
+            }
+            ApplicationPreferenceChange::SetPrometheusExporter { enabled, port } => {
+                updated.prometheus_exporter_enabled = enabled;
+                updated.prometheus_exporter_port = port;
+            }
         }
         validate(&updated)?;
         self.store.save(&updated)?;
@@ -238,6 +248,18 @@ pub fn validate(preferences: &ApplicationPreferences) -> Result<(), String> {
                 "workspace root '{root}' must be a single home-relative folder name"
             ));
         }
+    }
+    if !(50..=100).contains(&preferences.charge_limit.limit_percent) {
+        return Err("charge limit must be between 50% and 100%".into());
+    }
+    if !(3..=15).contains(&preferences.charge_limit.sailing_delta_percent) {
+        return Err("sailing mode band must be between 3% and 15%".into());
+    }
+    if !(34..=45).contains(&preferences.charge_limit.heat_protection_celsius) {
+        return Err("battery heat protection threshold must be between 34°C and 45°C".into());
+    }
+    if preferences.prometheus_exporter_port < 1024 {
+        return Err("Prometheus exporter port must be between 1024 and 65535".into());
     }
     Ok(())
 }
@@ -513,5 +535,52 @@ mod tests {
             .unwrap();
         assert!(updated.mic_mute_shortcut);
         assert_eq!(updated.mic_mute_shortcut_custom, Some(custom_mic));
+    }
+
+    #[test]
+    fn validates_charge_limit_and_prometheus_preferences() {
+        use crate::application_preferences::contract::ChargeLimitPreferences;
+        let mut preferences = module(MemoryStore::default());
+
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetChargeLimit {
+                value: ChargeLimitPreferences {
+                    enabled: true,
+                    limit_percent: 45,
+                    ..Default::default()
+                },
+            })
+            .is_err());
+
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetPrometheusExporter {
+                enabled: true,
+                port: 80,
+            })
+            .is_err());
+
+        let updated = preferences
+            .update(ApplicationPreferenceChange::SetChargeLimit {
+                value: ChargeLimitPreferences {
+                    enabled: true,
+                    limit_percent: 80,
+                    sailing_enabled: true,
+                    sailing_delta_percent: 5,
+                    heat_protection_enabled: true,
+                    heat_protection_celsius: 38,
+                },
+            })
+            .unwrap();
+        assert!(updated.charge_limit.enabled);
+        assert_eq!(updated.charge_limit.limit_percent, 80);
+
+        let prom = preferences
+            .update(ApplicationPreferenceChange::SetPrometheusExporter {
+                enabled: true,
+                port: 9108,
+            })
+            .unwrap();
+        assert!(prom.prometheus_exporter_enabled);
+        assert_eq!(prom.prometheus_exporter_port, 9108);
     }
 }

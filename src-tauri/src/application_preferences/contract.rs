@@ -142,6 +142,9 @@ pub struct AlertPreferences {
     pub ai_burn_rate_usd_per_hour: u16,
     #[serde(default = "default_true")]
     pub notify_agent_runaway: bool,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub ai_5h_token_quota: u64,
 }
 
 fn default_true() -> bool {
@@ -161,8 +164,55 @@ impl Default for AlertPreferences {
             battery_heat_celsius: 38,
             ai_burn_rate_usd_per_hour: 0,
             notify_agent_runaway: true,
+            ai_5h_token_quota: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct ChargeLimitPreferences {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_charge_limit_pct")]
+    pub limit_percent: u8,
+    #[serde(default = "default_true")]
+    pub sailing_enabled: bool,
+    #[serde(default = "default_sailing_delta")]
+    pub sailing_delta_percent: u8,
+    #[serde(default = "default_true")]
+    pub heat_protection_enabled: bool,
+    #[serde(default = "default_heat_protection_c")]
+    pub heat_protection_celsius: u8,
+}
+
+fn default_charge_limit_pct() -> u8 {
+    80
+}
+
+fn default_sailing_delta() -> u8 {
+    5
+}
+
+fn default_heat_protection_c() -> u8 {
+    38
+}
+
+impl Default for ChargeLimitPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            limit_percent: 80,
+            sailing_enabled: true,
+            sailing_delta_percent: 5,
+            heat_protection_enabled: true,
+            heat_protection_celsius: 38,
+        }
+    }
+}
+
+fn default_prometheus_port() -> u16 {
+    9108
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -256,6 +306,14 @@ pub struct ApplicationPreferences {
     pub mic_mute_shortcut_custom: Option<CustomShortcutBinding>,
     #[serde(default = "default_workspace_roots")]
     pub workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub charge_limit: ChargeLimitPreferences,
+    #[serde(default)]
+    pub auto_duck_media_on_call: bool,
+    #[serde(default)]
+    pub prometheus_exporter_enabled: bool,
+    #[serde(default = "default_prometheus_port")]
+    pub prometheus_exporter_port: u16,
 }
 
 impl Default for ApplicationPreferences {
@@ -278,6 +336,10 @@ impl Default for ApplicationPreferences {
             mic_mute_shortcut: false,
             mic_mute_shortcut_custom: None,
             workspace_roots: default_workspace_roots(),
+            charge_limit: ChargeLimitPreferences::default(),
+            auto_duck_media_on_call: false,
+            prometheus_exporter_enabled: false,
+            prometheus_exporter_port: 9108,
         }
     }
 }
@@ -363,5 +425,15 @@ pub enum ApplicationPreferenceChange {
     },
     SetWorkspaceRoots {
         value: Vec<String>,
+    },
+    SetChargeLimit {
+        value: ChargeLimitPreferences,
+    },
+    SetAutoDuckMediaOnCall {
+        value: bool,
+    },
+    SetPrometheusExporter {
+        enabled: bool,
+        port: u16,
     },
 }

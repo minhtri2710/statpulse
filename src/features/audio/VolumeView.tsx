@@ -18,21 +18,98 @@ import type { SystemExtrasSnapshot } from "../../types";
 interface VolumeViewProps {
   extras: SystemExtrasSnapshot | null;
   micMuteShortcutLabel: string | null;
+  autoDuckMedia: boolean;
+  onToggleAutoDuck: (next: boolean) => Promise<void>;
   handleUpdateAudio: (
     outputVolume: number | null,
     inputVolume: number | null,
     muted: boolean | null,
   ) => Promise<void>;
   handleSetAudioDevice: (deviceId: number, kind: "output" | "input") => Promise<void>;
+  handleSetAppAudioVolume: (
+    pid: number,
+    objectId: number,
+    volume: number,
+    muted: boolean,
+  ) => Promise<void>;
   handleToggleMicMute: () => Promise<void>;
   handleMediaControl: (action: "play_pause" | "next" | "previous") => Promise<void>;
+}
+
+// Same commit shape as the master sliders: local value while dragging, a
+// 120ms debounce while sliding, immediate on release. Every commit is an IPC
+// round trip plus a Core Audio process list, so one per onChange is too many.
+function AppVolumeSlider({
+  volume,
+  muted,
+  onCommit,
+}: {
+  volume: number;
+  muted: boolean;
+  onCommit: (volume: number, muted: boolean) => Promise<void>;
+}) {
+  const committedPct = Math.round(volume * 100);
+  const [pct, setPct] = useState(committedPct);
+  const draggingRef = useRef(false);
+  const debounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!draggingRef.current) setPct(committedPct);
+  }, [committedPct]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+    };
+  }, []);
+
+  const scheduleCommit = (next: number, immediate = false) => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    if (immediate) {
+      void onCommit(next / 100, muted);
+      return;
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void onCommit(next / 100, muted);
+    }, 120);
+  };
+
+  return (
+    <input
+      type="range"
+      min={0}
+      max={100}
+      value={pct}
+      onPointerDown={() => {
+        draggingRef.current = true;
+      }}
+      onChange={(e) => {
+        const next = Number(e.target.value);
+        setPct(next);
+        scheduleCommit(next);
+      }}
+      onPointerUp={() => {
+        draggingRef.current = false;
+        scheduleCommit(pct, true);
+      }}
+      onKeyUp={() => scheduleCommit(pct, true)}
+      className="flex-1 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-400"
+    />
+  );
 }
 
 export const VolumeView = ({
   extras,
   micMuteShortcutLabel,
+  autoDuckMedia,
+  onToggleAutoDuck,
   handleUpdateAudio,
   handleSetAudioDevice,
+  handleSetAppAudioVolume,
   handleToggleMicMute,
   handleMediaControl,
 }: VolumeViewProps) => {
@@ -168,15 +245,25 @@ export const VolumeView = ({
                     )}
                     Output Volume
                   </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleUpdateAudio(null, null, !(extras?.audio.output_muted ?? false))
-                    }
-                    className={`pp-btn ${extras?.audio.output_muted ? "pp-btn--danger" : ""}`}
-                  >
-                    {extras?.audio.output_muted ? "Muted" : "Mute"}
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void onToggleAutoDuck(!autoDuckMedia)}
+                      className={`pp-btn text-[9px] ${autoDuckMedia ? "pp-btn--active" : ""}`}
+                      title="Automatically duck media playback to 20% while mic/camera is active"
+                    >
+                      Auto-Duck {autoDuckMedia ? "On" : "Off"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleUpdateAudio(null, null, !(extras?.audio.output_muted ?? false))
+                      }
+                      className={`pp-btn ${extras?.audio.output_muted ? "pp-btn--danger" : ""}`}
+                    >
+                      {extras?.audio.output_muted ? "Muted" : "Mute"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-3 px-0.5">
@@ -257,6 +344,58 @@ export const VolumeView = ({
                     {extras ? `${inVol}%` : "--%"}
                   </b>
                 </div>
+              </div>
+
+              <div className="pp-card gap-1.5">
+                <div className="pp-card__head">
+                  <span className="flex items-center gap-1">
+                    <Music className="w-3 h-3 text-[var(--acc)]" />
+                    Per-App Volume Mixer
+                  </span>
+                  <em>
+                    {extras?.audio.mixer_supported
+                      ? `${extras.audio.app_sessions.length} apps`
+                      : "macOS 14.2+"}
+                  </em>
+                </div>
+                {!extras?.audio.mixer_supported ? (
+                  <div className="text-[10px] text-[var(--sec)]">
+                    Core Audio Process Taps require macOS 14.2 or newer.
+                  </div>
+                ) : extras.audio.app_sessions.length === 0 ? (
+                  <div className="text-[10px] text-[var(--sec)]">
+                    No active audio-playing apps detected right now.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {extras.audio.app_sessions.slice(0, 8).map((app) => {
+                      const pct = Math.round(app.volume * 100);
+                      return (
+                        <div key={`${app.pid}-${app.object_id}`} className="flex items-center gap-2 text-[10px]">
+                          <span className="w-24 truncate font-semibold text-[var(--ink)]">{app.name}</span>
+                          <AppVolumeSlider
+                            volume={app.volume}
+                            muted={app.muted}
+                            onCommit={(volume, muted) =>
+                              handleSetAppAudioVolume(app.pid, app.object_id, volume, muted)
+                            }
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleSetAppAudioVolume(app.pid, app.object_id, app.volume, !app.muted)
+                            }
+                            className={`pp-btn w-12 text-center font-mono ${
+                              app.muted ? "pp-btn--danger" : ""
+                            }`}
+                          >
+                            {app.muted ? "Mute" : `${pct}%`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {extras && extras.audio.output_devices.length > 0 && (

@@ -26,7 +26,17 @@ pub struct NowPlayingItem {
     pub playing: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
+#[ts(export)]
+pub struct AppAudioItem {
+    pub pid: u32,
+    pub object_id: u32,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 #[ts(export)]
 pub struct AudioSnapshot {
     pub output_volume: u8,
@@ -43,6 +53,10 @@ pub struct AudioSnapshot {
     pub output_devices: Vec<AudioDeviceItem>,
     #[serde(default)]
     pub input_devices: Vec<AudioDeviceItem>,
+    #[serde(default)]
+    pub app_sessions: Vec<AppAudioItem>,
+    #[serde(default)]
+    pub mixer_supported: bool,
 }
 
 static AUDIO_VOLUME_CACHE: SwrCache<Option<(u8, u8, bool, bool)>> = SwrCache::new();
@@ -54,7 +68,10 @@ static AV_PRIVACY_CACHE: SwrCache<(Option<String>, bool)> = SwrCache::new();
 
 static NOW_PLAYING_CACHE: SwrCache<Option<NowPlayingItem>> = SwrCache::new();
 
+static AUDIO_MIXER_CACHE: SwrCache<Vec<AppAudioItem>> = SwrCache::new();
+
 static SAVED_INPUT_GAIN: Mutex<u8> = Mutex::new(75);
+static DUCKED_APP_VOLUMES: Mutex<Vec<(u32, u32, f32)>> = Mutex::new(Vec::new());
 
 pub fn parse_osascript_volume(raw: &str) -> (u8, u8, bool) {
     let mut out_vol = 50_u8;
@@ -115,8 +132,11 @@ fn detect_camera_in_use(ps_raw: &str, camera_ioreg_raw: &str) -> bool {
     }
     for row in parse_ps_rows(ps_raw) {
         let lower = row.comm.to_ascii_lowercase();
-        if (lower.contains("vdcassistant") || lower.contains("applecameraassistant"))
-            && row.pcpu >= 0.8
+        if (lower.contains("vdcassistant")
+            || lower.contains("applecameraassistant")
+            || lower.contains("uvcassistant")
+            || lower.contains("continuitycaptureagent"))
+            && row.pcpu >= 0.5
         {
             return true;
         }
@@ -132,8 +152,14 @@ fn collect_av_privacy() -> (Option<String>, bool) {
             let pmset =
                 s.spawn(|| cmd_stdout("/usr/bin/pmset", &["-g", "assertions"]).unwrap_or_default());
             let camera = s.spawn(|| {
-                cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
-                    .unwrap_or_default()
+                let h13 = cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
+                    .unwrap_or_default();
+                if !h13.is_empty() {
+                    h13
+                } else {
+                    cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH16CamIn", "-w0"])
+                        .unwrap_or_default()
+                }
             });
             (
                 pmset.join().unwrap_or_default(),
@@ -245,10 +271,18 @@ fn query_now_playing_for_apps(spotify: bool, music: bool) -> Option<NowPlayingIt
 
 fn collect_now_playing(ps_raw: &str) -> Option<NowPlayingItem> {
     let (spotify, music) = running_media_apps(ps_raw);
-    if !spotify && !music {
-        return None;
-    }
     NOW_PLAYING_CACHE.get_or_refresh(Duration::from_secs(4), move || {
+        if let Some(native) = crate::macos_bridge::read_now_playing_mediaremote() {
+            return Some(NowPlayingItem {
+                app: native.app,
+                title: native.title,
+                artist: native.artist,
+                playing: native.playing,
+            });
+        }
+        if !spotify && !music {
+            return None;
+        }
         query_now_playing_for_apps(spotify, music)
     })
 }
@@ -287,6 +321,25 @@ pub fn control_media_playback(action: &str) -> Result<Option<NowPlayingItem>, St
     Ok(fresh)
 }
 
+fn read_app_audio_sessions_uncached() -> Vec<AppAudioItem> {
+    if !crate::macos_bridge::audio_mixer_supported() {
+        return Vec::new();
+    }
+    // Taps are bound to the default output at creation; this also follows
+    // device changes made outside the app (AirPods, Control Center).
+    crate::macos_bridge::rebind_audio_taps_to_default_output();
+    crate::macos_bridge::list_audio_processes()
+        .into_iter()
+        .map(|p| AppAudioItem {
+            pid: p.pid,
+            object_id: p.object_id,
+            name: p.name,
+            volume: p.volume,
+            muted: p.muted,
+        })
+        .collect()
+}
+
 pub(super) fn collect_audio_snapshot(ps_raw: &str) -> AudioSnapshot {
     let (output_volume, input_volume, output_muted, input_muted) = AUDIO_VOLUME_CACHE
         .get_or_refresh(
@@ -299,6 +352,12 @@ pub(super) fn collect_audio_snapshot(ps_raw: &str) -> AudioSnapshot {
         AUDIO_DEVICES_CACHE.get_or_refresh(Duration::from_secs(3), read_audio_devices_uncached);
     let (mic_in_use_by, camera_in_use) = collect_av_privacy();
     let now_playing = collect_now_playing(ps_raw);
+    let mixer_supported = crate::macos_bridge::audio_mixer_supported();
+    let app_sessions = if mixer_supported {
+        AUDIO_MIXER_CACHE.get_or_refresh(Duration::from_secs(3), read_app_audio_sessions_uncached)
+    } else {
+        Vec::new()
+    };
     AudioSnapshot {
         output_volume,
         input_volume,
@@ -309,12 +368,83 @@ pub(super) fn collect_audio_snapshot(ps_raw: &str) -> AudioSnapshot {
         now_playing,
         output_devices,
         input_devices,
+        app_sessions,
+        mixer_supported,
     }
 }
 
 pub fn is_camera_or_mic_active() -> bool {
     let (mic, cam) = collect_av_privacy();
     cam || mic.is_some()
+}
+
+pub fn set_app_audio_volume(
+    pid: u32,
+    object_id: u32,
+    volume: f32,
+    muted: bool,
+) -> Result<AudioSnapshot, String> {
+    if !crate::macos_bridge::audio_mixer_supported() {
+        return Err("Per-app audio mixer requires macOS 14.2 or later.".into());
+    }
+    let clamped = volume.clamp(0.0, 1.0);
+    if !crate::macos_bridge::set_app_audio_volume(pid, object_id, clamped, muted) {
+        return Err(format!("Failed to update audio volume for PID {pid}."));
+    }
+    let sessions = read_app_audio_sessions_uncached();
+    AUDIO_MIXER_CACHE.store(sessions);
+    Ok(finish_audio_mutation(read_audio_volume_uncached(), None))
+}
+
+fn is_duckable_media_app(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "spotify",
+        "music",
+        "vlc",
+        "iina",
+        "quicktime",
+        "tidal",
+        "podcast",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn sync_auto_ducking(enabled: bool) {
+    if !crate::macos_bridge::audio_mixer_supported() {
+        return;
+    }
+    let should_duck = enabled && is_camera_or_mic_active();
+    if should_duck {
+        let mut ducked = DUCKED_APP_VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = AUDIO_MIXER_CACHE
+            .get_or_refresh(Duration::from_secs(3), read_app_audio_sessions_uncached);
+        for app in sessions {
+            if !app.muted
+                && app.volume > 0.25
+                && is_duckable_media_app(&app.name)
+                && !ducked.iter().any(|(pid, _, _)| *pid == app.pid)
+            {
+                let prior = app.volume;
+                if crate::macos_bridge::set_app_audio_volume(app.pid, app.object_id, 0.20, false) {
+                    ducked.push((app.pid, app.object_id, prior));
+                }
+            }
+        }
+    } else {
+        let to_restore: Vec<(u32, u32, f32)> = {
+            let mut ducked = DUCKED_APP_VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+            if ducked.is_empty() {
+                return;
+            }
+            ducked.drain(..).collect()
+        };
+        for (pid, object_id, prior) in to_restore {
+            let _ = crate::macos_bridge::set_app_audio_volume(pid, object_id, prior, false);
+        }
+        AUDIO_MIXER_CACHE.invalidate();
+    }
 }
 
 fn finish_audio_mutation(
@@ -329,6 +459,12 @@ fn finish_audio_mutation(
     };
     let (mic_in_use_by, camera_in_use) = AV_PRIVACY_CACHE.peek();
     let now_playing = NOW_PLAYING_CACHE.peek();
+    let mixer_supported = crate::macos_bridge::audio_mixer_supported();
+    let app_sessions = if mixer_supported {
+        AUDIO_MIXER_CACHE.peek()
+    } else {
+        Vec::new()
+    };
     AudioSnapshot {
         output_volume: fresh_vol.0,
         input_volume: fresh_vol.1,
@@ -339,6 +475,8 @@ fn finish_audio_mutation(
         now_playing,
         output_devices,
         input_devices,
+        app_sessions,
+        mixer_supported,
     }
 }
 
@@ -383,6 +521,9 @@ pub fn set_audio_device(device_id: u32, kind: &str) -> Result<AudioSnapshot, Str
     };
     if !crate::macos_bridge::set_default_audio_device(device_id, is_input) {
         return Err(format!("Failed to switch default {kind} audio device"));
+    }
+    if !is_input {
+        crate::macos_bridge::rebind_audio_taps_to_default_output();
     }
     let devices = read_audio_devices_uncached();
     AUDIO_DEVICES_CACHE.store(devices.clone());

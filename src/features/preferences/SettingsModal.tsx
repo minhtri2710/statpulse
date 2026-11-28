@@ -7,6 +7,7 @@ import {
   GlobalShortcutPreset,
 } from "../../types";
 import {
+  Activity,
   Bell,
   ShieldCheck,
   ShieldAlert,
@@ -711,6 +712,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value={80}>80%</option>
               <option value={85}>85%</option>
             </select>
+          </label>
+        </div>
+      </div>
+      <div className="glass-card p-3 rounded-xl flex flex-col gap-2.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-cyan-400" />
+            <div>
+              <div className="text-xs font-semibold text-white">Local Prometheus Exporter &amp; AI Quota</div>
+              <div className="text-[10px] text-slate-400">
+                Serve OpenMetrics at http://127.0.0.1:{preferences.prometheus_exporter_port}/metrics
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              void onUpdatePreferences({
+                type: "set_prometheus_exporter",
+                enabled: !preferences.prometheus_exporter_enabled,
+                port: preferences.prometheus_exporter_port,
+              })
+            }
+            className="text-slate-300 hover:text-white cursor-pointer"
+          >
+            {preferences.prometheus_exporter_enabled ? (
+              <ToggleRight className="w-6 h-6 text-cyan-400" />
+            ) : (
+              <ToggleLeft className="w-6 h-6 text-slate-500" />
+            )}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 text-[10px]">
+          <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-900/60 border border-white/10">
+            <span className="text-slate-300">HTTP Port</span>
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              defaultValue={preferences.prometheus_exporter_port}
+              onBlur={(e) => {
+                const port = Number(e.target.value);
+                if (port >= 1024 && port <= 65535 && port !== preferences.prometheus_exporter_port) {
+                  void onUpdatePreferences({
+                    type: "set_prometheus_exporter",
+                    enabled: preferences.prometheus_exporter_enabled,
+                    port,
+                  });
+                }
+              }}
+              className="w-16 bg-slate-950 border border-white/10 rounded px-1.5 py-0.5 text-right font-mono text-white"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-900/60 border border-white/10">
+            <span className="text-slate-300">5h Token Quota (M)</span>
+            <input
+              type="number"
+              min={0}
+              max={500}
+              step={1}
+              defaultValue={Math.round((preferences.alerts.ai_5h_token_quota ?? 0) / 1_000_000)}
+              onBlur={(e) => {
+                const millions = Math.max(0, Number(e.target.value) || 0);
+                void onUpdatePreferences({
+                  type: "set_alerts",
+                  value: { ...preferences.alerts, ai_5h_token_quota: millions * 1_000_000 },
+                });
+              }}
+              className="w-16 bg-slate-950 border border-white/10 rounded px-1.5 py-0.5 text-right font-mono text-white"
+            />
           </label>
         </div>
       </div>

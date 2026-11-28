@@ -637,6 +637,82 @@ kern_return_t setAllFansAuto(io_connect_t conn)
     return restoreFanRange(0, count, conn);
 }
 
+// Probe supported SMC battery charge-control keys.
+// Returns:
+//   1 -> CHTE (4-byte ui32 key on newer Apple Silicon)
+//   2 -> CH0B / CH0C (1-byte switch on legacy/early Apple Silicon)
+//   0 -> unsupported or zero-size placeholder
+int probeChargeControl(io_connect_t conn)
+{
+    SMCVal_t val;
+    if (SMCReadKey("CHTE", &val, conn) == kIOReturnSuccess && val.dataSize == 4)
+        return 1;
+    if (SMCReadKey("CH0B", &val, conn) == kIOReturnSuccess && val.dataSize == 1)
+        return 2;
+    return 0;
+}
+
+int readBatteryChargingEnabled(io_connect_t conn)
+{
+    int backend = probeChargeControl(conn);
+    SMCVal_t val;
+    if (backend == 1)
+    {
+        if (SMCReadKey("CHTE", &val, conn) != kIOReturnSuccess || val.dataSize != 4)
+            return -1;
+        return (val.bytes[0] == 0 && val.bytes[1] == 0 && val.bytes[2] == 0 && val.bytes[3] == 0) ? 1 : 0;
+    }
+    if (backend == 2)
+    {
+        if (SMCReadKey("CH0B", &val, conn) != kIOReturnSuccess || val.dataSize != 1)
+            return -1;
+        return val.bytes[0] == 0 ? 1 : 0;
+    }
+    return -1;
+}
+
+kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
+{
+    int backend = probeChargeControl(conn);
+    if (backend == 1)
+    {
+        SMCVal_t val;
+        if (SMCReadKey("CHTE", &val, conn) != kIOReturnSuccess || val.dataSize != 4)
+            return kIOReturnUnsupported;
+        memset(val.bytes, 0, sizeof(val.bytes));
+        if (!enabled)
+            val.bytes[0] = 0x01;
+        kern_return_t res = SMCWriteKey(val, conn);
+        if (res != kIOReturnSuccess)
+            return res;
+        int confirmed = readBatteryChargingEnabled(conn);
+        return (confirmed == (enabled ? 1 : 0)) ? kIOReturnSuccess : kIOReturnError;
+    }
+    if (backend == 2)
+    {
+        SMCVal_t val;
+        if (SMCReadKey("CH0B", &val, conn) != kIOReturnSuccess || val.dataSize != 1)
+            return kIOReturnUnsupported;
+        memset(val.bytes, 0, sizeof(val.bytes));
+        val.bytes[0] = enabled ? 0x00 : 0x02;
+        kern_return_t res = SMCWriteKey(val, conn);
+        if (res != kIOReturnSuccess)
+            return res;
+
+        SMCVal_t ch0c;
+        if (SMCReadKey("CH0C", &ch0c, conn) == kIOReturnSuccess && ch0c.dataSize == 1)
+        {
+            memset(ch0c.bytes, 0, sizeof(ch0c.bytes));
+            ch0c.bytes[0] = enabled ? 0x00 : 0x02;
+            (void)SMCWriteKey(ch0c, conn);
+        }
+
+        int confirmed = readBatteryChargingEnabled(conn);
+        return (confirmed == (enabled ? 1 : 0)) ? kIOReturnSuccess : kIOReturnError;
+    }
+    return kIOReturnUnsupported;
+}
+
 static CFNumberRef battery_number(CFDictionaryRef properties, CFStringRef key)
 {
     if (!properties) return NULL;

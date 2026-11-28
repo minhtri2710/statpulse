@@ -4,6 +4,8 @@
 <dict>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>StatPulse uses Core Audio Process Taps to adjust per-app volume levels and automatically duck music during calls.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

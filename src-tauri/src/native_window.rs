@@ -41,7 +41,14 @@ pub(crate) struct IslandAlert {
     pub(crate) duration_ms: u64,
 }
 
-pub(crate) fn island_pill_dimensions(has_notch: bool, alert_active: bool) -> (f64, f64) {
+pub(crate) fn island_pill_dimensions(
+    has_notch: bool,
+    alert_active: bool,
+    approval_active: bool,
+) -> (f64, f64) {
+    if approval_active {
+        return (if has_notch { 488.0 } else { 360.0 }, 88.0);
+    }
     match (has_notch, alert_active) {
         (true, false) => (488.0, 32.0),
         (true, true) => (488.0, 58.0),
@@ -54,9 +61,10 @@ pub(crate) fn island_window_dimensions(
     has_notch: bool,
     is_collapsed: bool,
     alert_active: bool,
+    approval_active: bool,
 ) -> (f64, f64) {
     if is_collapsed {
-        island_pill_dimensions(has_notch, alert_active)
+        island_pill_dimensions(has_notch, alert_active, approval_active)
     } else {
         ISLAND_EXPANDED_SIZE
     }
@@ -618,9 +626,15 @@ pub(crate) fn sync_island_displays(
     let (active_idx, active_display) = resolved_active_display(&displays, tray_cache, display_mode);
     let is_collapsed = tray_cache.island_collapsed.load(Ordering::SeqCst);
     let alert_active = tray_cache.island_alert_active.load(Ordering::SeqCst);
+    let approval_active = tray_cache.island_approval_active.load(Ordering::SeqCst);
 
     if let Some(main_win) = app.get_webview_window("main") {
-        let (w, h) = island_window_dimensions(active_display.has_notch, is_collapsed, alert_active);
+        let (w, h) = island_window_dimensions(
+            active_display.has_notch,
+            is_collapsed,
+            alert_active,
+            approval_active,
+        );
         apply_macos_display_top_center_frame(&main_win, &active_display, w, h);
         let _ = app.emit_to(
             "main",
@@ -654,7 +668,7 @@ pub(crate) fn sync_island_displays(
             continue;
         }
         let label = format!("island-mirror-{}", display.index);
-        let (w, h) = island_pill_dimensions(display.has_notch, alert_active);
+        let (w, h) = island_pill_dimensions(display.has_notch, alert_active, approval_active);
         let url_path = format!(
             "index.html?role=island-mirror&display={}&notch={}",
             display.index,
@@ -716,8 +730,14 @@ pub(crate) fn apply_layout_window_geometry(
             resolved_active_display(&displays, &tray_cache, display_mode);
         let alert_active =
             island_collapsed && tray_cache.island_alert_active.load(Ordering::SeqCst);
-        let (width, height) =
-            island_window_dimensions(active_display.has_notch, island_collapsed, alert_active);
+        let approval_active =
+            island_collapsed && tray_cache.island_approval_active.load(Ordering::SeqCst);
+        let (width, height) = island_window_dimensions(
+            active_display.has_notch,
+            island_collapsed,
+            alert_active,
+            approval_active,
+        );
         apply_macos_display_top_center_frame(&window, &active_display, width, height);
         let _ = app.emit_to(
             "main",
@@ -749,6 +769,7 @@ fn apply_alert_frame_on_pills(app: &tauri::AppHandle, alert_active: bool) {
     let Some(tray_cache) = app.try_state::<Arc<TrayRuntimeCache>>() else {
         return;
     };
+    let approval_active = tray_cache.island_approval_active.load(Ordering::SeqCst);
     let display_mode = *prefs_state.dynamic_island_display.borrow();
     let displays = query_macos_displays(app);
     let (active_idx, active_display) =
@@ -756,7 +777,8 @@ fn apply_alert_frame_on_pills(app: &tauri::AppHandle, alert_active: bool) {
 
     if tray_cache.island_collapsed.load(Ordering::SeqCst) {
         if let Some(window) = app.get_webview_window("main") {
-            let (w, h) = island_pill_dimensions(active_display.has_notch, alert_active);
+            let (w, h) =
+                island_pill_dimensions(active_display.has_notch, alert_active, approval_active);
             apply_macos_display_top_center_frame(&window, &active_display, w, h);
             if !window.is_visible().unwrap_or(false) {
                 let _ = window.show();
@@ -771,10 +793,25 @@ fn apply_alert_frame_on_pills(app: &tauri::AppHandle, alert_active: bool) {
             }
             let label = format!("island-mirror-{}", display.index);
             if let Some(mirror) = app.get_webview_window(&label) {
-                let (w, h) = island_pill_dimensions(display.has_notch, alert_active);
+                let (w, h) =
+                    island_pill_dimensions(display.has_notch, alert_active, approval_active);
                 apply_macos_display_top_center_frame(&mirror, display, w, h);
             }
         }
+    }
+}
+
+pub(crate) fn sync_island_approval_frame(app: &tauri::AppHandle, active: bool) {
+    let Some(tray_cache) = app.try_state::<Arc<TrayRuntimeCache>>() else {
+        return;
+    };
+    if tray_cache
+        .island_approval_active
+        .swap(active, Ordering::SeqCst)
+        != active
+    {
+        let alert_active = tray_cache.island_alert_active.load(Ordering::SeqCst);
+        apply_alert_frame_on_pills(app, alert_active);
     }
 }
 
@@ -1180,13 +1217,19 @@ pub(crate) fn spawn_cursor_watcher(
                 }
 
                 let alert_active = tray_cache.island_alert_active.load(Ordering::SeqCst);
+                let approval_active = tray_cache.island_approval_active.load(Ordering::SeqCst);
                 let hit_display = if display_mode == DynamicIslandDisplayMode::AllDisplays {
                     prev_displays.iter().find(|d| {
-                        let (pw, ph) = island_pill_dimensions(d.has_notch, alert_active);
+                        let (pw, ph) =
+                            island_pill_dimensions(d.has_notch, alert_active, approval_active);
                         point_in_display_pill(d, cx, cy, pw, ph)
                     })
                 } else {
-                    let (pw, ph) = island_pill_dimensions(active_display.has_notch, alert_active);
+                    let (pw, ph) = island_pill_dimensions(
+                        active_display.has_notch,
+                        alert_active,
+                        approval_active,
+                    );
                     point_in_display_pill(&active_display, cx, cy, pw, ph)
                         .then_some(&active_display)
                 };
@@ -1199,7 +1242,10 @@ pub(crate) fn spawn_cursor_watcher(
                         inside_streak = 1;
                     }
                     let last_collapse = tray_cache.last_collapse_unix_ms.load(Ordering::SeqCst);
-                    if inside_streak >= 2 && now_ms.saturating_sub(last_collapse) > 400 {
+                    if !approval_active
+                        && inside_streak >= 2
+                        && now_ms.saturating_sub(last_collapse) > 400
+                    {
                         inside_streak = 0;
                         inside_display = None;
                         expand_island_on_display(&app, &tray_cache, display_mode, hit.index, false);
@@ -1348,14 +1394,28 @@ mod tests {
 
     #[test]
     fn island_window_dimensions_switch_between_pill_and_expanded() {
-        assert_eq!(island_window_dimensions(true, true, false), (488.0, 32.0));
-        assert_eq!(island_window_dimensions(true, true, true), (488.0, 58.0));
         assert_eq!(
-            island_window_dimensions(true, false, false),
+            island_window_dimensions(true, true, false, false),
+            (488.0, 32.0)
+        );
+        assert_eq!(
+            island_window_dimensions(true, true, true, false),
+            (488.0, 58.0)
+        );
+        assert_eq!(
+            island_window_dimensions(true, true, false, true),
+            (488.0, 88.0)
+        );
+        assert_eq!(
+            island_window_dimensions(false, true, true, true),
+            (360.0, 88.0)
+        );
+        assert_eq!(
+            island_window_dimensions(true, false, false, false),
             ISLAND_EXPANDED_SIZE
         );
         assert_eq!(
-            island_window_dimensions(false, false, true),
+            island_window_dimensions(false, false, true, false),
             ISLAND_EXPANDED_SIZE
         );
     }
@@ -1395,7 +1455,7 @@ mod tests {
         );
         assert_eq!(display_containing_cg_point(&displays, 5000.0, 0.0), None);
 
-        let (pw, ph) = island_pill_dimensions(false, false);
+        let (pw, ph) = island_pill_dimensions(false, false, false);
         // External monitor center X = 1728 + 1280 = 3008, top cg_y = -323
         assert!(point_in_display_pill(&displays[1], 3008.0, -310.0, pw, ph));
         assert!(!point_in_display_pill(&displays[1], 3008.0, 0.0, pw, ph));

@@ -8,6 +8,7 @@ pub struct ActuationLease {
     timeout: Duration,
     last_heartbeat: Instant,
     manual_fans: BTreeSet<usize>,
+    charge_inhibited: bool,
     retry_at: Option<Instant>,
 }
 
@@ -17,6 +18,7 @@ impl ActuationLease {
             timeout,
             last_heartbeat: now,
             manual_fans: BTreeSet::new(),
+            charge_inhibited: false,
             retry_at: None,
         }
     }
@@ -30,7 +32,10 @@ impl ActuationLease {
         if self.retry_at.is_some()
             && matches!(
                 command,
-                FanCommand::SetTarget { .. } | FanCommand::Heartbeat | FanCommand::Status
+                FanCommand::SetTarget { .. }
+                    | FanCommand::Heartbeat
+                    | FanCommand::Status
+                    | FanCommand::SetChargingEnabled { enabled: false }
             )
         {
             return FanResponse::Error {
@@ -59,6 +64,14 @@ impl ActuationLease {
             (FanCommand::SystemAuto { fan_id }, Ok(FanResponse::Ok)) => {
                 self.set_system_auto(*fan_id, now)
             }
+            (FanCommand::SetChargingEnabled { enabled: false }, Ok(FanResponse::Ok)) => {
+                self.charge_inhibited = true;
+                self.heartbeat(now);
+            }
+            (FanCommand::SetChargingEnabled { enabled: true }, Ok(FanResponse::Ok)) => {
+                self.charge_inhibited = false;
+                self.heartbeat(now);
+            }
             _ => (),
         }
         match outcome {
@@ -73,7 +86,7 @@ impl ActuationLease {
         if let Some(retry_at) = self.retry_at {
             return now >= retry_at;
         }
-        !self.manual_fans.is_empty()
+        (!self.manual_fans.is_empty() || self.charge_inhibited)
             && now.saturating_duration_since(self.last_heartbeat) >= self.timeout
     }
 
@@ -93,6 +106,7 @@ impl ActuationLease {
 
     fn restored_all(&mut self, now: Instant) {
         self.manual_fans.clear();
+        self.charge_inhibited = false;
         self.heartbeat(now);
     }
 }
@@ -391,5 +405,90 @@ mod tests {
 
         assert!(!lease.should_restore(started + Duration::from_secs(10)));
         assert!(lease.should_restore(started + Duration::from_secs(11)));
+    }
+
+    struct ChargeFixture {
+        charging_enabled: bool,
+        restored: bool,
+    }
+    impl FanHardware for ChargeFixture {
+        fn envelopes(&self) -> Result<Vec<FanEnvelope>, String> {
+            Ok(Vec::new())
+        }
+        fn set_target(&mut self, _fan_id: usize, _rpm: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn system_auto(&mut self, _fan_id: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore_all(&mut self) -> Result<(), String> {
+            self.restored = true;
+            self.charging_enabled = true;
+            Ok(())
+        }
+        fn set_charging_enabled(&mut self, enabled: bool) -> Result<(), String> {
+            self.charging_enabled = enabled;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn charge_inhibit_triggers_lease_restore_and_clears_on_enable() {
+        let started = Instant::now();
+        let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+        let mut hw = ChargeFixture {
+            charging_enabled: true,
+            restored: false,
+        };
+        assert_eq!(
+            lease.execute(
+                FanCommand::SetChargingEnabled { enabled: false },
+                &mut hw,
+                || started
+            ),
+            FanResponse::Ok
+        );
+        assert!(!hw.charging_enabled);
+        assert!(!lease.should_restore(started + Duration::from_secs(4)));
+        assert!(lease.should_restore(started + Duration::from_secs(5)));
+
+        assert_eq!(
+            lease.execute(FanCommand::RestoreAll, &mut hw, || {
+                started + Duration::from_secs(5)
+            }),
+            FanResponse::Ok
+        );
+        assert!(hw.restored);
+        assert!(hw.charging_enabled);
+        assert!(!lease.should_restore(started + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn reasserting_charge_inhibit_keeps_the_lease_alive() {
+        // The app loop re-asserts SetChargingEnabled(false) every telemetry
+        // tick; each write is also the heartbeat the fail-safe lease needs.
+        let started = Instant::now();
+        let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+        let mut hw = ChargeFixture {
+            charging_enabled: true,
+            restored: false,
+        };
+        let mut now = started;
+        lease.execute(
+            FanCommand::SetChargingEnabled { enabled: false },
+            &mut hw,
+            || now,
+        );
+        for _ in 0..10 {
+            now += Duration::from_secs(2);
+            assert!(!lease.should_restore(now));
+            lease.execute(
+                FanCommand::SetChargingEnabled { enabled: false },
+                &mut hw,
+                || now,
+            );
+        }
+        assert!(!lease.should_restore(now + Duration::from_secs(4)));
+        assert!(lease.should_restore(now + Duration::from_secs(5)));
     }
 }

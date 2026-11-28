@@ -67,6 +67,12 @@ pub struct ProcessReading {
     pub primary_pid: u32,
     #[serde(default)]
     pub is_paused: bool,
+    #[serde(default)]
+    pub energy_mw: Option<f64>,
+    #[serde(default)]
+    pub disk_io_bps: f64,
+    #[serde(default)]
+    pub phys_footprint_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -138,6 +144,9 @@ impl HardwareTelemetrySnapshot {
                     process_count: 6,
                     primary_pid: 4242,
                     is_paused: false,
+                    energy_mw: Some(1250.0),
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: Some(1420.0),
                 }],
             },
             fan_actuation_status: FanActuationStatus::Ready,

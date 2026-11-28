@@ -145,6 +145,31 @@ pub fn heartbeat() -> Result<(), String> {
     expect_ok(command(FanCommand::Heartbeat)?)
 }
 
+pub fn charge_control_status() -> Result<(bool, Option<bool>, String), String> {
+    match command(FanCommand::ChargeControlStatus)? {
+        FanResponse::ChargeControl {
+            supported,
+            charging_enabled,
+            backend,
+        } => Ok((supported, charging_enabled, backend)),
+        _ => Err("unexpected charge control response from helper".into()),
+    }
+}
+
+pub fn set_charging_enabled(enabled: bool) -> Result<(), String> {
+    expect_ok(command(FanCommand::SetChargingEnabled { enabled })?)
+}
+
+pub fn set_power_mode(mode: &str) -> Result<(), String> {
+    expect_ok(command(FanCommand::SetPowerMode {
+        mode: mode.to_string(),
+    })?)
+}
+
+pub fn purge_ram() -> Result<(), String> {
+    expect_ok(command(FanCommand::PurgeRam)?)
+}
+
 fn expect_ok(response: FanResponse) -> Result<(), String> {
     if response == FanResponse::Ok {
         Ok(())

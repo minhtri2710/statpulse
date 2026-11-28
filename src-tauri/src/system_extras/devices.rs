@@ -278,11 +278,27 @@ fn parse_peak_bw_from_brand(brand: &str) -> f64 {
         return 0.0;
     }
     if lower.contains("ultra") {
-        800.0
+        if lower.contains("m3") || lower.contains("m4") || lower.contains("m5") {
+            819.0
+        } else {
+            800.0
+        }
     } else if lower.contains("max") {
-        400.0
+        if lower.contains("m4") || lower.contains("m5") {
+            546.0
+        } else {
+            400.0
+        }
     } else if lower.contains("pro") {
-        200.0
+        if lower.contains("m4") || lower.contains("m5") {
+            273.0
+        } else if lower.contains("m3") {
+            150.0
+        } else {
+            200.0
+        }
+    } else if lower.contains("m5") {
+        153.0
     } else if lower.contains("m4") {
         120.0
     } else if lower.contains("m3") || lower.contains("m2") {
@@ -292,6 +308,35 @@ fn parse_peak_bw_from_brand(brand: &str) -> f64 {
     } else {
         0.0
     }
+}
+
+pub fn parse_pmset_power_mode(raw: &str) -> String {
+    let mut low_power = false;
+    let mut power_mode_val: Option<u8> = None;
+    for line in raw.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("lowpowermode") {
+            if rest.trim() == "1" {
+                low_power = true;
+            }
+        } else if let Some(rest) = lower.strip_prefix("powermode") {
+            if let Ok(v) = rest.trim().parse::<u8>() {
+                power_mode_val = Some(v);
+            }
+        }
+    }
+    match power_mode_val {
+        Some(1) => "low".to_string(),
+        Some(2) => "high".to_string(),
+        Some(0) if !low_power => "auto".to_string(),
+        _ if low_power => "low".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn read_macos_power_mode() -> String {
+    let raw = cmd_stdout("/usr/bin/pmset", &["-g"]).unwrap_or_default();
+    parse_pmset_power_mode(&raw)
 }
 
 fn detect_apple_silicon_peak_bw_gbps() -> f64 {
@@ -506,6 +551,29 @@ mod tests {
         assert_eq!(bh.voltage_v, Some(12.6));
         assert_eq!(bh.amperage_ma, Some(-1420));
         assert_eq!(bh.time_remaining_min, Some(185));
+    }
+
+    #[test]
+    fn parses_apple_silicon_peak_bw_and_power_mode() {
+        assert_eq!(parse_peak_bw_from_brand("Apple M4 Max"), 546.0);
+        assert_eq!(parse_peak_bw_from_brand("Apple M4 Pro"), 273.0);
+        assert_eq!(parse_peak_bw_from_brand("Apple M3 Pro"), 150.0);
+        assert_eq!(parse_peak_bw_from_brand("Apple M3 Ultra"), 819.0);
+        assert_eq!(parse_peak_bw_from_brand("Apple M5"), 153.0);
+        assert_eq!(parse_peak_bw_from_brand("Apple M1"), 68.0);
+
+        assert_eq!(
+            parse_pmset_power_mode(" lowpowermode         1\n powermode            1"),
+            "low"
+        );
+        assert_eq!(
+            parse_pmset_power_mode(" lowpowermode         0\n powermode            2"),
+            "high"
+        );
+        assert_eq!(
+            parse_pmset_power_mode(" lowpowermode         0\n powermode            0"),
+            "auto"
+        );
     }
 
     #[cfg(target_os = "macos")]

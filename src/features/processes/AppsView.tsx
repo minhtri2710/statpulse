@@ -16,8 +16,8 @@ interface AppsViewProps {
   packageWatts: number;
   appSearch: string;
   setAppSearch: (q: string) => void;
-  appSort: "cpu" | "mem" | "energy";
-  setAppSort: (sort: "cpu" | "mem" | "energy") => void;
+  appSort: "cpu" | "mem" | "energy" | "disk";
+  setAppSort: (sort: "cpu" | "mem" | "energy" | "disk") => void;
   expandedAppName: string | null;
   setExpandedAppName: (name: string | null) => void;
   processInspections: Record<number, ProcessInspection>;
@@ -61,12 +61,19 @@ export const AppsView = ({
     const q = appSearch.trim().toLowerCase();
     const list = q ? processes.filter((p) => p.name.toLowerCase().includes(q)) : [...processes];
     if (appSort === "mem") {
-      return [...list].sort((a, b) => b.memory_mb - a.memory_mb);
+      return [...list].sort(
+        (a, b) => (b.phys_footprint_mb ?? b.memory_mb) - (a.phys_footprint_mb ?? a.memory_mb),
+      );
     }
     if (appSort === "energy") {
-      return [...list].sort(
-        (a, b) => b.cpu_percent * 2 + b.memory_mb * 0.01 - (a.cpu_percent * 2 + a.memory_mb * 0.01),
-      );
+      return [...list].sort((a, b) => {
+        const ea = a.energy_mw ?? a.cpu_percent * 120 + a.memory_mb * 0.5;
+        const eb = b.energy_mw ?? b.cpu_percent * 120 + b.memory_mb * 0.5;
+        return eb - ea;
+      });
+    }
+    if (appSort === "disk") {
+      return [...list].sort((a, b) => b.disk_io_bps - a.disk_io_bps);
     }
     return [...list].sort((a, b) => b.cpu_percent - a.cpu_percent);
   }, [processes, appSearch, appSort]);
@@ -153,7 +160,8 @@ export const AppsView = ({
                     [
                       { id: "cpu", label: "CPU" },
                       { id: "mem", label: "MEM" },
-                      { id: "energy", label: "ENERGY (mW)" },
+                      { id: "energy", label: "ENERGY" },
+                      { id: "disk", label: "DISK" },
                     ] as const
                   ).map((s) => (
                     <button
@@ -186,10 +194,23 @@ export const AppsView = ({
                   {filteredProcesses.map((proc) => {
                     const isOpen = expandedAppName === proc.name;
                     const inspection = processInspections[proc.primary_pid];
-                    const estMilliwatts =
-                      packageWatts > 0
-                        ? Math.round((proc.cpu_percent / totalProcCpu) * packageWatts * 1000)
-                        : null;
+                    const realMw =
+                      proc.energy_mw !== null && proc.energy_mw !== undefined
+                        ? Math.round(proc.energy_mw)
+                        : packageWatts > 0
+                          ? Math.round((proc.cpu_percent / totalProcCpu) * packageWatts * 1000)
+                          : null;
+                    const primaryMetric =
+                      appSort === "energy" && realMw !== null
+                        ? realMw >= 1000
+                          ? `${(realMw / 1000).toFixed(1)}W`
+                          : `${realMw}mW`
+                        : appSort === "disk"
+                          ? proc.disk_io_bps >= 1024 * 1024
+                            ? `${(proc.disk_io_bps / (1024 * 1024)).toFixed(1)}M/s`
+                            : `${Math.round(proc.disk_io_bps / 1024)}K/s`
+                          : `${proc.cpu_percent.toFixed(1)}%`;
+                    const memDisplayMb = proc.phys_footprint_mb ?? proc.memory_mb;
                     return (
                       <div key={proc.name} className="flex flex-col gap-1">
                         <button
@@ -218,12 +239,10 @@ export const AppsView = ({
                             )}
                           </span>
                           <b className="text-right font-mono text-[var(--acc)]">
-                            {appSort === "energy" && estMilliwatts !== null
-                              ? `${estMilliwatts}mW`
-                              : `${proc.cpu_percent.toFixed(1)}%`}
+                            {primaryMetric}
                           </b>
                           <span className="text-right font-mono text-[var(--sec)]">
-                            {formatMemory(proc.memory_mb)}
+                            {formatMemory(memDisplayMb)}
                           </span>
                           <span className="text-right font-mono text-[var(--sec)]">
                             ×{proc.process_count}

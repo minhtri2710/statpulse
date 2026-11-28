@@ -52,7 +52,15 @@ pub struct SsdHealthMetrics {
     pub device_model: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct HomebrewOutdatedInfo {
+    pub count: u32,
+    pub packages: Vec<String>,
+}
+
 static SSD_HEALTH_CACHE: SwrCache<SsdHealthMetrics> = SwrCache::new();
+static HOMEBREW_OUTDATED_CACHE: SwrCache<HomebrewOutdatedInfo> = SwrCache::new();
 
 static CACHE_SCAN_CACHE: SwrCache<Vec<RebuildableCacheItem>> = SwrCache::new();
 
@@ -73,7 +81,7 @@ pub fn set_workspace_roots(roots: Vec<String>) {
     super::EXTRAS_CACHE.invalidate();
 }
 
-fn current_workspace_roots() -> Vec<String> {
+pub(super) fn current_workspace_roots() -> Vec<String> {
     WORKSPACE_ROOTS
         .get_or_init(|| Mutex::new(default_workspace_roots()))
         .lock()
@@ -328,19 +336,62 @@ pub(super) fn collect_ssd_health() -> SsdHealthMetrics {
 }
 
 pub fn count_apfs_snapshots() -> u32 {
-    APFS_SNAPSHOT_CACHE.get_or_refresh(Duration::from_secs(60), || {
-        cmd_stdout("/usr/bin/tmutil", &["listlocalsnapshots", "/"])
-            .map(|raw| {
-                raw.lines()
-                    .filter(|l| l.trim().starts_with("com.apple.TimeMachine."))
-                    .count() as u32
-            })
-            .unwrap_or(0)
+    APFS_SNAPSHOT_CACHE.get_or_refresh(Duration::from_secs(60), read_apfs_snapshot_count_uncached)
+}
+
+fn read_apfs_snapshot_count_uncached() -> u32 {
+    cmd_stdout("/usr/bin/tmutil", &["listlocalsnapshots", "/"])
+        .map(|raw| {
+            raw.lines()
+                .filter(|l| l.trim().starts_with("com.apple.TimeMachine."))
+                .count() as u32
+        })
+        .unwrap_or(0)
+}
+
+pub fn thin_apfs_snapshots() -> Result<u32, String> {
+    let before = read_apfs_snapshot_count_uncached();
+    let output = std::process::Command::new("/usr/bin/tmutil")
+        .args(["thinlocalsnapshots", "/", "20000000000", "4"])
+        .output()
+        .map_err(|e| format!("Failed to invoke tmutil: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "tmutil thinlocalsnapshots failed".to_string()
+        } else {
+            stderr
+        });
+    }
+    let after = read_apfs_snapshot_count_uncached();
+    APFS_SNAPSHOT_CACHE.store(after);
+    super::EXTRAS_CACHE.invalidate();
+    Ok(before.saturating_sub(after))
+}
+
+pub(super) fn collect_homebrew_outdated() -> HomebrewOutdatedInfo {
+    HOMEBREW_OUTDATED_CACHE.get_or_refresh(Duration::from_secs(1800), || {
+        let Some(brew) = find_cli_binary(&["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) else {
+            return HomebrewOutdatedInfo::default();
+        };
+        let raw = cmd_stdout(brew, &["outdated", "--quiet"]).unwrap_or_default();
+        let all: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        let count = all.len() as u32;
+        HomebrewOutdatedInfo {
+            count,
+            packages: all.into_iter().take(12).collect(),
+        }
     })
 }
 
 pub fn run_nvme_benchmark() -> Result<DiskBenchmarkResult, String> {
     use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
 
     let size_mb: u32 = 64;
     let total_bytes = (size_mb as usize) * 1024 * 1024;
@@ -350,6 +401,10 @@ pub fn run_nvme_benchmark() -> Result<DiskBenchmarkResult, String> {
     let w_start = Instant::now();
     {
         let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
         for _ in 0..size_mb {
             file.write_all(&chunk).map_err(|e| e.to_string())?;
         }
@@ -360,6 +415,10 @@ pub fn run_nvme_benchmark() -> Result<DiskBenchmarkResult, String> {
     let r_start = Instant::now();
     {
         let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
         let mut read_buf = vec![0_u8; 1024 * 1024];
         while file.read(&mut read_buf).map_err(|e| e.to_string())? > 0 {}
     }

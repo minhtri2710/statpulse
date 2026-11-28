@@ -569,5 +569,15 @@ n/
             resolve_port_launcher(46409, "node", &shared_map).as_deref(),
             Some("Cursor")
         );
+
+        let pi_ps_raw = "\
+  52000   51000 /usr/local/bin/vite
+  51000       1 /Users/dev/.pi/agent/bin/pi
+";
+        let pi_map = parse_ps_parent_map(pi_ps_raw);
+        assert_eq!(
+            resolve_port_launcher(52000, "vite", &pi_map).as_deref(),
+            Some("Pi")
+        );
     }
 }

@@ -96,6 +96,9 @@ mod tests {
                     process_count: 4,
                     primary_pid: 4242,
                     is_paused: false,
+                    energy_mw: None,
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: None,
                 }],
             },
         };

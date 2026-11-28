@@ -1,7 +1,9 @@
+mod agent_hooks;
 mod alerts;
 mod app_update;
 mod application_preferences;
 mod awake;
+mod charge_policy;
 mod clock;
 pub mod fan_actuation;
 mod hardware_telemetry;
@@ -13,8 +15,10 @@ mod ports;
 mod power_management;
 mod proc_info;
 mod profile_files;
+mod prometheus_server;
 mod smc;
 mod system_extras;
+mod telemetry_history;
 mod thermal_policy;
 mod tray_menu;
 
@@ -64,9 +68,12 @@ struct TrayRuntimeCache {
     last_collapse_unix_ms: AtomicU64,
     island_peek_until_unix_ms: AtomicU64,
     island_alert_active: AtomicBool,
+    island_approval_active: AtomicBool,
     island_alert_seq: AtomicU64,
     prev_cam_or_mic_active: AtomicBool,
     keep_awake_active: AtomicBool,
+    bluetooth_seeded: AtomicBool,
+    seen_bluetooth_devices: Mutex<std::collections::HashSet<String>>,
     alerts: Mutex<alerts::AlertEvaluator>,
 }
 
@@ -542,6 +549,33 @@ pub(crate) fn publish_preferences(
     }
     if updated.workspace_roots != previous.workspace_roots {
         system_extras::set_workspace_roots(updated.workspace_roots.clone());
+    }
+    if updated.prometheus_exporter_enabled != previous.prometheus_exporter_enabled
+        || updated.prometheus_exporter_port != previous.prometheus_exporter_port
+    {
+        if let Some(prom) = app.try_state::<Arc<prometheus_server::PrometheusServerManager>>() {
+            prom.update(
+                updated.prometheus_exporter_enabled,
+                updated.prometheus_exporter_port,
+            );
+        }
+    }
+    if !updated.auto_duck_media_on_call && previous.auto_duck_media_on_call {
+        system_extras::sync_auto_ducking(false);
+    }
+    if updated.charge_limit != previous.charge_limit {
+        // A preference change (cap, sailing, heat, limiter toggle) reaches the
+        // hardware now instead of at the next telemetry tick.
+        if let Some(charge_rt) = app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>() {
+            let snap = cache.latest_snapshot.lock().unwrap().clone();
+            if let Some(battery) = snap.as_ref().and_then(extract_battery_reading).cloned() {
+                charge_policy::enforce_charge_policy(
+                    &updated.charge_limit,
+                    &battery,
+                    &mut charge_rt.lock().unwrap(),
+                );
+            }
+        }
     }
     if updated.keep_awake_rules != previous.keep_awake_rules {
         if let Some(awake_state) = app.try_state::<Arc<Mutex<awake::KeepAwakeManager>>>() {
@@ -1042,6 +1076,223 @@ async fn trigger_custom_alert(
     .await
 }
 
+#[tauri::command]
+async fn fetch_telemetry_history(
+    window: String,
+    history: tauri::State<'_, Arc<telemetry_history::TelemetryHistoryStore>>,
+) -> Result<telemetry_history::TelemetryHistoryPayload, String> {
+    let store = history.inner().clone();
+    blocking_command(move || Ok(store.get_payload(&window))).await
+}
+
+#[tauri::command]
+async fn toggle_telemetry_recording(
+    start: bool,
+    label: Option<String>,
+    history: tauri::State<'_, Arc<telemetry_history::TelemetryHistoryStore>>,
+) -> Result<telemetry_history::TelemetryHistoryPayload, String> {
+    let store = history.inner().clone();
+    blocking_command(move || Ok(store.toggle_recording(start, label))).await
+}
+
+#[tauri::command]
+async fn export_telemetry_history(
+    window: String,
+    format: String,
+    history: tauri::State<'_, Arc<telemetry_history::TelemetryHistoryStore>>,
+) -> Result<String, String> {
+    let store = history.inner().clone();
+    blocking_command(move || store.export_history(&window, &format)).await
+}
+
+fn extract_battery_reading(
+    snap: &HardwareTelemetrySnapshot,
+) -> Option<&hardware_telemetry::contract::BatteryReading> {
+    match &snap.battery {
+        Availability::Available { value } => Some(value),
+        _ => None,
+    }
+}
+
+fn build_charge_control_state(
+    prefs: &ApplicationPreferences,
+    snap: Option<&HardwareTelemetrySnapshot>,
+    runtime: &charge_policy::ChargePolicyRuntime,
+) -> charge_policy::ChargeControlState {
+    let helper_ready = client::cached_status() == FanActuationStatus::Ready;
+    let (supported, hardware_charging_enabled, backend) = client::charge_control_status()
+        .unwrap_or_else(|_| (false, None, "unavailable".to_string()));
+    let holding_reason = if let Some(bat) = snap.and_then(extract_battery_reading) {
+        let mut temp_runtime = runtime.clone();
+        charge_policy::evaluate_charge_policy(&prefs.charge_limit, &mut temp_runtime, bat).1
+    } else {
+        runtime.last_reason.clone()
+    };
+    charge_policy::ChargeControlState {
+        supported,
+        backend,
+        helper_ready,
+        charging_enabled: hardware_charging_enabled,
+        holding_reason,
+        top_up_active: runtime.top_up_active,
+        power_mode: system_extras::read_macos_power_mode(),
+    }
+}
+
+#[tauri::command]
+async fn fetch_charge_control_status(
+    prefs_state: tauri::State<'_, Arc<ApplicationPreferencesState>>,
+    tray_cache: tauri::State<'_, Arc<TrayRuntimeCache>>,
+    charge_runtime: tauri::State<'_, Arc<Mutex<charge_policy::ChargePolicyRuntime>>>,
+) -> Result<charge_policy::ChargeControlState, String> {
+    let prefs_state = prefs_state.inner().clone();
+    let tray_cache = tray_cache.inner().clone();
+    let charge_runtime = charge_runtime.inner().clone();
+    blocking_command(move || {
+        let prefs = prefs_state.preferences.lock().unwrap().current();
+        let snap = tray_cache.latest_snapshot.lock().unwrap().clone();
+        let rt = charge_runtime.lock().unwrap().clone();
+        Ok(build_charge_control_state(&prefs, snap.as_ref(), &rt))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn trigger_charge_top_up(
+    enabled: bool,
+    prefs_state: tauri::State<'_, Arc<ApplicationPreferencesState>>,
+    tray_cache: tauri::State<'_, Arc<TrayRuntimeCache>>,
+    charge_runtime: tauri::State<'_, Arc<Mutex<charge_policy::ChargePolicyRuntime>>>,
+) -> Result<charge_policy::ChargeControlState, String> {
+    let prefs_state = prefs_state.inner().clone();
+    let tray_cache = tray_cache.inner().clone();
+    let charge_runtime = charge_runtime.inner().clone();
+    blocking_command(move || {
+        let prefs = prefs_state.preferences.lock().unwrap().current();
+        let snap = tray_cache
+            .latest_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(telemetry_snapshot);
+        let mut rt = charge_runtime.lock().unwrap();
+        rt.top_up_active = enabled;
+        if let Some(bat) = extract_battery_reading(&snap) {
+            charge_policy::enforce_charge_policy(&prefs.charge_limit, bat, &mut rt);
+        }
+        Ok(build_charge_control_state(&prefs, Some(&snap), &rt))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fetch_macos_power_mode() -> Result<String, String> {
+    blocking_command(|| Ok(system_extras::read_macos_power_mode())).await
+}
+
+#[tauri::command]
+async fn set_macos_power_mode(mode: String) -> Result<String, String> {
+    blocking_command(move || {
+        client::set_power_mode(&mode)?;
+        Ok(system_extras::read_macos_power_mode())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fetch_agent_hook_status(
+    hooks_state: tauri::State<'_, Arc<agent_hooks::AgentHooksState>>,
+) -> Result<agent_hooks::AgentHookStatus, String> {
+    let hooks = hooks_state.inner().clone();
+    blocking_command(move || Ok(hooks.status())).await
+}
+
+#[tauri::command]
+async fn resolve_agent_approval(
+    app: tauri::AppHandle,
+    id: String,
+    decision: String,
+    hooks_state: tauri::State<'_, Arc<agent_hooks::AgentHooksState>>,
+) -> Result<agent_hooks::AgentHookStatus, String> {
+    let hooks = hooks_state.inner().clone();
+    blocking_command(move || {
+        hooks.resolve_approval(&id, &decision)?;
+        let status = hooks.status();
+        let _ = app.emit("agent-hooks-updated", &status);
+        native_window::sync_island_approval_frame(&app, !status.pending_approvals.is_empty());
+        Ok(status)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn install_claude_hooks(
+    app: tauri::AppHandle,
+    enable: bool,
+    hooks_state: tauri::State<'_, Arc<agent_hooks::AgentHooksState>>,
+) -> Result<agent_hooks::AgentHookStatus, String> {
+    let hooks = hooks_state.inner().clone();
+    blocking_command(move || {
+        agent_hooks::install_claude_code_hooks(enable, None)?;
+        let status = hooks.status();
+        let _ = app.emit("agent-hooks-updated", &status);
+        Ok(status)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_app_audio_volume(
+    app: tauri::AppHandle,
+    pid: u32,
+    object_id: u32,
+    volume: f32,
+    muted: bool,
+) -> Result<system_extras::AudioSnapshot, String> {
+    blocking_command(move || {
+        let audio = system_extras::set_app_audio_volume(pid, object_id, volume, muted)?;
+        let _ = app.emit("audio-snapshot-updated", &audio);
+        Ok(audio)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn benchmark_local_llm(
+    id: String,
+    model: String,
+    runtime: String,
+) -> Result<system_extras::LlmBenchmarkResult, String> {
+    blocking_command(move || system_extras::benchmark_local_llm(&id, &model, &runtime)).await
+}
+
+#[tauri::command]
+async fn stop_local_llm(
+    id: String,
+    name: String,
+    runtime: String,
+) -> Result<Vec<system_extras::OllamaModelItem>, String> {
+    blocking_command(move || system_extras::stop_local_llm(&id, &name, &runtime)).await
+}
+
+#[tauri::command]
+async fn fetch_container_logs(id: String, tail: u32) -> Result<String, String> {
+    blocking_command(move || system_extras::fetch_container_logs(&id, tail)).await
+}
+
+#[tauri::command]
+async fn toggle_launch_agent(
+    plist_path: String,
+    enable: bool,
+) -> Result<Vec<system_extras::LaunchAgentItem>, String> {
+    blocking_command(move || system_extras::toggle_launch_agent(&plist_path, enable)).await
+}
+
+#[tauri::command]
+async fn thin_apfs_snapshots() -> Result<u32, String> {
+    blocking_command(system_extras::thin_apfs_snapshots).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     app_update::capture_launch_marker();
@@ -1104,7 +1355,23 @@ pub fn run() {
             prepare_app_update,
             install_prepared_app_update,
             discard_prepared_app_update,
-            confirm_update_startup
+            confirm_update_startup,
+            fetch_telemetry_history,
+            toggle_telemetry_recording,
+            export_telemetry_history,
+            fetch_charge_control_status,
+            trigger_charge_top_up,
+            fetch_macos_power_mode,
+            set_macos_power_mode,
+            fetch_agent_hook_status,
+            resolve_agent_approval,
+            install_claude_hooks,
+            set_app_audio_volume,
+            benchmark_local_llm,
+            stop_local_llm,
+            fetch_container_logs,
+            toggle_launch_agent,
+            thin_apfs_snapshots
         ])
         .setup(move |_app| {
             #[cfg(target_os = "macos")]
@@ -1112,15 +1379,45 @@ pub fn run() {
 
             let app_handle = _app.handle().clone();
             let login_item = MacLoginItem::running()?;
-            let profile_files = ProfileFiles::new(
-                _app.path()
-                    .app_data_dir()
-                    .map_err(|error| error.to_string())?,
-            );
+            let app_data_dir = _app
+                .path()
+                .app_data_dir()
+                .map_err(|error| error.to_string())?;
+            let profile_files = ProfileFiles::new(app_data_dir.clone());
             profile_files
                 .recover(&mut login_item.clone())
                 .map_err(|error| format!("configuration import recovery failed: {error}"))?;
             _app.manage(profile_files.clone());
+
+            let history_store = Arc::new(telemetry_history::TelemetryHistoryStore::new(Some(
+                app_data_dir.join("telemetry-history.json"),
+            )));
+            _app.manage(history_store.clone());
+
+            let charge_runtime =
+                Arc::new(Mutex::new(charge_policy::ChargePolicyRuntime::default()));
+            _app.manage(charge_runtime.clone());
+
+            let hooks_state = Arc::new(agent_hooks::AgentHooksState::new(
+                agent_hooks::resolve_hook_socket_path(Some(&app_data_dir)),
+            ));
+            _app.manage(hooks_state.clone());
+            agent_hooks::spawn_hook_server(hooks_state.clone());
+            {
+                let hooks_app = app_handle.clone();
+                let hooks_arc = hooks_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        hooks_arc.notify_handle().notified().await;
+                        let status = hooks_arc.status();
+                        let _ = hooks_app.emit("agent-hooks-updated", &status);
+                        native_window::sync_island_approval_frame(
+                            &hooks_app,
+                            !status.pending_approvals.is_empty(),
+                        );
+                    }
+                });
+            }
             let preferences =
                 ApplicationPreferencesModule::load(profile_files.clone(), login_item.clone())?;
             let (telemetry_interval, mut telemetry_interval_updates) =
@@ -1147,6 +1444,11 @@ pub fn run() {
             _app.manage(tray_cache.clone());
 
             let initial_prefs = preferences_state.preferences.lock().unwrap().current();
+            let prometheus_manager = Arc::new(prometheus_server::PrometheusServerManager::new(
+                initial_prefs.prometheus_exporter_enabled,
+                initial_prefs.prometheus_exporter_port,
+            ));
+            _app.manage(prometheus_manager);
             let awake_state = Arc::new(Mutex::new(awake::KeepAwakeManager::with_rules(
                 initial_prefs.keep_awake_rules,
             )));
@@ -1222,6 +1524,8 @@ pub fn run() {
             let hover_display_mode = preferences_state.dynamic_island_display.subscribe();
             let awake_state_loop = awake_state.clone();
             let cursor_cache = tray_cache.clone();
+            let history_loop = history_store.clone();
+            let charge_loop = charge_runtime.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick_count: u64 = 0;
                 loop {
@@ -1249,11 +1553,12 @@ pub fn run() {
                                 .get_webview_window("main")
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false);
-                            let need_procs = win_visible
-                                && !(current_layout == LayoutDensity::DynamicIsland
-                                    && island_collapsed);
-                            let snapshot = tray_telemetry_snapshot(need_procs);
                             let current_prefs = prefs_state.preferences.lock().unwrap().current();
+                            let need_procs = (win_visible
+                                && !(current_layout == LayoutDensity::DynamicIsland
+                                    && island_collapsed))
+                                || !current_prefs.auto_thermal.performance_apps.is_empty();
+                            let snapshot = tray_telemetry_snapshot(need_procs);
                             {
                                 let mut policy_guard = policy.lock().unwrap();
                                 policy_guard.apply_auto_thermal_triggers(
@@ -1272,6 +1577,8 @@ pub fn run() {
 
                     tick_count = tick_count.wrapping_add(1);
                     let history = tray_cache.record_snapshot(&data);
+                    let cached_extras = system_extras::latest_cached_snapshot();
+                    history_loop.record_sample(build_history_sample(&data, cached_extras.as_ref()));
                     tray_menu::update_tray_presentation(
                         &app_handle,
                         &data,
@@ -1280,7 +1587,6 @@ pub fn run() {
                     );
 
                     {
-                        let cached_extras = system_extras::latest_cached_snapshot();
                         let fired = tray_cache.alerts.lock().unwrap().evaluate(
                             data.captured_at_unix_ms,
                             &current_prefs.alerts,
@@ -1307,13 +1613,36 @@ pub fn run() {
                         }
                     }
 
+                    // The charge hold is re-asserted every tick: the helper's
+                    // fail-safe lease releases it after 5s without a heartbeat,
+                    // and any fan RestoreAll re-enables charging behind this
+                    // loop's back.
+                    let charge_active = current_prefs.charge_limit.enabled
+                        || charge_loop.lock().unwrap().last_applied_enabled == Some(false);
+                    if charge_active {
+                        if let Some(battery) = extract_battery_reading(&data).cloned() {
+                            let charge_prefs = current_prefs.charge_limit;
+                            let charge_arc = charge_loop.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                charge_policy::enforce_charge_policy(
+                                    &charge_prefs,
+                                    &battery,
+                                    &mut charge_arc.lock().unwrap(),
+                                );
+                            })
+                            .await;
+                        }
+                    }
+
                     if tick_count.is_multiple_of(4) {
                         let rules = awake_state_loop.lock().unwrap().rules();
                         let has_rules = rules.any_enabled();
                         let was_active = tray_cache.keep_awake_active.load(Ordering::Relaxed);
                         let is_island =
                             current_prefs.layout_density == LayoutDensity::DynamicIsland;
-                        if has_rules || was_active || is_island {
+                        let duck_enabled = current_prefs.auto_duck_media_on_call;
+                        let check_bt = is_island && tick_count.is_multiple_of(8);
+                        if has_rules || was_active || is_island || duck_enabled {
                             let awake_arc = awake_state_loop.clone();
                             let peek_app = app_handle.clone();
                             let peek_cache = tray_cache.clone();
@@ -1321,9 +1650,6 @@ pub fn run() {
                                 if has_rules {
                                     let conditions = awake::RuleConditions::observe(&rules);
                                     let mut manager = awake_arc.lock().unwrap();
-                                    // A rules change committed while the
-                                    // probes ran must not be evaluated with
-                                    // the stale observation.
                                     if manager.rules() == rules {
                                         let _ = manager.evaluate_rules(conditions);
                                     }
@@ -1338,6 +1664,7 @@ pub fn run() {
                                         tray_menu::sync_menu_awake(&peek_app, &status);
                                     }
                                 }
+                                system_extras::sync_auto_ducking(duck_enabled);
                                 if is_island {
                                     let cam_or_mic = system_extras::is_camera_or_mic_active();
                                     let prev = peek_cache
@@ -1353,6 +1680,38 @@ pub fn run() {
                                             native_window::ISLAND_PEEK_ALERT_MS,
                                         );
                                     }
+                                }
+                                if check_bt {
+                                    let devices = system_extras::collect_devices_snapshot();
+                                    let mut seen =
+                                        peek_cache.seen_bluetooth_devices.lock().unwrap();
+                                    let seeded =
+                                        peek_cache.bluetooth_seeded.swap(true, Ordering::SeqCst);
+                                    let connected_names: Vec<(String, Option<u8>)> = devices
+                                        .bluetooth
+                                        .iter()
+                                        .filter(|b| b.connected)
+                                        .map(|b| (b.name.clone(), b.battery_percent))
+                                        .collect();
+                                    if seeded {
+                                        for (name, bat) in &connected_names {
+                                            if !seen.contains(name) {
+                                                let detail = bat
+                                                    .map(|p| format!("Battery {p}%"))
+                                                    .unwrap_or_else(|| "Connected".into());
+                                                native_window::trigger_island_alert(
+                                                    &peek_app,
+                                                    format!("Bluetooth · {name}"),
+                                                    Some(detail),
+                                                    "info",
+                                                    Some("devices"),
+                                                    native_window::ISLAND_PEEK_ALERT_MS,
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    *seen = connected_names.into_iter().map(|(n, _)| n).collect();
                                 }
                             })
                             .await;
@@ -1382,13 +1741,33 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
+        .run(|app_handle, event| match event {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Opened { urls } = event {
+            tauri::RunEvent::Opened { urls } => {
                 for url in urls {
                     handle_deep_link_url(app_handle, url.as_str());
                 }
             }
+            tauri::RunEvent::Exit => {
+                macos_bridge::cleanup_audio_taps();
+                if let Some(history) =
+                    app_handle.try_state::<Arc<telemetry_history::TelemetryHistoryStore>>()
+                {
+                    let _ = history.flush();
+                }
+                if let Some(charge_rt) =
+                    app_handle.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>()
+                {
+                    if charge_rt
+                        .lock()
+                        .map(|rt| rt.last_applied_enabled == Some(false))
+                        .unwrap_or(false)
+                    {
+                        let _ = client::set_charging_enabled(true);
+                    }
+                }
+            }
+            _ => {}
         });
 }
 
@@ -1404,6 +1783,8 @@ pub(crate) enum DeepLinkAction {
     ToggleMicMute,
     KillPort(u16),
     QuickSwitch(crate::application_preferences::contract::QuickSwitchId),
+    ChargeTopUp,
+    SetPowerMode(String),
 }
 
 pub(crate) fn parse_deep_link(raw: &str) -> Option<DeepLinkAction> {
@@ -1468,6 +1849,11 @@ pub(crate) fn parse_deep_link(raw: &str) -> Option<DeepLinkAction> {
         "kill-port" => arg.parse::<u16>().ok().map(DeepLinkAction::KillPort),
         "quick-switch" => crate::application_preferences::contract::QuickSwitchId::from_id(arg)
             .map(DeepLinkAction::QuickSwitch),
+        "charge-topup" => Some(DeepLinkAction::ChargeTopUp),
+        "power-mode" => match arg.to_ascii_lowercase().as_str() {
+            "low" | "auto" | "high" => Some(DeepLinkAction::SetPowerMode(arg.to_ascii_lowercase())),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1557,8 +1943,125 @@ fn handle_deep_link_url(app: &tauri::AppHandle, raw_url: &str) {
                 })
                 .await;
             }
+            DeepLinkAction::ChargeTopUp => {
+                if let (Some(prefs), Some(cache), Some(charge_rt)) = (
+                    app.try_state::<Arc<ApplicationPreferencesState>>(),
+                    app.try_state::<Arc<TrayRuntimeCache>>(),
+                    app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>(),
+                ) {
+                    let prefs = prefs.inner().clone();
+                    let cache = cache.inner().clone();
+                    let charge_rt = charge_rt.inner().clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let current_prefs = prefs.preferences.lock().unwrap().current();
+                        let snap = cache
+                            .latest_snapshot
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(telemetry_snapshot);
+                        if let Some(bat) = extract_battery_reading(&snap) {
+                            let mut rt = charge_rt.lock().unwrap();
+                            rt.top_up_active = true;
+                            charge_policy::enforce_charge_policy(
+                                &current_prefs.charge_limit,
+                                bat,
+                                &mut rt,
+                            );
+                        }
+                    })
+                    .await;
+                }
+                native_window::trigger_island_alert(
+                    &app,
+                    "Charge Top Up 100%",
+                    Some("Until unplugged".into()),
+                    "info",
+                    Some("devices"),
+                    native_window::ISLAND_PEEK_ALERT_MS,
+                );
+            }
+            DeepLinkAction::SetPowerMode(mode) => {
+                let mode_clone = mode.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || client::set_power_mode(&mode_clone)).await;
+                if matches!(res, Ok(Ok(()))) {
+                    native_window::trigger_island_alert(
+                        &app,
+                        format!("Power Mode · {}", mode.to_uppercase()),
+                        None,
+                        "info",
+                        Some("devices"),
+                        native_window::ISLAND_PEEK_ALERT_MS,
+                    );
+                }
+            }
         }
     });
+}
+
+fn build_history_sample(
+    snap: &HardwareTelemetrySnapshot,
+    extras: Option<&system_extras::SystemExtrasSnapshot>,
+) -> telemetry_history::HistorySample {
+    let temp = match &snap.temperatures {
+        Availability::Available { value } => value.cpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let gpu_temp = match &snap.temperatures {
+        Availability::Available { value } => value.gpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let fan_rpm = match &snap.fans {
+        Availability::Available { value } => {
+            value.first().map(|f| f.speed_rpm as f64).unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    let cpu = match &snap.top_processes {
+        Availability::Available { value } => {
+            value.iter().map(|p| p.cpu_percent).sum::<f64>().min(100.0)
+        }
+        _ => 0.0,
+    };
+    let bat_power = match &snap.battery {
+        Availability::Available { value } => value.power_watts,
+        _ => None,
+    };
+    let sys_power = extras
+        .map(|e| e.silicon_power.package_watts)
+        .filter(|w| *w > 0.0)
+        .or(bat_power)
+        .unwrap_or(0.0);
+    let mem_pct = extras
+        .map(|e| {
+            if e.memory.total_gb > 0.0 {
+                (e.memory.used_gb / e.memory.total_gb * 100.0).min(100.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let (net_down_kbps, net_up_kbps) = extras
+        .map(|e| {
+            (
+                e.network.rx_bytes_per_sec / 1024.0,
+                e.network.tx_bytes_per_sec / 1024.0,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+
+    telemetry_history::HistorySample {
+        ts_ms: snap.captured_at_unix_ms,
+        temp,
+        cpu,
+        mem_pct,
+        fan_rpm,
+        sys_power,
+        gpu_pct: gpu_temp,
+        net_down_kbps,
+        net_up_kbps,
+    }
 }
 
 #[tauri::command]
@@ -1625,6 +2128,15 @@ mod deep_link_tests {
             parse_deep_link("statpulse://dust-blast"),
             Some(DeepLinkAction::DustBlast)
         );
+        assert_eq!(
+            parse_deep_link("statpulse://charge-topup"),
+            Some(DeepLinkAction::ChargeTopUp)
+        );
+        assert_eq!(
+            parse_deep_link("statpulse://power-mode/high"),
+            Some(DeepLinkAction::SetPowerMode("high".into()))
+        );
+        assert_eq!(parse_deep_link("statpulse://power-mode/invalid"), None);
         assert_eq!(parse_deep_link("https://example.com"), None);
         assert_eq!(parse_deep_link("statpulse://open/unknown"), None);
     }

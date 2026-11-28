@@ -2036,6 +2036,9 @@ mod tests {
                 process_count: 2,
                 primary_pid: 999,
                 is_paused: false,
+                energy_mw: None,
+                disk_io_bps: 0.0,
+                phys_footprint_mb: None,
             }],
         };
         state.apply_auto_thermal_triggers(&triggers, &snap);

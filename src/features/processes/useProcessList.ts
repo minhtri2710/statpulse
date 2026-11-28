@@ -8,7 +8,7 @@ import type { ActionFeedback } from "../useTransient";
 // polling supplies truth.
 export function useProcessList(onAfterSignal: () => void) {
   const [appSearch, setAppSearch] = useState("");
-  const [appSort, setAppSort] = useState<"cpu" | "mem" | "energy">("cpu");
+  const [appSort, setAppSort] = useState<"cpu" | "mem" | "energy" | "disk">("cpu");
   const [expandedAppName, setExpandedAppName] = useState<string | null>(null);
   const [processInspections, setProcessInspections] = useState<
     Record<number, ProcessInspection>

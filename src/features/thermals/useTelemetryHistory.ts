@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { HardwareTelemetrySnapshot } from "../../types";
+import type {
+  HardwareTelemetrySnapshot,
+  TelemetryHistoryPayload,
+} from "../../types";
 import {
   appendLiveSample,
   compactHistory,
@@ -15,18 +18,6 @@ import { useTransientValue } from "../useTransient";
 
 const LONG_HISTORY_STORAGE_KEY = "statpulse.long_history.v1";
 
-type RecordedSample = {
-  time: number;
-  cpu: number;
-  gpu: number | null;
-  fan: number | null;
-  watts: number | null;
-  memGb: number | null;
-};
-
-// Hydrate the persisted v1 array defensively, then compact relative to the
-// newest usable observation — never against the wall clock, so fixtures and
-// resumed windows retain their early peaks.
 function loadLongHistory(): HistorySample[] {
   try {
     const raw = localStorage.getItem(LONG_HISTORY_STORAGE_KEY);
@@ -44,23 +35,17 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
   const [history, setHistory] = useState<HistorySample[]>([]);
   const [longHistory, setLongHistory] = useState<HistorySample[]>(() => loadLongHistory());
   const [historyWindow, setHistoryWindow] = useState<HistoryWindow>("2m");
+  const [backendPayload, setBackendPayload] = useState<TelemetryHistoryPayload | null>(null);
   const lastLongSampleRef = useRef<number>(0);
   const lastCaptureMs = useRef<number | null>(null);
   const memoryGbRef = useRef<number | null>(null);
   memoryGbRef.current = memoryGb;
-  // Recorded rows live in a ref: the telemetry listener is long-lived and a
-  // state array would be both stale inside its closure and O(n) to extend.
-  const samplesRef = useRef<RecordedSample[] | null>(null);
-  const [recordedCount, setRecordedCount] = useState<number | null>(null);
   const [sessionExportMsg, flashSessionExportMsg] = useTransientValue<string>(4000);
 
   const recordSnapshot = useCallback((snapshot: HardwareTelemetrySnapshot) => {
     const capturedAt = snapshot.captured_at_unix_ms;
     const lastCapture = lastCaptureMs.current;
     if (lastCapture !== null && capturedAt <= lastCapture) {
-      // Tray-reuse replies can be duplicates or older; they are dropped. A
-      // large backward step means the wall clock was adjusted, so the dedup
-      // baseline resets rather than muting every future sample.
       if (lastCapture - capturedAt <= 60_000) return;
     }
     lastCaptureMs.current = capturedAt;
@@ -84,21 +69,6 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
 
     setHistory((previous) => appendLiveSample(previous, sample));
 
-    const recordedRows = samplesRef.current;
-    if (recordedRows !== null) {
-      recordedRows.push({
-        time: sample.time,
-        cpu,
-        gpu: temps?.gpu_celsius ?? null,
-        fan: fanList[0]?.speed_rpm ?? null,
-        watts: bat?.power_watts ?? null,
-        memGb: memoryGbRef.current,
-      });
-      setRecordedCount(recordedRows.length);
-    }
-
-    // A backward wall-clock jump invalidates the throttle and any rows dated
-    // in the future of the newest real observation.
     if (lastLongSampleRef.current - sample.time > LONG_SAMPLE_INTERVAL_MS) {
       lastLongSampleRef.current = 0;
       setLongHistory((prev) => prev.filter((row) => row.time <= sample.time));
@@ -127,8 +97,24 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
     };
   }, [recordSnapshot]);
 
-  // Persisted only after a real append (lastLongSampleRef > 0), so the
-  // restored history is not rewritten on mount.
+  useEffect(() => {
+    if (collapsed) return;
+    let cancelled = false;
+    const syncBackend = () => {
+      invoke<TelemetryHistoryPayload>("fetch_telemetry_history", { window: historyWindow })
+        .then((payload) => {
+          if (!cancelled) setBackendPayload(payload);
+        })
+        .catch(() => {});
+    };
+    syncBackend();
+    const id = window.setInterval(syncBackend, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [collapsed, historyWindow]);
+
   useEffect(() => {
     if (lastLongSampleRef.current === 0) return;
     try {
@@ -137,62 +123,69 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
     }
   }, [longHistory]);
 
+  const recordingActive = backendPayload?.recording_active ?? false;
+  const recordedCount = recordingActive ? (backendPayload?.active_recording_samples ?? 0) : null;
+
   const toggleRecording = async () => {
-    if (recordedCount === null) {
-      samplesRef.current = [];
-      setRecordedCount(0);
-      flashSessionExportMsg(null);
-      return;
-    }
-    // Detach the buffer synchronously: telemetry events between here and the
-    // awaited clipboard write must not land in the report.
-    const recordedSamples = samplesRef.current ?? [];
-    samplesRef.current = null;
-    setRecordedCount(null);
-    if (recordedSamples.length === 0) {
-      flashSessionExportMsg("No telemetry samples captured.");
-      return;
-    }
-    const maxCpu = recordedSamples.reduce((peak, s) => Math.max(peak, s.cpu), -Infinity);
-    const avgCpu = recordedSamples.reduce((a, s) => a + s.cpu, 0) / recordedSamples.length;
-    const maxFan = recordedSamples.reduce(
-      (peak, s) => (s.fan !== null ? Math.max(peak, s.fan) : peak),
-      0,
-    );
-    const watts = recordedSamples.flatMap((s) => (s.watts !== null ? [s.watts] : []));
-    const avgWatts = watts.length > 0 ? watts.reduce((a, b) => a + b, 0) / watts.length : 0;
-    const csvRows = [
-      "timestamp,cpu_c,gpu_c,fan_rpm,package_watts,mem_gb",
-      ...recordedSamples.map(
-        (s) =>
-          `${new Date(s.time).toISOString()},${s.cpu.toFixed(1)},${s.gpu?.toFixed(1) ?? ""},${s.fan ?? ""},${s.watts?.toFixed(1) ?? ""},${s.memGb?.toFixed(1) ?? ""}`,
-      ),
-    ].join("\n");
-    const report = `# StatPulse Thermal Session (${recordedSamples.length} samples)\n- Avg CPU: ${avgCpu.toFixed(1)}°C | Peak CPU: ${maxCpu.toFixed(1)}°C | Max Fan: ${maxFan} RPM | Avg Power: ${avgWatts.toFixed(1)}W\n\n\`\`\`csv\n${csvRows}\n\`\`\``;
     try {
-      await navigator.clipboard.writeText(report);
-      flashSessionExportMsg(
-        `Copied ${recordedSamples.length} samples (Peak ${Math.round(maxCpu)}°C) to clipboard.`,
-      );
-    } catch {
-      flashSessionExportMsg(
-        `Recorded ${recordedSamples.length} samples (Peak ${Math.round(maxCpu)}°C).`,
-      );
+      const next = await invoke<TelemetryHistoryPayload>("toggle_telemetry_recording", {
+        start: !recordingActive,
+        label: null,
+      });
+      setBackendPayload(next);
+      if (recordingActive) {
+        const md = await invoke<string>("export_telemetry_history", {
+          window: "session",
+          format: "md",
+        });
+        try {
+          await navigator.clipboard.writeText(md);
+          flashSessionExportMsg("Saved session & copied Markdown report to clipboard.");
+        } catch {
+          flashSessionExportMsg("Saved session summary in background history.");
+        }
+      } else {
+        flashSessionExportMsg(null);
+      }
+    } catch (err) {
+      flashSessionExportMsg(String(err));
     }
   };
 
-  const windowedHistory = useMemo(
-    () =>
-      collapsed
-        ? []
-        : selectHistory(
-            history,
-            longHistory,
-            historyWindow,
-            history[history.length - 1]?.time ?? Date.now(),
-          ),
-    [collapsed, history, longHistory, historyWindow],
-  );
+  const exportHistory = async (format: "csv" | "md") => {
+    try {
+      const text = await invoke<string>("export_telemetry_history", {
+        window: historyWindow,
+        format,
+      });
+      await navigator.clipboard.writeText(text);
+      flashSessionExportMsg(`Copied ${historyWindow} telemetry (${format.toUpperCase()}) to clipboard.`);
+    } catch (err) {
+      flashSessionExportMsg(String(err));
+    }
+  };
+
+  const windowedHistory = useMemo(() => {
+    if (collapsed) return [];
+    const backendSamples = backendPayload?.samples ?? [];
+    if (backendSamples.length >= 2 && backendPayload?.window === historyWindow) {
+      return backendSamples.map((s) => ({
+        time: s.ts_ms,
+        cpu: s.temp,
+        gpu: s.gpu_pct > 0 ? s.gpu_pct : null,
+        fan1Rpm: s.fan_rpm > 0 ? s.fan_rpm : null,
+        fan2Rpm: null,
+        powerWatts: s.sys_power > 0 ? s.sys_power : null,
+        batteryPct: null,
+      }));
+    }
+    return selectHistory(
+      history,
+      longHistory,
+      historyWindow,
+      history[history.length - 1]?.time ?? Date.now(),
+    );
+  }, [collapsed, backendPayload, history, longHistory, historyWindow]);
 
   return {
     telemetry,
@@ -201,7 +194,10 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
     setHistoryWindow,
     recordSnapshot,
     recordedCount,
+    recordingActive,
+    sessionComparison: backendPayload?.comparison ?? null,
     toggleRecording,
+    exportHistory,
     sessionExportMsg,
   };
 }

@@ -14,6 +14,7 @@ import type {
   FanReading,
   HardwareTelemetrySnapshot,
   ProcessReading,
+  SessionComparison,
   SystemExtrasSnapshot,
   TemperatureReading,
   ThermalPolicyMode,
@@ -39,11 +40,13 @@ interface HomeViewProps {
   netHistory: { rx: number; tx: number }[];
   memHistory: number[];
   recordedCount: number | null;
+  sessionComparison?: SessionComparison | null;
   sessionExportMsg: string | null;
   showHealthReport: boolean;
   setShowHealthReport: (next: boolean | ((v: boolean) => boolean)) => void;
   setHistoryWindow: (window: HistoryWindow) => void;
   handleToggleRecording: () => Promise<void>;
+  handleExportHistory?: (format: "csv" | "md") => Promise<void>;
   setActiveTab: (tab: AppTab) => void;
   handleSelectPolicyMode: (mode: ThermalPolicyMode) => Promise<void>;
   handleTerminateProcess: (pid: number, label: string) => Promise<unknown>;
@@ -69,11 +72,13 @@ export const HomeView = ({
   netHistory,
   memHistory,
   recordedCount,
+  sessionComparison = null,
   sessionExportMsg,
   showHealthReport,
   setShowHealthReport,
   setHistoryWindow,
   handleToggleRecording,
+  handleExportHistory,
   setActiveTab,
   handleSelectPolicyMode,
   handleTerminateProcess,
@@ -210,7 +215,7 @@ export const HomeView = ({
                     className={`pp-btn inline-flex items-center gap-1 ${
                       recordingSession ? "pp-btn--danger" : ""
                     }`}
-                    title="Record live thermal/power session & export CSV/Markdown"
+                    title="Record background thermal/power session"
                   >
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
@@ -219,6 +224,17 @@ export const HomeView = ({
                     />
                     {recordingSession ? `Rec (${recordedCount ?? 0})` : "Rec"}
                   </button>
+
+                  {handleExportHistory && (
+                    <button
+                      type="button"
+                      onClick={() => void handleExportHistory("csv")}
+                      className="pp-btn"
+                      title="Copy active history window as CSV"
+                    >
+                      CSV
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -236,6 +252,37 @@ export const HomeView = ({
               {sessionExportMsg && (
                 <div className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[10px] font-mono text-emerald-200">
                   {sessionExportMsg}
+                </div>
+              )}
+
+              {sessionComparison && (
+                <div className="pp-card gap-1">
+                  <div className="pp-card__head">
+                    <span>
+                      A/B Run: {sessionComparison.current.label} vs {sessionComparison.baseline.label}
+                    </span>
+                    <em className="font-mono">
+                      {sessionComparison.current.duration_secs}s
+                    </em>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 text-[9.5px] font-mono">
+                    <div>
+                      <span className="text-[var(--sec)] block">Avg °C</span>
+                      <b>{sessionComparison.delta_avg_temp >= 0 ? "+" : ""}{sessionComparison.delta_avg_temp.toFixed(1)}°</b>
+                    </div>
+                    <div>
+                      <span className="text-[var(--sec)] block">Peak °C</span>
+                      <b>{sessionComparison.delta_peak_temp >= 0 ? "+" : ""}{sessionComparison.delta_peak_temp.toFixed(1)}°</b>
+                    </div>
+                    <div>
+                      <span className="text-[var(--sec)] block">CPU</span>
+                      <b>{sessionComparison.delta_avg_cpu >= 0 ? "+" : ""}{sessionComparison.delta_avg_cpu.toFixed(1)}%</b>
+                    </div>
+                    <div>
+                      <span className="text-[var(--sec)] block">Power</span>
+                      <b>{sessionComparison.delta_avg_power_w >= 0 ? "+" : ""}{sessionComparison.delta_avg_power_w.toFixed(1)}W</b>
+                    </div>
+                  </div>
                 </div>
               )}
 

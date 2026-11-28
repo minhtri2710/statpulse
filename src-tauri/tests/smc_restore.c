@@ -38,6 +38,15 @@ static int fnum_size = 1;
 static int fnum_count = -1; /* explicit FNum byte value, -1 = use fnum_value */
 static int truncate_read_reply = 0;
 static int ftst_value = 1;
+static int chte_present = 0;
+static int chte_size = 4;
+static int chte_reject_write = 0;
+static UInt8 chte_bytes[4] = {0, 0, 0, 0};
+static int ch0b_present = 0;
+static int ch0c_present = 0;
+static int ch0b_reject_write = 0;
+static UInt8 ch0b_value = 0;
+static UInt8 ch0c_value = 0;
 
 static int mode_writes = 0;
 static int ftst_writes = 0;
@@ -68,6 +77,15 @@ static void reset_model(void)
     fnum_count = -1;
     truncate_read_reply = 0;
     ftst_value = 1;
+    chte_present = 0;
+    chte_size = 4;
+    chte_reject_write = 0;
+    memset(chte_bytes, 0, sizeof(chte_bytes));
+    ch0b_present = 0;
+    ch0c_present = 0;
+    ch0b_reject_write = 0;
+    ch0b_value = 0;
+    ch0c_value = 0;
     mode_writes = 0;
     ftst_writes = 0;
     keyinfo_calls = 0;
@@ -137,6 +155,39 @@ kern_return_t statpulse_fixture_smc(io_connect_t connection,
             out->keyInfo.dataType = fourcc("ui8 ");
             return kIOReturnSuccess;
         }
+        if (in->key == fourcc("CHTE"))
+        {
+            if (!chte_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            out->keyInfo.dataSize = chte_size;
+            out->keyInfo.dataType = fourcc("ui32");
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0B"))
+        {
+            if (!ch0b_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            out->keyInfo.dataSize = 1;
+            out->keyInfo.dataType = fourcc("hex_");
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0C"))
+        {
+            if (!ch0c_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            out->keyInfo.dataSize = 1;
+            out->keyInfo.dataType = fourcc("hex_");
+            return kIOReturnSuccess;
+        }
         out->result = (char)0x84;
         return kIOReturnSuccess;
     }
@@ -170,6 +221,36 @@ kern_return_t statpulse_fixture_smc(io_connect_t connection,
         if (in->key == fourcc("Ftst"))
         {
             out->bytes[0] = (UInt8)ftst_value;
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CHTE"))
+        {
+            if (!chte_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            memcpy(out->bytes, chte_bytes, 4);
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0B"))
+        {
+            if (!ch0b_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            out->bytes[0] = ch0b_value;
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0C"))
+        {
+            if (!ch0c_present)
+            {
+                out->result = (char)0x84;
+                return kIOReturnSuccess;
+            }
+            out->bytes[0] = ch0c_value;
             return kIOReturnSuccess;
         }
         out->result = (char)0x84;
@@ -211,6 +292,31 @@ kern_return_t statpulse_fixture_smc(io_connect_t connection,
                 return kIOReturnSuccess;
             }
             ftst_value = in->bytes[0];
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CHTE"))
+        {
+            if (chte_reject_write)
+            {
+                out->result = (char)0x82;
+                return kIOReturnSuccess;
+            }
+            memcpy(chte_bytes, in->bytes, 4);
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0B"))
+        {
+            if (ch0b_reject_write)
+            {
+                out->result = (char)0x82;
+                return kIOReturnSuccess;
+            }
+            ch0b_value = in->bytes[0];
+            return kIOReturnSuccess;
+        }
+        if (in->key == fourcc("CH0C"))
+        {
+            ch0c_value = in->bytes[0];
             return kIOReturnSuccess;
         }
         out->result = (char)0x84;
@@ -370,6 +476,46 @@ int main(void)
                   && keyinfo_calls == 1
                   && read_bytes_calls == 2);
     }
+
+    /* Charge control: unsupported when neither CHTE nor CH0B exists or when zero-size placeholder. */
+    reset_model();
+    check("charge control unsupported when keys absent",
+          probeChargeControl(0) == 0 && readBatteryChargingEnabled(0) == -1
+              && setBatteryChargingEnabled(0, 0) == kIOReturnUnsupported);
+    reset_model();
+    chte_present = 1;
+    chte_size = 0;
+    check("zero-size CHTE placeholder is rejected", probeChargeControl(0) == 0);
+
+    /* Charge control: CHTE 4-byte inhibit & restore with readback verification. */
+    reset_model();
+    chte_present = 1;
+    chte_size = 4;
+    check("chte probes as backend 1", probeChargeControl(0) == 1 && readBatteryChargingEnabled(0) == 1);
+    check("chte inhibits and restores charging",
+          setBatteryChargingEnabled(0, 0) == kIOReturnSuccess
+              && readBatteryChargingEnabled(0) == 0
+              && chte_bytes[0] == 1
+              && setBatteryChargingEnabled(1, 0) == kIOReturnSuccess
+              && readBatteryChargingEnabled(0) == 1
+              && chte_bytes[0] == 0);
+    chte_reject_write = 1;
+    check("chte firmware rejection fails", setBatteryChargingEnabled(0, 0) != kIOReturnSuccess);
+
+    /* Charge control: CH0B/CH0C 1-byte fallback. */
+    reset_model();
+    ch0b_present = 1;
+    ch0c_present = 1;
+    check("ch0b probes as backend 2", probeChargeControl(0) == 2 && readBatteryChargingEnabled(0) == 1);
+    check("ch0b/ch0c inhibit and restore charging",
+          setBatteryChargingEnabled(0, 0) == kIOReturnSuccess
+              && readBatteryChargingEnabled(0) == 0
+              && ch0b_value == 0x02
+              && ch0c_value == 0x02
+              && setBatteryChargingEnabled(1, 0) == kIOReturnSuccess
+              && readBatteryChargingEnabled(0) == 1
+              && ch0b_value == 0x00
+              && ch0c_value == 0x00);
 
     if (failures)
     {

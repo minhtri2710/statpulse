@@ -13,6 +13,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use ts_rs::TS;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 #[ts(export)]
 pub struct AgentSessionItem {
@@ -32,6 +36,8 @@ pub struct AgentSessionItem {
     pub git_branch: Option<String>,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub last_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -44,6 +50,8 @@ pub struct LaunchAgentItem {
     pub signed: bool,
     pub authority: Option<String>,
     pub binary_exists: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -105,6 +113,24 @@ pub struct OllamaModelItem {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 #[ts(export)]
+pub struct AiModelUsageBreakdown {
+    pub model: String,
+    #[ts(type = "number")]
+    pub tokens_24h: u64,
+    pub cost_usd_24h: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
+#[ts(export)]
+pub struct AiProjectUsageBreakdown {
+    pub project: String,
+    #[ts(type = "number")]
+    pub tokens_24h: u64,
+    pub cost_usd_24h: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
+#[ts(export)]
 pub struct AiTokenUsageSummary {
     #[ts(type = "number")]
     #[serde(default)]
@@ -114,16 +140,53 @@ pub struct AiTokenUsageSummary {
     #[ts(type = "number")]
     pub window_24h_tokens: u64,
     #[ts(type = "number")]
+    #[serde(default)]
+    pub window_7d_tokens: u64,
+    #[ts(type = "number")]
     pub input_tokens_24h: u64,
     #[ts(type = "number")]
     pub output_tokens_24h: u64,
     #[ts(type = "number")]
     pub cache_read_tokens_24h: u64,
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub cache_write_tokens_24h: u64,
     #[serde(default)]
     pub estimated_cost_usd_1h: f64,
     pub estimated_cost_usd_24h: f64,
+    #[serde(default)]
+    pub estimated_cost_usd_7d: f64,
+    #[ts(type = "number | null")]
+    #[serde(default)]
+    pub window_5h_reset_in_secs: Option<u64>,
     pub active_sessions_24h: u32,
     pub latest_model: Option<String>,
+    #[serde(default)]
+    pub by_model: Vec<AiModelUsageBreakdown>,
+    #[serde(default)]
+    pub by_project: Vec<AiProjectUsageBreakdown>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
+#[ts(export)]
+pub struct LlmBenchmarkResult {
+    pub model: String,
+    pub runtime: String,
+    pub tokens: u32,
+    #[ts(type = "number")]
+    pub elapsed_ms: u64,
+    pub tokens_per_sec: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct GitWorktreeItem {
+    pub path: String,
+    pub branch: String,
+    pub repo_name: String,
+    pub head_short: String,
+    pub dirty: bool,
+    pub active_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -146,6 +209,8 @@ static LAUNCH_AGENTS_CACHE: SwrCache<Vec<LaunchAgentItem>> = SwrCache::new();
 static QUICK_SWITCH_CACHE: SwrCache<QuickSwitchState> = SwrCache::new();
 
 static AI_TOKENS_CACHE: SwrCache<AiTokenUsageSummary> = SwrCache::new();
+
+static WORKTREES_CACHE: SwrCache<Vec<GitWorktreeItem>> = SwrCache::new();
 
 pub fn resolve_git_branch(project_path: &str) -> Option<String> {
     let dot_git = Path::new(project_path).join(".git");
@@ -276,6 +341,7 @@ fn detect_ai_agents_inner(
             .push(row);
     }
 
+    let hook_states = crate::agent_hooks::latest_session_states();
     let mut sessions = Vec::new();
     for ((agent_name, project_path), roots) in grouped {
         let mut root_pids: HashSet<u32> = roots.iter().map(|r| r.pid).collect();
@@ -333,11 +399,33 @@ fn detect_ai_agents_inner(
         agent_ports.sort_unstable();
         child_names.truncate(4);
         let git_branch = project_path.as_deref().and_then(resolve_git_branch);
-        let status = if cpu_sum >= 2.5 {
+        let matched_hook = hook_states.iter().find(|h| {
+            let cwd_matches = project_path
+                .as_deref()
+                .zip(h.cwd.as_deref())
+                .map(|(a, b)| a == b)
+                .unwrap_or(false);
+            let name_matches = match h.source.as_str() {
+                "claude-code" => agent_name == "Claude Code",
+                "codex" => agent_name == "Codex",
+                _ => false,
+            };
+            cwd_matches || (h.cwd.is_none() && name_matches)
+        });
+        let status = if let Some(hook) = matched_hook {
+            if hook.status == "waiting_approval" || hook.status == "needs_input" {
+                hook.status.clone()
+            } else if cpu_sum >= 2.5 || hook.status == "working" {
+                "working".to_string()
+            } else {
+                "idle".to_string()
+            }
+        } else if cpu_sum >= 2.5 {
             "working".to_string()
         } else {
             "idle".to_string()
         };
+        let last_tool = matched_hook.and_then(|h| h.last_tool.clone());
         let session_id = format!("{agent_name}:{primary_pid}");
         sessions.push(AgentSessionItem {
             agent_name,
@@ -352,6 +440,7 @@ fn detect_ai_agents_inner(
             project_path,
             git_branch,
             status,
+            last_tool,
         });
     }
 
@@ -781,6 +870,136 @@ pub fn unload_ollama_model(name: &str) -> Result<Vec<OllamaModelItem>, String> {
     Ok(fresh)
 }
 
+pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaModelItem>, String> {
+    if runtime.eq_ignore_ascii_case("Ollama") {
+        return unload_ollama_model(name);
+    }
+    if let Some(port) = id.split('-').find_map(|seg| seg.parse::<u16>().ok()) {
+        if let Some(p) = ports::cached_listening_ports_snapshot()
+            .into_iter()
+            .find(|p| p.port == port)
+        {
+            if runtime.contains("LM Studio") {
+                if let Some(lms) = find_cli_binary(&["/opt/homebrew/bin/lms", "/usr/local/bin/lms"])
+                {
+                    let _ = Command::new(lms).args(["unload", "--all"]).output();
+                } else {
+                    return Err("Use LM Studio UI or `lms` CLI to unload models.".into());
+                }
+            } else {
+                terminate_user_process(p.pid)?;
+            }
+            let fresh = collect_ollama_models_uncached();
+            OLLAMA_CACHE.store(fresh.clone());
+            super::EXTRAS_CACHE.invalidate();
+            return Ok(fresh);
+        }
+    }
+    Err(format!("Unable to locate running server for {name}"))
+}
+
+pub fn benchmark_local_llm(
+    id: &str,
+    model: &str,
+    runtime: &str,
+) -> Result<LlmBenchmarkResult, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let port = if runtime.eq_ignore_ascii_case("Ollama") {
+        11434
+    } else {
+        id.split('-')
+            .find_map(|seg| seg.parse::<u16>().ok())
+            .unwrap_or(1234)
+    };
+
+    let (path, payload) = if runtime.eq_ignore_ascii_case("Ollama") {
+        (
+            "/api/generate",
+            serde_json::json!({
+                "model": model,
+                "prompt": "Count one to twelve in words.",
+                "stream": false,
+                "options": { "num_predict": 32, "temperature": 0 }
+            }),
+        )
+    } else {
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "Count one to twelve in words." }],
+                "max_tokens": 32,
+                "temperature": 0
+            }),
+        )
+    };
+
+    let body_str = payload.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_str.len(),
+        body_str
+    );
+
+    let start = std::time::Instant::now();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("Failed to connect to {runtime} on :{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let wall_ms = start.elapsed().as_millis().max(1) as u64;
+
+    let json_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+    let val: serde_json::Value =
+        serde_json::from_str(json_body).map_err(|e| format!("Invalid runtime response: {e}"))?;
+
+    if let Some(eval_count) = val.get("eval_count").and_then(|v| v.as_u64()) {
+        let eval_ns = val
+            .get("eval_duration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let elapsed_ms = if eval_ns > 0 {
+            (eval_ns / 1_000_000).max(1)
+        } else {
+            wall_ms
+        };
+        let tps = round1((eval_count as f64) / (elapsed_ms as f64 / 1000.0));
+        return Ok(LlmBenchmarkResult {
+            model: model.to_string(),
+            runtime: runtime.to_string(),
+            tokens: eval_count as u32,
+            elapsed_ms,
+            tokens_per_sec: tps,
+        });
+    }
+
+    let tokens = val
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.split_whitespace().count() as u64)
+        })
+        .unwrap_or(16);
+    let tps = round1((tokens as f64) / (wall_ms as f64 / 1000.0));
+    Ok(LlmBenchmarkResult {
+        model: model.to_string(),
+        runtime: runtime.to_string(),
+        tokens: tokens as u32,
+        elapsed_ms: wall_ms,
+        tokens_per_sec: tps,
+    })
+}
+
 pub fn parse_docker_ps(raw: &str, runtime: &str) -> Vec<ContainerItem> {
     let mut items = Vec::new();
     for line in raw.lines() {
@@ -891,6 +1110,39 @@ pub fn control_container(id: &str, action: &str) -> Result<Vec<ContainerItem>, S
     Ok(fresh)
 }
 
+pub fn fetch_container_logs(id: &str, tail: u32) -> Result<String, String> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid container identifier".into());
+    }
+    let bin = find_docker_bin().ok_or_else(|| "docker CLI not found".to_string())?;
+    let clamped_tail = tail.clamp(10, 500).to_string();
+    let out = Command::new(bin)
+        .args(["logs", "--tail", &clamped_tail, id])
+        .output()
+        .map_err(|e| format!("Failed to read logs for {id}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("docker logs exited with status {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    Ok(combined)
+}
+
 pub fn run_maintenance_action(action: &str) -> Result<String, String> {
     match action {
         "flush_dns" => {
@@ -905,6 +1157,9 @@ pub fn run_maintenance_action(action: &str) -> Result<String, String> {
             }
         }
         "purge_ram" => {
+            if crate::fan_actuation::client::purge_ram().is_ok() {
+                return Ok("Purged inactive disk & memory caches via privileged helper.".into());
+            }
             let out = Command::new("/usr/sbin/purge")
                 .output()
                 .map_err(|e| format!("Failed to invoke purge: {e}"))?;
@@ -913,7 +1168,8 @@ pub fn run_maintenance_action(action: &str) -> Result<String, String> {
             } else {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 Err(if err.is_empty() {
-                    "Reclaiming kernel purge memory requires administrator privileges (`sudo purge`).".into()
+                    "Reclaiming kernel purge memory requires the privileged helper or `sudo purge`."
+                        .into()
                 } else {
                     err
                 })
@@ -977,7 +1233,7 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in read.flatten().take(24) {
+        for entry in read.flatten() {
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) != Some("plist") {
                 continue;
@@ -987,6 +1243,14 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
             found.push((plist_path, label, program, scope));
         }
     }
+
+    let loaded_labels: Option<HashSet<String>> =
+        cmd_stdout("/bin/launchctl", &["list"]).map(|raw| {
+            raw.lines()
+                .skip(1)
+                .filter_map(|line| line.split_whitespace().nth(2).map(str::to_string))
+                .collect()
+        });
 
     // `codesign` per agent dominates this collector; the checks are independent.
     let signatures: Vec<(bool, Option<String>, bool)> = std::thread::scope(|s| {
@@ -1018,6 +1282,10 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
     for ((plist_path, label, program, scope), (signed, authority, binary_exists)) in
         found.into_iter().zip(signatures)
     {
+        let enabled = loaded_labels
+            .as_ref()
+            .map(|set| set.contains(&label))
+            .unwrap_or(true);
         items.push(LaunchAgentItem {
             label,
             plist_path,
@@ -1026,6 +1294,7 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
             signed,
             authority,
             binary_exists,
+            enabled,
         });
     }
 
@@ -1035,6 +1304,153 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
             .then(a.signed.cmp(&b.signed))
             .then(a.label.cmp(&b.label))
     });
+    items.truncate(64);
+    items
+}
+
+pub fn toggle_launch_agent(plist_path: &str, enable: bool) -> Result<Vec<LaunchAgentItem>, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME not set".to_string())?;
+    let user_agents_dir = std::fs::canonicalize(home.join("Library/LaunchAgents"))
+        .map_err(|e| format!("User LaunchAgents directory unavailable: {e}"))?;
+    let canonical = std::fs::canonicalize(plist_path)
+        .map_err(|e| format!("LaunchAgent plist not found: {e}"))?;
+    if !canonical.starts_with(&user_agents_dir)
+        || canonical.extension().and_then(|s| s.to_str()) != Some("plist")
+    {
+        return Err("Only user LaunchAgents in ~/Library/LaunchAgents can be toggled.".into());
+    }
+
+    let uid = unsafe { libc::getuid() };
+    let domain = format!("gui/{uid}");
+    let subcmd = if enable { "bootstrap" } else { "bootout" };
+    let path_str = canonical.to_string_lossy().into_owned();
+    let out = Command::new("/bin/launchctl")
+        .args([subcmd, &domain, &path_str])
+        .output()
+        .map_err(|e| format!("Failed to invoke launchctl: {e}"))?;
+    if !out.status.success() {
+        let fallback_flag = if enable { "load" } else { "unload" };
+        let fb = Command::new("/bin/launchctl")
+            .args([fallback_flag, "-w", &path_str])
+            .output()
+            .map_err(|e| format!("Failed to invoke launchctl: {e}"))?;
+        if !fb.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                String::from_utf8_lossy(&fb.stderr).trim().to_string()
+            } else {
+                err
+            });
+        }
+    }
+    let fresh = collect_launch_agents_uncached();
+    LAUNCH_AGENTS_CACHE.store(fresh.clone());
+    super::EXTRAS_CACHE.invalidate();
+    Ok(fresh)
+}
+
+pub(super) fn collect_git_worktrees(agents: &[AgentSessionItem]) -> Vec<GitWorktreeItem> {
+    let mut items =
+        WORKTREES_CACHE.get_or_refresh(Duration::from_secs(30), collect_git_worktrees_uncached);
+    for wt in &mut items {
+        wt.active_agent = agents
+            .iter()
+            .find(|a| a.project_path.as_deref() == Some(wt.path.as_str()))
+            .map(|a| a.agent_name.clone());
+    }
+    items
+}
+
+fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
+    let Ok(home) = super::cache_cleanup::account_home() else {
+        return Vec::new();
+    };
+    let mut repo_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_repos: HashSet<PathBuf> = HashSet::new();
+    for root_rel in super::storage::current_workspace_roots() {
+        let root_path = home.join(root_rel);
+        let Ok(entries) = std::fs::read_dir(&root_path) else {
+            continue;
+        };
+        for entry in entries.flatten().take(48) {
+            let candidate = entry.path();
+            if candidate.is_dir()
+                && candidate.join(".git").exists()
+                && seen_repos.insert(candidate.clone())
+            {
+                repo_roots.push(candidate);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for repo in repo_roots.into_iter().take(24) {
+        let Some(raw) = cmd_stdout(
+            "/usr/bin/git",
+            &[
+                "-C",
+                &repo.to_string_lossy(),
+                "worktree",
+                "list",
+                "--porcelain",
+            ],
+        ) else {
+            continue;
+        };
+        let repo_name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        for wt in parse_git_worktree_porcelain(&raw, &repo_name) {
+            out.push(wt);
+        }
+    }
+
+    for wt in &mut out {
+        if let Some(status_raw) =
+            cmd_stdout("/usr/bin/git", &["-C", &wt.path, "status", "--porcelain"])
+        {
+            wt.dirty = !status_raw.trim().is_empty();
+        }
+    }
+    out.truncate(40);
+    out
+}
+
+pub fn parse_git_worktree_porcelain(raw: &str, repo_name: &str) -> Vec<GitWorktreeItem> {
+    let mut items = Vec::new();
+    let mut path: Option<String> = None;
+    let mut head_short = String::new();
+    let mut branch = String::from("detached");
+
+    for line in raw.lines().chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(wt_path) = path.take() {
+                items.push(GitWorktreeItem {
+                    path: wt_path,
+                    branch: std::mem::replace(&mut branch, String::from("detached")),
+                    repo_name: repo_name.to_string(),
+                    head_short: std::mem::take(&mut head_short),
+                    dirty: false,
+                    active_agent: None,
+                });
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("worktree ") {
+            path = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("HEAD ") {
+            head_short = rest.trim().chars().take(7).collect();
+        } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+            branch = rest
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(rest.trim())
+                .to_string();
+        }
+    }
     items
 }
 
@@ -1378,7 +1794,17 @@ pub fn model_token_rates_per_million(model: Option<&str>) -> (f64, f64, f64) {
     }
 }
 
-pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
+struct ParsedJsonlLine {
+    ts_ms: Option<u64>,
+    inp: u64,
+    out: u64,
+    cache_read: u64,
+    cache_write: u64,
+    model: Option<String>,
+    reported_cost: Option<f64>,
+}
+
+fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
     let val: serde_json::Value = serde_json::from_str(line).ok()?;
     let ts_ms = val["timestamp"]
         .as_str()
@@ -1386,32 +1812,57 @@ pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
         .or_else(|| val["timestamp"].as_u64())
         .or_else(|| val["created_at"].as_str().and_then(parse_iso8601_utc_ms));
     let msg = val.get("message").filter(|m| m.is_object());
-    let usage = msg
+    let explicit_usage = msg
         .and_then(|m| m.get("usage"))
         .or_else(|| val.get("usage"))
         .or_else(|| {
             val.get("payload")
                 .and_then(|p| p.get("info"))
                 .and_then(|i| i.get("last_token_usage"))
-        })
-        .unwrap_or(&val);
+        });
+    let has_explicit_usage = explicit_usage.is_some();
+    let usage = explicit_usage.unwrap_or(&val);
     if !usage.is_object() {
         return None;
     }
     let inp = usage["input_tokens"]
         .as_u64()
         .or_else(|| usage["prompt_tokens"].as_u64())
+        .or_else(|| {
+            has_explicit_usage
+                .then(|| usage["input"].as_u64())
+                .flatten()
+        })
         .unwrap_or(0);
     let out = usage["output_tokens"]
         .as_u64()
         .or_else(|| usage["completion_tokens"].as_u64())
+        .or_else(|| {
+            has_explicit_usage
+                .then(|| usage["output"].as_u64())
+                .flatten()
+        })
         .unwrap_or(0);
     let cache_read = usage["cache_read_input_tokens"]
         .as_u64()
         .or_else(|| usage["cached_tokens"].as_u64())
         .or_else(|| usage["cache_read_tokens"].as_u64())
+        .or_else(|| {
+            has_explicit_usage
+                .then(|| usage["cacheRead"].as_u64())
+                .flatten()
+        })
         .unwrap_or(0);
-    if inp == 0 && out == 0 && cache_read == 0 {
+    let cache_write = usage["cache_creation_input_tokens"]
+        .as_u64()
+        .or_else(|| usage["cache_write_tokens"].as_u64())
+        .or_else(|| {
+            has_explicit_usage
+                .then(|| usage["cacheWrite"].as_u64())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if inp == 0 && out == 0 && cache_read == 0 && cache_write == 0 {
         return None;
     }
     let model = msg
@@ -1420,7 +1871,38 @@ pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((ts_ms, inp, out, cache_read, model))
+    let reported_cost = has_explicit_usage
+        .then(|| usage.get("cost").and_then(|c| c["total"].as_f64()))
+        .flatten()
+        .filter(|c| c.is_finite() && *c > 0.0);
+    Some(ParsedJsonlLine {
+        ts_ms,
+        inp,
+        out,
+        cache_read,
+        cache_write,
+        model,
+        reported_cost,
+    })
+}
+
+fn parse_agent_jsonl_usage_line_with_cost(line: &str) -> Option<(JsonlLineUsage, Option<f64>)> {
+    let parsed = parse_agent_jsonl_usage_full(line)?;
+    Some((
+        (
+            parsed.ts_ms,
+            parsed.inp,
+            parsed.out,
+            parsed.cache_read,
+            parsed.model,
+        ),
+        parsed.reported_cost,
+    ))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
+    parse_agent_jsonl_usage_line_with_cost(line).map(|(usage, _)| usage)
 }
 
 fn collect_recent_jsonl_files(
@@ -1495,6 +1977,7 @@ struct CachedUsageLine {
     inp: u64,
     out: u64,
     cache_read: u64,
+    cache_write: u64,
     line_cost: f64,
     model: Option<String>,
 }
@@ -1525,25 +2008,63 @@ fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<(u64, Vec<Cached
         if !line.contains("usage") && !line.contains("input_tokens") {
             continue;
         }
-        let Some((line_ts, inp, out, cache_read, model)) = parse_agent_jsonl_usage_line(&line)
-        else {
+        let Some(parsed) = parse_agent_jsonl_usage_full(&line) else {
             continue;
         };
-        let ts_ms = line_ts.unwrap_or(mtime_ms);
-        let (in_rate, out_rate, cache_rate) = model_token_rates_per_million(model.as_deref());
-        let line_cost =
-            (inp as f64 * in_rate + out as f64 * out_rate + cache_read as f64 * cache_rate)
-                / 1_000_000.0;
+        let ts_ms = parsed.ts_ms.unwrap_or(mtime_ms);
+        let line_cost = parsed.reported_cost.unwrap_or_else(|| {
+            let (in_rate, out_rate, cache_rate) =
+                model_token_rates_per_million(parsed.model.as_deref());
+            let write_rate = in_rate * 1.25;
+            (parsed.inp as f64 * in_rate
+                + parsed.out as f64 * out_rate
+                + parsed.cache_read as f64 * cache_rate
+                + parsed.cache_write as f64 * write_rate)
+                / 1_000_000.0
+        });
         lines.push(CachedUsageLine {
             ts_ms,
-            inp,
-            out,
-            cache_read,
+            inp: parsed.inp,
+            out: parsed.out,
+            cache_read: parsed.cache_read,
+            cache_write: parsed.cache_write,
             line_cost,
-            model,
+            model: parsed.model,
         });
     }
     Some((len, lines))
+}
+
+fn extract_project_label(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(parent_name) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        let trimmed = parent_name.trim_matches('-');
+        if let Some(last) = trimmed.rsplit('-').next() {
+            if !last.is_empty() && parent_name.contains('-') && !s.contains("sessions") {
+                return last.to_string();
+            }
+        }
+        if !trimmed.is_empty() && trimmed != "logs" && !trimmed.chars().all(|c| c.is_ascii_digit())
+        {
+            if let Some(last) = trimmed.rsplit('-').next() {
+                if !last.is_empty() {
+                    return last.to_string();
+                }
+            }
+            return trimmed.to_string();
+        }
+    }
+    if s.contains(".codex") {
+        "Codex".into()
+    } else if s.contains("antigravity") {
+        "Antigravity".into()
+    } else {
+        "General".into()
+    }
 }
 
 fn aggregate_ai_token_usage(
@@ -1551,17 +2072,23 @@ fn aggregate_ai_token_usage(
     files: &[(u64, PathBuf)],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
+    let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
     let cutoff_24h = now_ms.saturating_sub(24 * 3_600 * 1_000);
     let cutoff_5h = now_ms.saturating_sub(5 * 3_600 * 1_000);
     let cutoff_1h = now_ms.saturating_sub(3_600 * 1_000);
 
+    let active_sessions_24h = files.iter().filter(|(mt, _)| *mt >= cutoff_24h).count() as u32;
     let mut summary = AiTokenUsageSummary {
-        active_sessions_24h: files.len() as u32,
+        active_sessions_24h,
         ..Default::default()
     };
     let mut cost_1h = 0.0_f64;
     let mut cost_24h = 0.0_f64;
+    let mut cost_7d = 0.0_f64;
     let mut latest_model_ts = 0_u64;
+    let mut earliest_5h_ts: Option<u64> = None;
+    let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
+    let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
 
     let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, p)| p).collect();
     if let Ok(mut guard) = cache.lock() {
@@ -1600,23 +2127,44 @@ fn aggregate_ai_token_usage(
             }
         };
 
+        let project_label = extract_project_label(path);
+
         for entry in lines {
-            if entry.ts_ms < cutoff_24h {
+            if entry.ts_ms < cutoff_7d {
                 continue;
             }
             let total = entry
                 .inp
                 .saturating_add(entry.out)
-                .saturating_add(entry.cache_read);
-            summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
-            summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
-            summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
-            summary.cache_read_tokens_24h = summary
-                .cache_read_tokens_24h
-                .saturating_add(entry.cache_read);
-            cost_24h += entry.line_cost;
+                .saturating_add(entry.cache_read)
+                .saturating_add(entry.cache_write);
+            summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
+            cost_7d += entry.line_cost;
+
+            if entry.ts_ms >= cutoff_24h {
+                summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
+                summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
+                summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
+                summary.cache_read_tokens_24h = summary
+                    .cache_read_tokens_24h
+                    .saturating_add(entry.cache_read);
+                summary.cache_write_tokens_24h = summary
+                    .cache_write_tokens_24h
+                    .saturating_add(entry.cache_write);
+                cost_24h += entry.line_cost;
+
+                let model_key = entry.model.clone().unwrap_or_else(|| "unknown".to_string());
+                let m_slot = model_map.entry(model_key).or_insert((0, 0.0));
+                m_slot.0 = m_slot.0.saturating_add(total);
+                m_slot.1 += entry.line_cost;
+
+                let p_slot = project_map.entry(project_label.clone()).or_insert((0, 0.0));
+                p_slot.0 = p_slot.0.saturating_add(total);
+                p_slot.1 += entry.line_cost;
+            }
             if entry.ts_ms >= cutoff_5h {
                 summary.window_5h_tokens = summary.window_5h_tokens.saturating_add(total);
+                earliest_5h_ts = Some(earliest_5h_ts.map_or(entry.ts_ms, |e| e.min(entry.ts_ms)));
             }
             if entry.ts_ms >= cutoff_1h {
                 summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
@@ -1631,6 +2179,35 @@ fn aggregate_ai_token_usage(
 
     summary.estimated_cost_usd_1h = round2(cost_1h);
     summary.estimated_cost_usd_24h = round2(cost_24h);
+    summary.estimated_cost_usd_7d = round2(cost_7d);
+    summary.window_5h_reset_in_secs = earliest_5h_ts
+        .filter(|_| summary.window_5h_tokens > 0)
+        .map(|ts| ts.saturating_add(5 * 3_600 * 1_000).saturating_sub(now_ms) / 1_000);
+
+    let mut by_model: Vec<AiModelUsageBreakdown> = model_map
+        .into_iter()
+        .map(|(model, (tokens_24h, cost))| AiModelUsageBreakdown {
+            model,
+            tokens_24h,
+            cost_usd_24h: round2(cost),
+        })
+        .collect();
+    by_model.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    by_model.truncate(5);
+    summary.by_model = by_model;
+
+    let mut by_project: Vec<AiProjectUsageBreakdown> = project_map
+        .into_iter()
+        .map(|(project, (tokens_24h, cost))| AiProjectUsageBreakdown {
+            project,
+            tokens_24h,
+            cost_usd_24h: round2(cost),
+        })
+        .collect();
+    by_project.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    by_project.truncate(5);
+    summary.by_project = by_project;
+
     summary
 }
 
@@ -1639,18 +2216,19 @@ fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
         return AiTokenUsageSummary::default();
     };
     let now_ms = crate::clock::now_unix_ms();
-    let cutoff_24h = now_ms.saturating_sub(24 * 3_600 * 1_000);
+    let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
 
     let mut files = Vec::new();
-    collect_recent_jsonl_files(&home.join(".claude/projects"), 3, cutoff_24h, &mut files);
-    collect_recent_jsonl_files(&home.join(".codex/sessions"), 5, cutoff_24h, &mut files);
+    collect_recent_jsonl_files(&home.join(".claude/projects"), 3, cutoff_7d, &mut files);
+    collect_recent_jsonl_files(&home.join(".codex/sessions"), 5, cutoff_7d, &mut files);
+    collect_recent_jsonl_files(&home.join(".pi/agent/sessions"), 3, cutoff_7d, &mut files);
     collect_antigravity_transcripts(
         &home.join(".gemini/antigravity-cli/brain"),
-        cutoff_24h,
+        cutoff_7d,
         &mut files,
     );
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(48);
+    files.truncate(96);
 
     aggregate_ai_token_usage(ai_file_usage_cache(), &files, now_ms)
 }
@@ -1903,5 +2481,52 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
             parse_openai_models_json(http_raw),
             vec!["qwen2.5-coder-32b"]
         );
+    }
+
+    #[test]
+    fn parses_pi_agent_process_and_session_usage() {
+        let ps = "\
+  700     1   12:00   3.4  184320 /Users/dev/.pi/agent/bin/pi
+  701     1   01:00   0.1   10240 /sbin/ping
+  702     1   01:00   0.1   10240 /opt/homebrew/bin/pigz
+";
+        let agents = detect_ai_agents_with_cwds(ps, &[], &HashMap::new());
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent_name, "Pi");
+        assert_eq!(agents[0].primary_pid, 700);
+
+        let pi_with_cost = r#"{"type":"message","timestamp":"2026-11-27T08:00:00Z","message":{"role":"assistant","model":"glm-5.3","usage":{"input":11719,"output":100,"cacheRead":64,"cost":{"total":0.042}}}}"#;
+        let (usage, cost) = parse_agent_jsonl_usage_line_with_cost(pi_with_cost).unwrap();
+        assert_eq!(usage.1, 11719);
+        assert_eq!(usage.2, 100);
+        assert_eq!(usage.3, 64);
+        assert_eq!(usage.4.as_deref(), Some("glm-5.3"));
+        assert_eq!(cost, Some(0.042));
+
+        let pi_zero_cost = r#"{"type":"message","timestamp":"2026-11-27T08:01:00Z","message":{"role":"assistant","model":"glm-5.4","usage":{"input":1000,"output":200,"cacheRead":0,"cost":{"total":0}}}}"#;
+        let (usage2, cost2) = parse_agent_jsonl_usage_line_with_cost(pi_zero_cost).unwrap();
+        assert_eq!(usage2.1, 1000);
+        assert_eq!(cost2, None);
+
+        // Top-level `input` without an explicit `usage` object must be ignored.
+        let false_positive = r#"{"input":100,"output":20,"note":"usage"}"#;
+        assert!(parse_agent_jsonl_usage_line_with_cost(false_positive).is_none());
+
+        let pi_dir = tempfile::tempdir().unwrap();
+        let sess_dir = pi_dir.path().join("--Users-dev-Work-demo--");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let sess_file = sess_dir.join("session.jsonl");
+        std::fs::write(&sess_file, format!("{pi_with_cost}\n{pi_zero_cost}\n")).unwrap();
+
+        let mut found = Vec::new();
+        collect_recent_jsonl_files(pi_dir.path(), 3, 0, &mut found);
+        assert_eq!(found.len(), 1);
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let summary = aggregate_ai_token_usage(&cache, &found, now_ms);
+        assert_eq!(summary.input_tokens_24h, 12719);
+        assert_eq!(summary.output_tokens_24h, 300);
+        assert_eq!(summary.cache_read_tokens_24h, 64);
+        assert!(summary.estimated_cost_usd_24h >= 0.04);
     }
 }

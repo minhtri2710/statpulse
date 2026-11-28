@@ -55,6 +55,11 @@ interface CommandPaletteProps {
   onCancelDustBlast: () => Promise<void>;
   onRunDiskBenchmark: () => Promise<unknown>;
   onToggleIslandCollapsed: (collapsed: boolean) => Promise<void>;
+  onTriggerChargeTopUp?: () => Promise<void>;
+  onThinSnapshots?: () => Promise<void>;
+  onSetPowerMode?: (mode: "low" | "auto" | "high") => Promise<void>;
+  onInstallClaudeHooks?: () => Promise<void>;
+  onExportTelemetryMd?: () => Promise<void>;
 }
 
 export function CommandPalette({
@@ -94,6 +99,11 @@ export function CommandPalette({
   onCancelDustBlast,
   onRunDiskBenchmark,
   onToggleIslandCollapsed,
+  onTriggerChargeTopUp,
+  onThinSnapshots,
+  onSetPowerMode,
+  onInstallClaudeHooks,
+  onExportTelemetryMd,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -270,6 +280,54 @@ export function CommandPalette({
           void onRunDiskBenchmark();
         },
       },
+      ...(onTriggerChargeTopUp
+        ? [
+            {
+              id: "op-charge-topup",
+              label: "Charge: Top Up Battery to 100% (This Session)",
+              category: "Devices",
+              run: () => void onTriggerChargeTopUp(),
+            },
+          ]
+        : []),
+      ...(onThinSnapshots
+        ? [
+            {
+              id: "op-thin-snaps",
+              label: "System: Thin APFS Local Snapshots",
+              category: "System",
+              run: () => void onThinSnapshots(),
+            },
+          ]
+        : []),
+      ...(onSetPowerMode
+        ? (["low", "auto", "high"] as const).map((m) => ({
+            id: `op-power-${m}`,
+            label: `Power Mode: ${m === "low" ? "Low Power" : m === "high" ? "High Power" : "Automatic"}`,
+            category: "Devices",
+            run: () => void onSetPowerMode(m),
+          }))
+        : []),
+      ...(onInstallClaudeHooks
+        ? [
+            {
+              id: "op-claude-hooks",
+              label: "Agents: Install Claude Code Live Hooks",
+              category: "Agents",
+              run: () => void onInstallClaudeHooks(),
+            },
+          ]
+        : []),
+      ...(onExportTelemetryMd
+        ? [
+            {
+              id: "op-export-md",
+              label: "History: Export Telemetry Report (Markdown)",
+              category: "Home",
+              run: () => void onExportTelemetryMd(),
+            },
+          ]
+        : []),
       {
         id: "layout-dynamic-island",
         label: "Layout: Dynamic Island Capsule",

@@ -1,0 +1,213 @@
+use crate::application_preferences::contract::ChargeLimitPreferences;
+use crate::fan_actuation::client;
+use crate::hardware_telemetry::contract::BatteryReading;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct ChargeControlState {
+    pub supported: bool,
+    pub backend: String,
+    pub helper_ready: bool,
+    pub charging_enabled: Option<bool>,
+    pub holding_reason: Option<String>,
+    pub top_up_active: bool,
+    pub power_mode: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChargePolicyRuntime {
+    pub holding: bool,
+    pub heat_inhibited: bool,
+    pub top_up_active: bool,
+    pub last_applied_enabled: Option<bool>,
+    pub last_reason: Option<String>,
+}
+
+/// Pure policy evaluator returning `(desired_charging_enabled, holding_reason)`
+/// when hardware charge control should be enforced or restored.
+pub fn evaluate_charge_policy(
+    prefs: &ChargeLimitPreferences,
+    runtime: &mut ChargePolicyRuntime,
+    battery: &BatteryReading,
+) -> (bool, Option<String>) {
+    let pct = battery.charge_percent;
+    let temp = battery.temperature_celsius;
+
+    // 1. Critical safety floor: never inhibit charging below 15%.
+    if pct.is_some_and(|p| p < 15) {
+        runtime.holding = false;
+        runtime.heat_inhibited = false;
+        runtime.last_reason = None;
+        return (true, None);
+    }
+
+    // 2. One-shot Top Up to 100%: clears automatically once charged or unplugged.
+    if runtime.top_up_active {
+        if pct.is_some_and(|p| p >= 99)
+            || (battery.is_charging == Some(false) && runtime.last_applied_enabled != Some(false))
+        {
+            runtime.top_up_active = false;
+        } else {
+            let reason = Some("Top Up to 100%".to_string());
+            runtime.holding = false;
+            runtime.last_reason = reason.clone();
+            return (true, reason);
+        }
+    }
+
+    // 3. Battery Heat Protection with 3°C hysteresis.
+    if prefs.heat_protection_enabled {
+        let limit_c = f64::from(prefs.heat_protection_celsius);
+        if let Some(t) = temp {
+            if t >= limit_c {
+                runtime.heat_inhibited = true;
+            } else if t <= limit_c - 3.0 {
+                runtime.heat_inhibited = false;
+            }
+        }
+        if runtime.heat_inhibited {
+            let reason = Some(format!(
+                "Heat Protection (≥{}°C)",
+                prefs.heat_protection_celsius
+            ));
+            runtime.last_reason = reason.clone();
+            return (false, reason);
+        }
+    } else {
+        runtime.heat_inhibited = false;
+    }
+
+    // 4. Charge Limit + Sailing Mode band.
+    if prefs.enabled && prefs.limit_percent < 100 {
+        let ceiling = i32::from(prefs.limit_percent);
+        let floor = if prefs.sailing_enabled {
+            ceiling.saturating_sub(i32::from(prefs.sailing_delta_percent))
+        } else {
+            ceiling - 1
+        };
+
+        if let Some(p) = pct {
+            if p >= ceiling {
+                runtime.holding = true;
+            } else if p <= floor {
+                runtime.holding = false;
+            }
+        }
+
+        if runtime.holding {
+            let reason = if prefs.sailing_enabled {
+                Some(format!("Sailing ({floor}–{ceiling}%)"))
+            } else {
+                Some(format!("Holding at {ceiling}%"))
+            };
+            runtime.last_reason = reason.clone();
+            return (false, reason);
+        }
+    } else {
+        runtime.holding = false;
+    }
+
+    runtime.last_reason = None;
+    (true, None)
+}
+
+/// Enforces the policy on the hardware. An inhibited hold is re-asserted on
+/// every call: the helper's fail-safe lease releases it after 5s without a
+/// heartbeat, and any fan `RestoreAll` (fan mode change, sleep) re-enables
+/// charging without this runtime knowing.
+pub fn enforce_charge_policy(
+    prefs: &ChargeLimitPreferences,
+    battery: &BatteryReading,
+    runtime: &mut ChargePolicyRuntime,
+) {
+    let (desired, _) = evaluate_charge_policy(prefs, runtime, battery);
+    let applied = if desired {
+        runtime.last_applied_enabled == Some(false) && client::set_charging_enabled(true).is_ok()
+    } else {
+        client::set_charging_enabled(false).is_ok()
+    };
+    if applied {
+        runtime.last_applied_enabled = Some(desired);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bat(pct: i32, temp: f64, charging: bool) -> BatteryReading {
+        BatteryReading {
+            charge_percent: Some(pct),
+            temperature_celsius: Some(temp),
+            is_charging: Some(charging),
+            cycle_count: Some(50),
+            power_watts: Some(12.0),
+        }
+    }
+
+    #[test]
+    fn enforces_cap_and_sailing_band_hysteresis() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: true,
+            sailing_delta_percent: 5,
+            heat_protection_enabled: true,
+            heat_protection_celsius: 38,
+        };
+        let mut rt = ChargePolicyRuntime::default();
+
+        // Below cap: charging allowed.
+        assert_eq!(
+            evaluate_charge_policy(&prefs, &mut rt, &bat(78, 30.0, true)),
+            (true, None)
+        );
+        // Reaches 80%: inhibits and enters Sailing (75-80%).
+        let (enabled, reason) = evaluate_charge_policy(&prefs, &mut rt, &bat(80, 30.0, true));
+        assert!(!enabled);
+        assert_eq!(reason.as_deref(), Some("Sailing (75–80%)"));
+
+        // Drifts down to 76%: stays inhibited inside sailing band.
+        assert!(!evaluate_charge_policy(&prefs, &mut rt, &bat(76, 30.0, false)).0);
+        // Hits 75% floor: resumes charging.
+        assert_eq!(
+            evaluate_charge_policy(&prefs, &mut rt, &bat(75, 30.0, false)),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn enforces_heat_protection_critical_floor_and_top_up() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: false,
+            sailing_delta_percent: 5,
+            heat_protection_enabled: true,
+            heat_protection_celsius: 38,
+        };
+        let mut rt = ChargePolicyRuntime::default();
+
+        // Heat protection pauses charging at 38°C even at 60% SoC.
+        let (enabled, reason) = evaluate_charge_policy(&prefs, &mut rt, &bat(60, 38.5, true));
+        assert!(!enabled);
+        assert!(reason.unwrap().contains("Heat Protection"));
+        // Hysteresis keeps inhibited at 36°C, resumes at 35°C.
+        assert!(!evaluate_charge_policy(&prefs, &mut rt, &bat(60, 36.0, false)).0);
+        assert!(evaluate_charge_policy(&prefs, &mut rt, &bat(60, 35.0, false)).0);
+
+        // Critical <15% overrides even heat protection.
+        assert!(evaluate_charge_policy(&prefs, &mut rt, &bat(12, 40.0, false)).0);
+
+        // Top Up allows charging past 80% and clears at 99%.
+        rt.top_up_active = true;
+        let (enabled, reason) = evaluate_charge_policy(&prefs, &mut rt, &bat(85, 32.0, true));
+        assert!(enabled);
+        assert_eq!(reason.as_deref(), Some("Top Up to 100%"));
+        let (enabled, _) = evaluate_charge_policy(&prefs, &mut rt, &bat(99, 32.0, true));
+        assert!(!enabled);
+        assert!(!rt.top_up_active);
+    }
+}

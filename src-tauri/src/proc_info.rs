@@ -108,6 +108,8 @@ pub(crate) fn classify_coding_agent(comm: &str) -> Option<&'static str> {
         Some("Aider")
     } else if lower == "opencode" {
         Some("OpenCode")
+    } else if lower == "pi" || lower == "pi-coding-agent" {
+        Some("Pi")
     } else {
         None
     }

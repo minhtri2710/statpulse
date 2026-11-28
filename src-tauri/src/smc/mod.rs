@@ -39,6 +39,9 @@ extern "C" {
     pub fn setFanSpeed(fan_num: c_int, speed: c_int, conn: u32) -> c_int;
     pub fn setFanAuto(fan_num: c_int, conn: u32) -> c_int;
     pub fn setAllFansAuto(conn: u32) -> c_int;
+    pub fn probeChargeControl(conn: u32) -> c_int;
+    pub fn readBatteryChargingEnabled(conn: u32) -> c_int;
+    pub fn setBatteryChargingEnabled(enabled: c_int, conn: u32) -> c_int;
     pub fn fetch_battery_info(info: *mut BatteryInfoC) -> c_int;
 }
 

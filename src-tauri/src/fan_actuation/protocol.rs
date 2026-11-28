@@ -8,6 +8,10 @@ pub enum FanCommand {
     SetTarget { fan_id: usize, rpm: i32 },
     SystemAuto { fan_id: usize },
     RestoreAll,
+    ChargeControlStatus,
+    SetChargingEnabled { enabled: bool },
+    SetPowerMode { mode: String },
+    PurgeRam,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,8 +25,17 @@ pub struct FanEnvelope {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FanResponse {
     Ok,
-    Ready { fans: Vec<FanEnvelope> },
-    Error { message: String },
+    Ready {
+        fans: Vec<FanEnvelope>,
+    },
+    ChargeControl {
+        supported: bool,
+        charging_enabled: Option<bool>,
+        backend: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 // Rejected means input validation failed before any actuation was attempted;
@@ -65,6 +78,18 @@ pub trait FanHardware {
             None => Ok(()),
             Some(message) => Err(message),
         }
+    }
+    fn charge_control_status(&self) -> Result<(bool, Option<bool>, String), String> {
+        Ok((false, None, "unsupported".into()))
+    }
+    fn set_charging_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+        Err("battery charge control is unsupported on this hardware".into())
+    }
+    fn set_power_mode(&mut self, _mode: &str) -> Result<(), String> {
+        Err("power mode actuation is unavailable".into())
+    }
+    fn purge_ram(&mut self) -> Result<(), String> {
+        Err("memory purge is unavailable".into())
     }
 }
 
@@ -112,6 +137,41 @@ pub fn handle_command(
             .restore_all()
             .map(|()| FanResponse::Ok)
             .map_err(CommandError::Unconfirmed),
+        FanCommand::ChargeControlStatus => hardware
+            .charge_control_status()
+            .map(
+                |(supported, charging_enabled, backend)| FanResponse::ChargeControl {
+                    supported,
+                    charging_enabled,
+                    backend,
+                },
+            )
+            .map_err(CommandError::Rejected),
+        FanCommand::SetChargingEnabled { enabled } => hardware
+            .set_charging_enabled(*enabled)
+            .map(|()| FanResponse::Ok)
+            .map_err(|e| {
+                if *enabled {
+                    CommandError::Unconfirmed(e)
+                } else {
+                    CommandError::Rejected(e)
+                }
+            }),
+        FanCommand::SetPowerMode { mode } => {
+            if !matches!(mode.as_str(), "low" | "auto" | "high") {
+                return Err(CommandError::Rejected(
+                    "power mode must be 'low', 'auto', or 'high'".into(),
+                ));
+            }
+            hardware
+                .set_power_mode(mode)
+                .map(|()| FanResponse::Ok)
+                .map_err(CommandError::Rejected)
+        }
+        FanCommand::PurgeRam => hardware
+            .purge_ram()
+            .map(|()| FanResponse::Ok)
+            .map_err(CommandError::Rejected),
     }
 }
 
@@ -213,5 +273,18 @@ mod tests {
 
         assert_eq!(response, FanResponse::Ok);
         assert_eq!(hardware.restored, vec![0, 1]);
+    }
+
+    #[test]
+    fn rejects_invalid_power_mode() {
+        let mut hardware = FixtureHardware::default();
+        let err = handle_command(
+            &FanCommand::SetPowerMode {
+                mode: "turbo".into(),
+            },
+            &mut hardware,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CommandError::Rejected(_)));
     }
 }

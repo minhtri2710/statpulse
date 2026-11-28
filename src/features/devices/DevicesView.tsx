@@ -1,12 +1,27 @@
-import { BatteryCharging, Bluetooth, RefreshCw, ShieldCheck, Usb } from "lucide-react";
+import { BatteryCharging, Bluetooth, Gauge, RefreshCw, ShieldCheck, Usb, Zap } from "lucide-react";
 import { formatDuration } from "../../services/format";
-import type { AlertPreferences, BatteryReading, DevicesSnapshot } from "../../types";
+import type {
+  AlertPreferences,
+  BatteryReading,
+  ChargeControlState,
+  ChargeLimitPreferences,
+  DevicesSnapshot,
+  FanActuationStatus,
+} from "../../types";
 
 interface DevicesViewProps {
   devices: DevicesSnapshot | null;
   battery: BatteryReading | null;
   alerts: AlertPreferences;
   onUpdateAlerts: (next: AlertPreferences) => Promise<void>;
+  chargeLimit: ChargeLimitPreferences;
+  onUpdateChargeLimit: (next: ChargeLimitPreferences) => Promise<void>;
+  chargeControl: ChargeControlState | null;
+  onTriggerTopUp: (enabled: boolean) => Promise<void>;
+  powerMode: string;
+  onSetPowerMode: (mode: "low" | "auto" | "high") => Promise<void>;
+  fanActuationStatus: FanActuationStatus;
+  onEnableHelper: () => Promise<void>;
   loadingDevices: boolean;
   refreshDevices: () => Promise<void>;
 }
@@ -16,6 +31,14 @@ export const DevicesView = ({
   battery,
   alerts,
   onUpdateAlerts,
+  chargeLimit,
+  onUpdateChargeLimit,
+  chargeControl,
+  onTriggerTopUp,
+  powerMode,
+  onSetPowerMode,
+  fanActuationStatus,
+  onEnableHelper,
   loadingDevices,
   refreshDevices,
 }: DevicesViewProps) => {
@@ -83,6 +106,121 @@ export const DevicesView = ({
                     {alerts.notify_charge_limit ? "On" : "Off"}
                   </button>
                 </div>
+              </div>
+
+              <div className="pp-card gap-1.5">
+                <div className="pp-card__head">
+                  <span className="flex items-center gap-1">
+                    <Zap className="w-3 h-3 text-[var(--acc)]" />
+                    Battery Charge Limiter &amp; Power Mode
+                  </span>
+                  <button
+                    type="button"
+                    disabled={fanActuationStatus !== "ready"}
+                    onClick={() =>
+                      void onUpdateChargeLimit({
+                        ...chargeLimit,
+                        enabled: !chargeLimit.enabled,
+                      })
+                    }
+                    className={`pp-btn ${chargeLimit.enabled ? "pp-btn--active" : ""} disabled:opacity-45`}
+                  >
+                    {chargeLimit.enabled ? `Cap ${chargeLimit.limit_percent}%` : "Limiter Off"}
+                  </button>
+                </div>
+
+                {fanActuationStatus !== "ready" ? (
+                  <div className="pp-kv text-[9.5px] px-2 py-1 rounded bg-amber-500/10 border border-amber-500/20">
+                    <span className="text-amber-200">
+                      Privileged helper required for hardware SMC charge &amp; power mode control.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void onEnableHelper()}
+                      className="pp-btn pp-btn--acc shrink-0"
+                    >
+                      Install Helper
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <span className="text-[var(--sec)] shrink-0">Target</span>
+                      <input
+                        type="range"
+                        min={50}
+                        max={100}
+                        value={chargeLimit.limit_percent}
+                        onChange={(e) =>
+                          void onUpdateChargeLimit({
+                            ...chargeLimit,
+                            limit_percent: Number(e.target.value),
+                          })
+                        }
+                        className="flex-1 h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-400"
+                      />
+                      <b className="font-mono w-9 text-right">{chargeLimit.limit_percent}%</b>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[9.5px]">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onUpdateChargeLimit({
+                              ...chargeLimit,
+                              sailing_enabled: !chargeLimit.sailing_enabled,
+                            })
+                          }
+                          className={`pp-btn ${chargeLimit.sailing_enabled ? "pp-btn--active" : ""}`}
+                        >
+                          Sailing (-{chargeLimit.sailing_delta_percent}%)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onUpdateChargeLimit({
+                              ...chargeLimit,
+                              heat_protection_enabled: !chargeLimit.heat_protection_enabled,
+                            })
+                          }
+                          className={`pp-btn ${chargeLimit.heat_protection_enabled ? "pp-btn--active" : ""}`}
+                        >
+                          Heat &gt;{chargeLimit.heat_protection_celsius}°C
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void onTriggerTopUp(!(chargeControl?.top_up_active ?? false))}
+                        className={`pp-btn ${chargeControl?.top_up_active ? "pp-btn--acc" : ""}`}
+                      >
+                        {chargeControl?.top_up_active ? "Top Up Active" : "Top Up 100%"}
+                      </button>
+                    </div>
+                    {chargeControl?.holding_reason && (
+                      <div className="text-[9.5px] font-mono text-[var(--acc)]">
+                        State: {chargeControl.holding_reason}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/5 text-[9.5px]">
+                      <span className="flex items-center gap-1 text-[var(--sec)]">
+                        <Gauge className="w-3 h-3" />
+                        macOS Power Mode
+                      </span>
+                      <div className="flex items-center gap-1 font-mono">
+                        {(["low", "auto", "high"] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => void onSetPowerMode(m)}
+                            className={`pp-btn capitalize ${powerMode === m ? "pp-btn--active" : ""}`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               {devices && devices.battery_health.design_capacity_mah !== null && (

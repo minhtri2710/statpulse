@@ -73,6 +73,11 @@ pub const SHARED_CACHES: &[(&str, &str, &str)] = &[
         "Xcode Simulator Caches",
         "Library/Developer/CoreSimulator/Caches",
     ),
+    (
+        "xcode_device_support",
+        "Xcode iOS DeviceSupport",
+        "Library/Developer/Xcode/iOS DeviceSupport",
+    ),
 ];
 
 const PROJECT_PARENT: &str = "Work";

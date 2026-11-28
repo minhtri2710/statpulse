@@ -20,6 +20,7 @@ pub struct AlertEvaluator {
     last_agent_idle_ms: Option<u64>,
     active_agent_started_ms: Option<u64>,
     last_burn_rate_ms: Option<u64>,
+    last_quota_ms: Option<u64>,
     last_runaway_agent_ms: Option<u64>,
     high_cpu_agent_started_ms: Option<(String, u64)>,
 }
@@ -125,9 +126,19 @@ impl AlertEvaluator {
                 });
             }
 
+            let awaiting_user = ex
+                .agents
+                .iter()
+                .any(|a| a.status == "waiting_approval" || a.status == "needs_input")
+                || crate::agent_hooks::latest_session_states()
+                    .iter()
+                    .any(|s| s.status == "waiting_approval" || s.status == "needs_input");
             let any_busy = ex.agents.iter().any(|a| a.cpu_percent >= 3.0);
             if any_busy {
                 self.active_agent_started_ms.get_or_insert(now_ms);
+            } else if awaiting_user {
+                // Keep active timer running but do not emit an "idle" completion alert
+                // while an agent is blocked waiting for human approval/input.
             } else if let Some(started) = self.active_agent_started_ms {
                 let quiet = ex.agents.is_empty() || ex.agents.iter().all(|a| a.cpu_percent < 0.5);
                 if quiet {
@@ -143,6 +154,25 @@ impl AlertEvaluator {
                             tab: Some("agents"),
                         });
                     }
+                }
+            }
+
+            if prefs.ai_5h_token_quota > 0 {
+                let threshold = prefs.ai_5h_token_quota.saturating_mul(85) / 100;
+                if ex.ai_token_usage.window_5h_tokens >= threshold
+                    && cooldown_ready(self.last_quota_ms, now_ms, 1_800_000)
+                {
+                    self.last_quota_ms = Some(now_ms);
+                    let pct = ((ex.ai_token_usage.window_5h_tokens as f64
+                        / prefs.ai_5h_token_quota as f64)
+                        * 100.0)
+                        .round() as u64;
+                    fired.push(FiredAlert {
+                        title: format!("AI 5h Quota · {pct}%"),
+                        detail: Some("Approaching 5-hour token quota".into()),
+                        tone: "warn",
+                        tab: Some("agents"),
+                    });
                 }
             }
 

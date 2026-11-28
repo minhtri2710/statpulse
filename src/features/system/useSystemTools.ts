@@ -24,6 +24,9 @@ export function useSystemTools(
   const [maintenanceMsg, flashMaintenanceMsg] = useTransientValue<string>(4500);
   const [quickSwitchMsg, flashQuickSwitchMsg] = useTransientValue<string>(3800);
   const [showLaunchAgents, setShowLaunchAgents] = useState(false);
+  const [thinningSnapshots, setThinningSnapshots] = useState(false);
+  const [togglingAgentPath, setTogglingAgentPath] = useState<string | null>(null);
+  const [copiedBrewCmd, flashCopiedBrewCmd] = useTransientValue<boolean>(1800);
 
   // A refreshed inventory that no longer lists the pending target drops the
   // stale confirmation instead of confirming against a vanished leaf.
@@ -110,6 +113,47 @@ export function useSystemTools(
     }
   };
 
+  const thinSnapshots = async () => {
+    setThinningSnapshots(true);
+    setCacheMsg(null);
+    try {
+      const freed = await invoke<number>("thin_apfs_snapshots");
+      setCacheMsg(
+        freed > 0
+          ? `Thinned ${freed} local APFS snapshot${freed === 1 ? "" : "s"}.`
+          : "APFS snapshot thin requested (no snapshots reclaimed).",
+      );
+      refreshExtras();
+    } catch (err) {
+      setCacheMsg(`Snapshot thin failed: ${String(err)}`);
+    } finally {
+      setThinningSnapshots(false);
+    }
+  };
+
+  const toggleLaunchAgent = async (plistPath: string, enable: boolean) => {
+    setTogglingAgentPath(plistPath);
+    try {
+      const updated = await invoke<SystemExtrasSnapshot["launch_agents"]>("toggle_launch_agent", {
+        plistPath,
+        enable,
+      });
+      setExtras((prev) => (prev ? { ...prev, launch_agents: updated } : prev));
+    } catch (err) {
+      flashMaintenanceMsg(String(err));
+    } finally {
+      setTogglingAgentPath(null);
+    }
+  };
+
+  const copyBrewUpgrade = async () => {
+    try {
+      await navigator.clipboard.writeText("brew upgrade");
+      flashCopiedBrewCmd(true);
+    } catch {
+    }
+  };
+
   return {
     cleaningCacheId,
     confirmingCacheId,
@@ -122,10 +166,16 @@ export function useSystemTools(
     quickSwitchMsg,
     showLaunchAgents,
     setShowLaunchAgents,
+    thinningSnapshots,
+    togglingAgentPath,
+    copiedBrewCmd,
     runMaintenance,
     runQuickSwitch,
     runDiskBenchmark,
     cleanCache,
     cleanStaleCaches,
+    thinSnapshots,
+    toggleLaunchAgent,
+    copyBrewUpgrade,
   };
 }

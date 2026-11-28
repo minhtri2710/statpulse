@@ -1,13 +1,23 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <CoreAudio/CoreAudio.h>
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#endif
 #import <AudioToolbox/AudioServices.h>
 #import <Carbon/Carbon.h>
 #import <IOKit/IOKitLib.h>
 #import <UserNotifications/UserNotifications.h>
+#include <dlfcn.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <math.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -810,6 +820,552 @@ int sp_read_apfs_disk_space(ApfsDiskSpaceC *out) {
         out->total_bytes = [total unsignedLongLongValue];
         out->strict_avail_bytes = [strictAvail unsignedLongLongValue];
         out->important_avail_bytes = importantAvail ? [importantAvail unsignedLongLongValue] : out->strict_avail_bytes;
+        out->valid = 1;
+        return 1;
+    }
+}
+
+typedef struct {
+    uint64_t phys_footprint_bytes;
+    uint64_t billed_energy_nj;
+    uint64_t serviced_energy_nj;
+    uint64_t disk_read_bytes;
+    uint64_t disk_write_bytes;
+    uint8_t valid;
+} ProcRusageC;
+
+int sp_read_proc_rusage(int32_t pid, ProcRusageC *out) {
+    if (!out || pid <= 0) return 0;
+    memset(out, 0, sizeof(*out));
+    struct rusage_info_v4 info;
+    memset(&info, 0, sizeof(info));
+    if (proc_pid_rusage((int)pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) {
+        return 0;
+    }
+    out->phys_footprint_bytes = info.ri_phys_footprint;
+    out->billed_energy_nj = info.ri_billed_energy;
+    out->serviced_energy_nj = info.ri_serviced_energy;
+    out->disk_read_bytes = info.ri_diskio_bytesread;
+    out->disk_write_bytes = info.ri_diskio_byteswritten;
+    out->valid = 1;
+    return 1;
+}
+
+typedef struct {
+    int32_t pid;
+    uint32_t object_id;
+    char name[96];
+    char bundle_id[128];
+    uint8_t is_running_output;
+    float volume;
+    uint8_t muted;
+} AudioProcessNativeC;
+
+#define MAX_AUDIO_TAP_SLOTS 16
+
+typedef struct {
+    uint8_t active;
+    int32_t pid;
+    AudioObjectID tap_id;
+    AudioDeviceID agg_id;
+    AudioDeviceIOProcID io_proc;
+    _Atomic float gain;
+    float requested_volume;
+    uint8_t muted;
+    // Output device the aggregate device plays through; a default-output
+    // change leaves the tap stuck on this device until it is rebuilt.
+    CFStringRef out_uid;
+} AudioTapSlot;
+
+static pthread_mutex_t g_tap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static AudioTapSlot g_tap_slots[MAX_AUDIO_TAP_SLOTS];
+
+int sp_audio_mixer_supported(void) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (@available(macOS 14.2, *)) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static void destroy_tap_slot_locked(AudioTapSlot *slot) {
+    if (!slot || !slot->active) return;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (@available(macOS 14.2, *)) {
+        if (slot->agg_id != kAudioObjectUnknown) {
+            if (slot->io_proc != NULL) {
+                AudioDeviceStop(slot->agg_id, slot->io_proc);
+                AudioDeviceDestroyIOProcID(slot->agg_id, slot->io_proc);
+            }
+            AudioHardwareDestroyAggregateDevice(slot->agg_id);
+        }
+        if (slot->tap_id != kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(slot->tap_id);
+        }
+    }
+#endif
+    if (slot->out_uid) {
+        CFRelease(slot->out_uid);
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->tap_id = kAudioObjectUnknown;
+    slot->agg_id = kAudioObjectUnknown;
+}
+
+void sp_cleanup_audio_taps(void) {
+    pthread_mutex_lock(&g_tap_mutex);
+    for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+        if (g_tap_slots[i].active) {
+            destroy_tap_slot_locked(&g_tap_slots[i]);
+        }
+    }
+    pthread_mutex_unlock(&g_tap_mutex);
+}
+
+static AudioTapSlot *find_tap_slot_locked(int32_t pid) {
+    for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+        if (g_tap_slots[i].active && g_tap_slots[i].pid == pid) {
+            return &g_tap_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void prune_dead_tap_slots_locked(void) {
+    for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+        if (g_tap_slots[i].active && g_tap_slots[i].pid > 0) {
+            if (kill((pid_t)g_tap_slots[i].pid, 0) != 0 && errno == ESRCH) {
+                destroy_tap_slot_locked(&g_tap_slots[i]);
+            }
+        }
+    }
+}
+
+int sp_list_audio_processes_native(AudioProcessNativeC *out, int max_count) {
+    if (!out || max_count <= 0) return 0;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (@available(macOS 14.2, *)) {
+        @autoreleasepool {
+            pthread_mutex_lock(&g_tap_mutex);
+            prune_dead_tap_slots_locked();
+            pthread_mutex_unlock(&g_tap_mutex);
+
+            AudioObjectPropertyAddress list_addr = {
+                kAudioHardwarePropertyProcessObjectList,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            UInt32 sz = 0;
+            if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &list_addr, 0, NULL, &sz) != noErr || sz == 0) {
+                return 0;
+            }
+            int total = (int)(sz / sizeof(AudioObjectID));
+            if (total <= 0) return 0;
+            AudioObjectID *objs = (AudioObjectID *)malloc(sz);
+            if (!objs) return 0;
+            if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &list_addr, 0, NULL, &sz, objs) != noErr) {
+                free(objs);
+                return 0;
+            }
+
+            pid_t self_pid = getpid();
+            int written = 0;
+            for (int i = 0; i < total && written < max_count; i++) {
+                AudioObjectID obj = objs[i];
+                pid_t pid = 0;
+                UInt32 psz = sizeof(pid);
+                AudioObjectPropertyAddress pid_addr = {
+                    kAudioProcessPropertyPID,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                if (AudioObjectGetPropertyData(obj, &pid_addr, 0, NULL, &psz, &pid) != noErr || pid <= 0 || pid == self_pid) {
+                    continue;
+                }
+
+                UInt32 running_out = 0;
+                UInt32 rsz = sizeof(running_out);
+                AudioObjectPropertyAddress run_addr = {
+                    kAudioProcessPropertyIsRunningOutput,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                (void)AudioObjectGetPropertyData(obj, &run_addr, 0, NULL, &rsz, &running_out);
+
+                pthread_mutex_lock(&g_tap_mutex);
+                AudioTapSlot *slot = find_tap_slot_locked((int32_t)pid);
+                float vol = slot ? slot->requested_volume : 1.0f;
+                uint8_t muted = slot ? slot->muted : 0;
+                uint8_t has_slot = slot ? 1 : 0;
+                pthread_mutex_unlock(&g_tap_mutex);
+
+                if (running_out == 0 && !has_slot) {
+                    continue;
+                }
+
+                AudioProcessNativeC item = {0};
+                item.pid = (int32_t)pid;
+                item.object_id = (uint32_t)obj;
+                item.is_running_output = running_out ? 1 : 0;
+                item.volume = vol;
+                item.muted = muted;
+
+                CFStringRef cf_bid = NULL;
+                UInt32 bsz = sizeof(cf_bid);
+                AudioObjectPropertyAddress bid_addr = {
+                    kAudioProcessPropertyBundleID,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                if (AudioObjectGetPropertyData(obj, &bid_addr, 0, NULL, &bsz, &cf_bid) == noErr && cf_bid) {
+                    CFStringGetCString(cf_bid, item.bundle_id, sizeof(item.bundle_id), kCFStringEncodingUTF8);
+                    CFRelease(cf_bid);
+                }
+
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                NSString *locName = app.localizedName;
+                if (locName && locName.length > 0) {
+                    snprintf(item.name, sizeof(item.name), "%s", [locName UTF8String]);
+                } else if (item.bundle_id[0] != '\0') {
+                    const char *dot = strrchr(item.bundle_id, '.');
+                    snprintf(item.name, sizeof(item.name), "%s", dot && dot[1] ? dot + 1 : item.bundle_id);
+                } else {
+                    char pbuf[256] = {0};
+                    if (proc_name((int)pid, pbuf, sizeof(pbuf)) > 0) {
+                        snprintf(item.name, sizeof(item.name), "%s", pbuf);
+                    } else {
+                        snprintf(item.name, sizeof(item.name), "PID %d", (int)pid);
+                    }
+                }
+                out[written++] = item;
+            }
+            free(objs);
+            return written;
+        }
+    }
+#endif
+    return 0;
+}
+
+int sp_set_app_audio_volume_native(int32_t pid, uint32_t object_id, float volume, int muted) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (@available(macOS 14.2, *)) {
+        if (pid <= 0) return 0;
+        if (volume < 0.0f) volume = 0.0f;
+        if (volume > 1.5f) volume = 1.5f;
+        uint8_t is_muted = muted ? 1 : 0;
+        float eff_gain = is_muted ? 0.0f : volume;
+
+        pthread_mutex_lock(&g_tap_mutex);
+        AudioTapSlot *existing = find_tap_slot_locked(pid);
+        if (fabsf(volume - 1.0f) < 0.01f && !is_muted) {
+            if (existing) {
+                destroy_tap_slot_locked(existing);
+            }
+            pthread_mutex_unlock(&g_tap_mutex);
+            return 1;
+        }
+        if (existing) {
+            existing->requested_volume = volume;
+            existing->muted = is_muted;
+            atomic_store_explicit(&existing->gain, eff_gain, memory_order_relaxed);
+            pthread_mutex_unlock(&g_tap_mutex);
+            return 1;
+        }
+
+        AudioTapSlot *slot = NULL;
+        for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+            if (!g_tap_slots[i].active) {
+                slot = &g_tap_slots[i];
+                break;
+            }
+        }
+        if (!slot) {
+            pthread_mutex_unlock(&g_tap_mutex);
+            return 0;
+        }
+
+        @autoreleasepool {
+            AudioObjectID proc_obj = (AudioObjectID)object_id;
+            if (proc_obj == kAudioObjectUnknown || proc_obj == 0) {
+                AudioObjectPropertyAddress trans_addr = {
+                    kAudioHardwarePropertyTranslatePIDToProcessObject,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                pid_t p = (pid_t)pid;
+                UInt32 out_sz = sizeof(proc_obj);
+                if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &trans_addr, sizeof(p), &p, &out_sz, &proc_obj) != noErr) {
+                    pthread_mutex_unlock(&g_tap_mutex);
+                    return 0;
+                }
+            }
+
+            AudioDeviceID def_out = default_audio_device(kAudioHardwarePropertyDefaultOutputDevice);
+            if (def_out == kAudioObjectUnknown) {
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+            CFStringRef out_uid = NULL;
+            UInt32 u_sz = sizeof(out_uid);
+            AudioObjectPropertyAddress uid_addr = {
+                kAudioDevicePropertyDeviceUID,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(def_out, &uid_addr, 0, NULL, &u_sz, &out_uid) != noErr || !out_uid) {
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+
+            CATapDescription *desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:@[@((unsigned int)proc_obj)]];
+            if (!desc) {
+                CFRelease(out_uid);
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+            desc.muteBehavior = CATapMutedWhenTapped;
+            [desc setPrivate:YES];
+            NSString *tapUIDString = [desc.UUID UUIDString];
+
+            AudioObjectID tap_id = kAudioObjectUnknown;
+            OSStatus st = AudioHardwareCreateProcessTap(desc, &tap_id);
+            if (st != noErr || tap_id == kAudioObjectUnknown) {
+                CFRelease(out_uid);
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+
+            NSString *outUidStr = CFBridgingRelease(out_uid);
+            NSDictionary *aggDesc = @{
+                @kAudioAggregateDeviceNameKey: [NSString stringWithFormat:@"StatPulseTap-%d", (int)pid],
+                @kAudioAggregateDeviceUIDKey: [[NSUUID UUID] UUIDString],
+                @kAudioAggregateDeviceIsPrivateKey: @YES,
+                @kAudioAggregateDeviceMainSubDeviceKey: outUidStr,
+                @kAudioAggregateDeviceSubDeviceListKey: @[
+                    @{ @kAudioSubDeviceUIDKey: outUidStr }
+                ],
+                @kAudioAggregateDeviceTapAutoStartKey: @YES,
+                @kAudioAggregateDeviceTapListKey: @[
+                    @{
+                        @kAudioSubTapUIDKey: tapUIDString,
+                        @kAudioSubTapDriftCompensationKey: @YES
+                    }
+                ]
+            };
+
+            AudioDeviceID agg_id = kAudioObjectUnknown;
+            st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggDesc, &agg_id);
+            if (st != noErr || agg_id == kAudioObjectUnknown) {
+                AudioHardwareDestroyProcessTap(tap_id);
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+
+            memset(slot, 0, sizeof(*slot));
+            slot->active = 1;
+            slot->pid = pid;
+            slot->tap_id = tap_id;
+            slot->agg_id = agg_id;
+            slot->requested_volume = volume;
+            slot->muted = is_muted;
+            slot->out_uid = (__bridge_retained CFStringRef)outUidStr;
+            atomic_store_explicit(&slot->gain, eff_gain, memory_order_relaxed);
+
+            AudioTapSlot *slot_ptr = slot;
+            AudioDeviceIOProcID io_proc = NULL;
+            st = AudioDeviceCreateIOProcIDWithBlock(&io_proc, agg_id, NULL, ^(
+                const AudioTimeStamp *inNow,
+                const AudioBufferList *inInputData,
+                const AudioTimeStamp *inInputTime,
+                AudioBufferList *outOutputData,
+                const AudioTimeStamp *inOutputTime
+            ) {
+                (void)inNow;
+                (void)inInputTime;
+                (void)inOutputTime;
+                if (!outOutputData || !inInputData) return;
+                float gain = atomic_load_explicit(&slot_ptr->gain, memory_order_relaxed);
+                UInt32 bufs = outOutputData->mNumberBuffers < inInputData->mNumberBuffers
+                    ? outOutputData->mNumberBuffers
+                    : inInputData->mNumberBuffers;
+                for (UInt32 b = 0; b < bufs; b++) {
+                    const AudioBuffer *inBuf = &inInputData->mBuffers[b];
+                    AudioBuffer *outBuf = &outOutputData->mBuffers[b];
+                    if (!inBuf->mData || !outBuf->mData) continue;
+                    UInt32 bytes = inBuf->mDataByteSize < outBuf->mDataByteSize
+                        ? inBuf->mDataByteSize
+                        : outBuf->mDataByteSize;
+                    UInt32 samples = bytes / sizeof(float);
+                    const float *src = (const float *)inBuf->mData;
+                    float *dst = (float *)outBuf->mData;
+                    for (UInt32 s = 0; s < samples; s++) {
+                        float v = src[s] * gain;
+                        if (v > 1.0f) v = 1.0f;
+                        else if (v < -1.0f) v = -1.0f;
+                        dst[s] = v;
+                    }
+                    outBuf->mDataByteSize = bytes;
+                }
+            });
+            if (st != noErr || io_proc == NULL) {
+                destroy_tap_slot_locked(slot);
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+            slot->io_proc = io_proc;
+            if (AudioDeviceStart(agg_id, io_proc) != noErr) {
+                destroy_tap_slot_locked(slot);
+                pthread_mutex_unlock(&g_tap_mutex);
+                return 0;
+            }
+            pthread_mutex_unlock(&g_tap_mutex);
+            return 1;
+        }
+    }
+#endif
+    (void)pid;
+    (void)object_id;
+    (void)volume;
+    (void)muted;
+    return 0;
+}
+
+// Rebuilds every tap whose aggregate device still targets a previous default
+// output, preserving each app's volume and mute state. Returns the number of
+// taps rebuilt.
+int sp_rebind_audio_taps_to_default_output(void) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (@available(macOS 14.2, *)) {
+        @autoreleasepool {
+            pthread_mutex_lock(&g_tap_mutex);
+            int any_active = 0;
+            for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+                if (g_tap_slots[i].active && g_tap_slots[i].out_uid) {
+                    any_active = 1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_tap_mutex);
+            if (!any_active) return 0;
+
+            AudioDeviceID def_out = default_audio_device(kAudioHardwarePropertyDefaultOutputDevice);
+            if (def_out == kAudioObjectUnknown) return 0;
+            CFStringRef uid = NULL;
+            UInt32 u_sz = sizeof(uid);
+            AudioObjectPropertyAddress uid_addr = {
+                kAudioDevicePropertyDeviceUID,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(def_out, &uid_addr, 0, NULL, &u_sz, &uid) != noErr || !uid) {
+                return 0;
+            }
+
+            int32_t pids[MAX_AUDIO_TAP_SLOTS];
+            float vols[MAX_AUDIO_TAP_SLOTS];
+            uint8_t muted[MAX_AUDIO_TAP_SLOTS];
+            int stale = 0;
+            pthread_mutex_lock(&g_tap_mutex);
+            for (int i = 0; i < MAX_AUDIO_TAP_SLOTS; i++) {
+                AudioTapSlot *slot = &g_tap_slots[i];
+                if (!slot->active || !slot->out_uid) continue;
+                if (CFStringCompare(slot->out_uid, uid, 0) != kCFCompareEqualTo) {
+                    pids[stale] = slot->pid;
+                    vols[stale] = slot->requested_volume;
+                    muted[stale] = slot->muted;
+                    stale++;
+                    destroy_tap_slot_locked(slot);
+                }
+            }
+            pthread_mutex_unlock(&g_tap_mutex);
+            CFRelease(uid);
+
+            int rebound = 0;
+            for (int i = 0; i < stale; i++) {
+                // object_id 0 makes the setter translate the PID again.
+                if (sp_set_app_audio_volume_native(pids[i], kAudioObjectUnknown, vols[i], muted[i])) {
+                    rebound++;
+                }
+            }
+            return rebound;
+        }
+    }
+#endif
+    return 0;
+}
+
+typedef struct {
+    char app[64];
+    char title[128];
+    char artist[128];
+    uint8_t playing;
+    uint8_t valid;
+} NowPlayingNativeC;
+
+typedef void (*MRGetNowPlayingInfoFn)(dispatch_queue_t queue, void (^handler)(CFDictionaryRef info));
+typedef void (*MRGetIsPlayingFn)(dispatch_queue_t queue, void (^handler)(Boolean isPlaying));
+
+int sp_read_now_playing_mediaremote(NowPlayingNativeC *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    static void *mr_handle = NULL;
+    static MRGetNowPlayingInfoFn fn_info = NULL;
+    static MRGetIsPlayingFn fn_playing = NULL;
+    static int mr_init = 0;
+    if (!mr_init) {
+        mr_init = 1;
+        mr_handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+        if (mr_handle) {
+            fn_info = (MRGetNowPlayingInfoFn)dlsym(mr_handle, "MRMediaRemoteGetNowPlayingInfo");
+            fn_playing = (MRGetIsPlayingFn)dlsym(mr_handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+        }
+    }
+    if (!fn_info || !fn_playing) return 0;
+
+    @autoreleasepool {
+        __block NSString *title = nil;
+        __block NSString *artist = nil;
+        __block NSString *appName = nil;
+        __block uint8_t isPlaying = 0;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+
+        fn_info(q, ^(CFDictionaryRef info) {
+            if (info) {
+                NSDictionary *dict = (__bridge NSDictionary *)info;
+                id t = dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
+                id a = dict[@"kMRMediaRemoteNowPlayingInfoArtist"];
+                id app = dict[@"kMRMediaRemoteNowPlayingInfoClientPropertiesData"];
+                (void)app;
+                if ([t isKindOfClass:[NSString class]]) title = [t copy];
+                if ([a isKindOfClass:[NSString class]]) artist = [a copy];
+                NSNumber *rate = dict[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
+                if ([rate isKindOfClass:[NSNumber class]] && [rate doubleValue] > 0.0) {
+                    isPlaying = 1;
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        });
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC)) != 0) {
+            return 0;
+        }
+        if (!title || title.length == 0) return 0;
+
+        dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+        fn_playing(q, ^(Boolean playing) {
+            isPlaying = playing ? 1 : 0;
+            dispatch_semaphore_signal(sem2);
+        });
+        dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC));
+
+        snprintf(out->app, sizeof(out->app), "%s", appName ? [appName UTF8String] : "Now Playing");
+        snprintf(out->title, sizeof(out->title), "%s", [title UTF8String]);
+        if (artist) {
+            snprintf(out->artist, sizeof(out->artist), "%s", [artist UTF8String]);
+        }
+        out->playing = isPlaying;
         out->valid = 1;
         return 1;
     }
