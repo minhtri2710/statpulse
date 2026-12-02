@@ -1105,6 +1105,56 @@ async fn export_telemetry_history(
     blocking_command(move || store.export_history(&window, &format)).await
 }
 
+fn periodic_charge_policy_active(
+    prefs: &application_preferences::contract::ChargeLimitPreferences,
+    runtime: &charge_policy::ChargePolicyRuntime,
+) -> bool {
+    prefs.enabled || prefs.heat_protection_enabled || runtime.last_applied_enabled == Some(false)
+}
+
+#[cfg(test)]
+mod periodic_charge_policy_tests {
+    use super::*;
+    use hardware_telemetry::contract::BatteryReading;
+
+    #[test]
+    fn stat4_independent_heat_protection_is_evaluated_on_periodic_tick() {
+        let prefs = application_preferences::contract::ChargeLimitPreferences::default();
+        let mut runtime = charge_policy::ChargePolicyRuntime::default();
+        let mut battery = BatteryReading {
+            charge_percent: Some(60),
+            temperature_celsius: Some(40.0),
+            is_charging: Some(true),
+            cycle_count: Some(50),
+            power_watts: Some(12.0),
+        };
+        let mut decision = None;
+        if periodic_charge_policy_active(&prefs, &runtime) {
+            decision = Some(charge_policy::evaluate_charge_policy(
+                &prefs,
+                &mut runtime,
+                &battery,
+            ));
+        }
+        eprintln!("60%, 40°C, limit 38°C: {decision:?}");
+        assert_eq!(
+            decision,
+            Some((false, Some("Heat Protection (≥38°C)".into())))
+        );
+
+        battery.charge_percent = Some(12);
+        if periodic_charge_policy_active(&prefs, &runtime) {
+            decision = Some(charge_policy::evaluate_charge_policy(
+                &prefs,
+                &mut runtime,
+                &battery,
+            ));
+        }
+        eprintln!("12%, 40°C, limit 38°C: {decision:?}");
+        assert_eq!(decision, Some((true, None)), "ADR-0006 critical floor");
+    }
+}
+
 fn extract_battery_reading(
     snap: &HardwareTelemetrySnapshot,
 ) -> Option<&hardware_telemetry::contract::BatteryReading> {
@@ -1617,8 +1667,10 @@ pub fn run() {
                     // fail-safe lease releases it after 5s without a heartbeat,
                     // and any fan RestoreAll re-enables charging behind this
                     // loop's back.
-                    let charge_active = current_prefs.charge_limit.enabled
-                        || charge_loop.lock().unwrap().last_applied_enabled == Some(false);
+                    let charge_active = periodic_charge_policy_active(
+                        &current_prefs.charge_limit,
+                        &charge_loop.lock().unwrap(),
+                    );
                     if charge_active {
                         if let Some(battery) = extract_battery_reading(&data).cloned() {
                             let charge_prefs = current_prefs.charge_limit;
