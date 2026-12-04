@@ -42,6 +42,20 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Carbon");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
 
+        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+        if let Ok(out) = std::process::Command::new(&cc)
+            .arg("--print-resource-dir")
+            .output()
+        {
+            if out.status.success() {
+                let resource_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !resource_dir.is_empty() {
+                    println!("cargo:rustc-link-search=native={resource_dir}/lib/darwin");
+                    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                }
+            }
+        }
+
         println!("cargo:rerun-if-changed=src/smc/smc.c");
         println!("cargo:rerun-if-changed=src/power_events.m");
         println!("cargo:rerun-if-changed=src/macos_bridge.m");
