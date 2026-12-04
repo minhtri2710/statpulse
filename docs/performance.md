@@ -93,6 +93,7 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | 1 | Build size | `[profile.release] strip = true` | `statpulse`: `18,956,512 B` -> `13,071,040 B` (`-31.0%`), `fan-actuation-daemon`: `749,360 B` -> `574,624 B` (`-23.3%`), release rebuild `31.7s [30.9-32.5]` -> `32.7s [28.0-53.8]` | Kept | Exceeds >= 10% threshold. Note: profiling requires `CARGO_PROFILE_RELEASE_STRIP=false` |
 | 2a | Build size | `[profile.release] lto = "thin"` | `statpulse`: `13,071,040 B` -> `13,604,512 B` (`+4.1%`), `fan-actuation-daemon`: `574,624 B` -> `548,000 B`, rebuild `32.7s` -> `79.3s [64.8-82.8]` | Reverted | `statpulse` grew `+4.1%` and failed >= 5% reduction threshold |
 | 2b | Build size | `[profile.release] lto = true` | `statpulse`: `13,071,040 B` -> `11,251,760 B` (`-13.9%` vs strip, `-17.3%` vs thin), `fan-actuation-daemon`: `574,624 B` -> `472,816 B` (`-17.7%`), rebuild `32.7s` -> `81.0s [81.0-82.3]` | Kept | >= 5% smaller than thin & no-LTO; rebuild median `81.0s <= 180s` |
+| 3 | Build size | `[profile.release] codegen-units = 1` | `statpulse`: `11,251,760 B` -> `10,507,232 B` (`-6.6%`), `fan-actuation-daemon`: `472,816 B` (unchanged), rebuild `81.0s` -> `112.1s [110.0-115.1]` | Kept | Exceeds >= 3% size threshold; rebuild median `112.1s <= 180s` |
 
 ## Budgets
 
