@@ -200,6 +200,8 @@ mod native {
         fn sp_cleanup_audio_taps();
         fn sp_rebind_audio_taps_to_default_output() -> c_int;
         fn sp_read_now_playing_mediaremote(out: *mut NowPlayingNativeC) -> c_int;
+        fn sp_is_any_mic_active_native() -> c_int;
+        fn sp_is_any_camera_active_native() -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -449,6 +451,22 @@ mod native {
             })
         }
     }
+
+    pub fn is_any_mic_active_native() -> Option<bool> {
+        match unsafe { sp_is_any_mic_active_native() } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn is_any_camera_active_native() -> Option<bool> {
+        match unsafe { sp_is_any_camera_active_native() } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -530,11 +548,20 @@ mod native {
     pub fn read_now_playing_mediaremote() -> Option<super::NativeNowPlaying> {
         None
     }
+
+    pub fn is_any_mic_active_native() -> Option<bool> {
+        None
+    }
+
+    pub fn is_any_camera_active_native() -> Option<bool> {
+        None
+    }
 }
 
 pub use native::{
     audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
-    list_audio_devices, list_audio_processes, post_user_notification, read_native_apfs_space,
+    is_any_camera_active_native, is_any_mic_active_native, list_audio_devices,
+    list_audio_processes, post_user_notification, read_native_apfs_space,
     read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
     rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
     sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,

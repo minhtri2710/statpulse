@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreMediaIO/CMIOHardware.h>
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
@@ -1369,4 +1370,145 @@ int sp_read_now_playing_mediaremote(NowPlayingNativeC *out) {
         out->valid = 1;
         return 1;
     }
+}
+
+int sp_is_any_mic_active_native(void) {
+    AudioObjectPropertyAddress devsAddr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size) != noErr) {
+        return -1;
+    }
+    if (size == 0) {
+        return 0;
+    }
+    UInt32 count = size / (UInt32)sizeof(AudioDeviceID);
+    AudioDeviceID *devs = (AudioDeviceID *)malloc(size);
+    if (!devs) {
+        return -1;
+    }
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size, devs) != noErr) {
+        free(devs);
+        return -1;
+    }
+    count = size / (UInt32)sizeof(AudioDeviceID);
+    for (UInt32 i = 0; i < count; i++) {
+        AudioDeviceID dev = devs[i];
+        AudioObjectPropertyAddress streamAddr = {
+            kAudioDevicePropertyStreamConfiguration,
+            kAudioDevicePropertyScopeInput,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 bufSize = 0;
+        if (AudioObjectGetPropertyDataSize(dev, &streamAddr, 0, NULL, &bufSize) != noErr || bufSize == 0) {
+            continue;
+        }
+        AudioBufferList *abl = (AudioBufferList *)malloc(bufSize);
+        if (!abl) {
+            continue;
+        }
+        UInt32 inputChannels = 0;
+        if (AudioObjectGetPropertyData(dev, &streamAddr, 0, NULL, &bufSize, abl) == noErr) {
+            for (UInt32 b = 0; b < abl->mNumberBuffers; b++) {
+                inputChannels += abl->mBuffers[b].mNumberChannels;
+            }
+        }
+        free(abl);
+        if (inputChannels == 0) {
+            continue;
+        }
+        AudioObjectPropertyAddress runAddr = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 running = 0;
+        UInt32 runSize = sizeof(running);
+        if (AudioObjectGetPropertyData(dev, &runAddr, 0, NULL, &runSize, &running) == noErr && running != 0) {
+            free(devs);
+            return 1;
+        }
+    }
+    free(devs);
+    return 0;
+}
+
+int sp_is_any_camera_active_native(void) {
+    int cmio_ok = 0;
+    int iokit_ok = 0;
+
+    CMIOObjectPropertyAddress devsAddr = {
+        kCMIOHardwarePropertyDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        kCMIOObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devsAddr, 0, NULL, &size) == noErr) {
+        cmio_ok = 1;
+        if (size > 0) {
+            CMIODeviceID *cdevs = (CMIODeviceID *)malloc(size);
+            if (cdevs) {
+                UInt32 outUsed = 0;
+                if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devsAddr, 0, NULL, size, &outUsed, cdevs) == noErr) {
+                    UInt32 count = outUsed / (UInt32)sizeof(CMIODeviceID);
+                    for (UInt32 i = 0; i < count; i++) {
+                        CMIOObjectPropertyAddress runAddr = {
+                            kCMIODevicePropertyDeviceIsRunningSomewhere,
+                            kCMIOObjectPropertyScopeGlobal,
+                            kCMIOObjectPropertyElementMain
+                        };
+                        UInt32 running = 0;
+                        UInt32 runUsed = 0;
+                        if (CMIOObjectGetPropertyData(cdevs[i], &runAddr, 0, NULL, sizeof(running), &runUsed, &running) == noErr && running != 0) {
+                            free(cdevs);
+                            return 1;
+                        }
+                    }
+                }
+                free(cdevs);
+            }
+        }
+    }
+
+    const char *classes[2] = { "AppleH13CamIn", "AppleH16CamIn" };
+    for (int c = 0; c < 2; c++) {
+        CFMutableDictionaryRef matching = IOServiceMatching(classes[c]);
+        if (!matching) {
+            continue;
+        }
+        io_iterator_t iter = 0;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS) {
+            iokit_ok = 1;
+            io_object_t svc = 0;
+            while ((svc = IOIteratorNext(iter)) != 0) {
+                CFTypeRef streaming = IORegistryEntryCreateCFProperty(svc, CFSTR("FrontCameraStreaming"), kCFAllocatorDefault, 0);
+                if (streaming) {
+                    int active = (CFGetTypeID(streaming) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)streaming)) ? 1 : 0;
+                    CFRelease(streaming);
+                    if (active) {
+                        IOObjectRelease(svc);
+                        IOObjectRelease(iter);
+                        return 1;
+                    }
+                }
+                CFTypeRef camActive = IORegistryEntryCreateCFProperty(svc, CFSTR("FrontCameraActive"), kCFAllocatorDefault, 0);
+                if (camActive) {
+                    int active = (CFGetTypeID(camActive) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)camActive)) ? 1 : 0;
+                    CFRelease(camActive);
+                    if (active) {
+                        IOObjectRelease(svc);
+                        IOObjectRelease(iter);
+                        return 1;
+                    }
+                }
+                IOObjectRelease(svc);
+            }
+            IOObjectRelease(iter);
+        }
+    }
+
+    return (cmio_ok || iokit_ok) ? 0 : -1;
 }

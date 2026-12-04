@@ -146,31 +146,49 @@ fn detect_camera_in_use(ps_raw: &str, camera_ioreg_raw: &str) -> bool {
 
 fn collect_av_privacy() -> (Option<String>, bool) {
     AV_PRIVACY_CACHE.get_or_refresh(Duration::from_secs(10), || {
-        // The two probes are independent subprocesses; run them together and
-        // reuse the shared process table instead of spawning another `ps`.
+        let mic_native = crate::macos_bridge::is_any_mic_active_native();
+        let cam_native = crate::macos_bridge::is_any_camera_active_native();
+        if mic_native == Some(false) {
+            if let Some(cam) = cam_native {
+                return (None, cam);
+            }
+        }
+
+        let need_pmset = mic_native != Some(false);
+        let need_ioreg = cam_native.is_none();
         let (pmset_raw, camera_raw) = std::thread::scope(|s| {
-            let pmset =
-                s.spawn(|| cmd_stdout("/usr/bin/pmset", &["-g", "assertions"]).unwrap_or_default());
-            let camera = s.spawn(|| {
-                let h13 = cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
-                    .unwrap_or_default();
-                if !h13.is_empty() {
-                    h13
-                } else {
-                    cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH16CamIn", "-w0"])
-                        .unwrap_or_default()
-                }
+            let pmset = need_pmset.then(|| {
+                s.spawn(|| cmd_stdout("/usr/bin/pmset", &["-g", "assertions"]).unwrap_or_default())
+            });
+            let camera = need_ioreg.then(|| {
+                s.spawn(|| {
+                    let h13 = cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
+                        .unwrap_or_default();
+                    if !h13.is_empty() {
+                        h13
+                    } else {
+                        cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH16CamIn", "-w0"])
+                            .unwrap_or_default()
+                    }
+                })
             });
             (
-                pmset.join().unwrap_or_default(),
-                camera.join().unwrap_or_default(),
+                pmset.and_then(|h| h.join().ok()).unwrap_or_default(),
+                camera.and_then(|h| h.join().ok()).unwrap_or_default(),
             )
         });
-        let ps = crate::proc_info::shared_ps_snapshot().unwrap_or_default();
-        (
-            detect_mic_user(&ps, &pmset_raw),
-            detect_camera_in_use(&ps, &camera_raw),
-        )
+        let ps = if need_pmset || need_ioreg {
+            crate::proc_info::shared_ps_snapshot().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let mic = if mic_native == Some(false) {
+            None
+        } else {
+            detect_mic_user(&ps, &pmset_raw)
+        };
+        let cam = cam_native.unwrap_or_else(|| detect_camera_in_use(&ps, &camera_raw));
+        (mic, cam)
     })
 }
 
