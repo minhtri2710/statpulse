@@ -90,6 +90,7 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | # | Area | Idea | Baseline -> Result | Verdict | Reason |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Harness | Add `perf_probe`, `scripts/perf/*`, `docs/performance.md` | — | Kept | Measurement baseline tooling (`perf: add measurement harness`) |
+| 1 | Build size | `[profile.release] strip = true` | `statpulse`: `18,956,512 B` -> `13,071,040 B` (`-31.0%`), `fan-actuation-daemon`: `749,360 B` -> `574,624 B` (`-23.3%`), release rebuild `31.7s [30.9-32.5]` -> `32.7s [28.0-53.8]` | Kept | Exceeds >= 10% threshold. Note: profiling requires `CARGO_PROFILE_RELEASE_STRIP=false` |
 
 ## Budgets
 
