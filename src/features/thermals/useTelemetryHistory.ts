@@ -38,6 +38,9 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
   const [backendPayload, setBackendPayload] = useState<TelemetryHistoryPayload | null>(null);
   const lastLongSampleRef = useRef<number>(0);
   const lastCaptureMs = useRef<number | null>(null);
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const pendingCollapsedSamplesRef = useRef<HistorySample[]>([]);
   const memoryGbRef = useRef<number | null>(null);
   memoryGbRef.current = memoryGb;
   const [sessionExportMsg, flashSessionExportMsg] = useTransientValue<string>(4000);
@@ -66,6 +69,14 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
       powerWatts: bat?.power_watts ?? null,
       batteryPct: bat?.charge_percent ?? null,
     };
+
+    if (collapsedRef.current) {
+      pendingCollapsedSamplesRef.current.push(sample);
+      if (pendingCollapsedSamplesRef.current.length > 120) {
+        pendingCollapsedSamplesRef.current = pendingCollapsedSamplesRef.current.slice(-120);
+      }
+      return;
+    }
 
     setHistory((previous) => appendLiveSample(previous, sample));
 
@@ -96,6 +107,19 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
       unlistenTelemetry.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [recordSnapshot]);
+
+  useEffect(() => {
+    if (collapsed || pendingCollapsedSamplesRef.current.length === 0) return;
+    const pending = pendingCollapsedSamplesRef.current;
+    pendingCollapsedSamplesRef.current = [];
+    setHistory((previous) => {
+      let next = previous;
+      for (const sample of pending) {
+        next = appendLiveSample(next, sample);
+      }
+      return next;
+    });
+  }, [collapsed]);
 
   useEffect(() => {
     if (collapsed) return;
