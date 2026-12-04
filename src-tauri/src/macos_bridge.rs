@@ -74,6 +74,17 @@ pub struct NativeNowPlaying {
     pub playing: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NativeUidProc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub is_stopped: bool,
+    pub start_sec: u64,
+    pub total_cpu_ns: u64,
+    pub rss_kb: u64,
+    pub comm: String,
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::{AppleSiliconMetrics, NativeAudioDevice, NativeWifiReading};
@@ -163,6 +174,24 @@ mod native {
         valid: u8,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeUidProcC {
+        pid: u32,
+        ppid: u32,
+        is_stopped: u8,
+        start_sec: u64,
+        total_cpu_ns: u64,
+        rss_kb: u64,
+        comm: [c_char; 512],
+    }
+
+    impl Default for NativeUidProcC {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
     extern "C" {
         fn sp_sample_apple_silicon_metrics(out: *mut AppleSiliconMetricsC) -> c_int;
         fn sp_read_thermal_pressure_level() -> c_int;
@@ -202,6 +231,7 @@ mod native {
         fn sp_read_now_playing_mediaremote(out: *mut NowPlayingNativeC) -> c_int;
         fn sp_is_any_mic_active_native() -> c_int;
         fn sp_is_any_camera_active_native() -> c_int;
+        fn sp_list_uid_processes_native(out: *mut NativeUidProcC, max_count: c_int) -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -467,6 +497,34 @@ mod native {
             _ => None,
         }
     }
+
+    pub fn list_uid_processes_native() -> Option<Vec<super::NativeUidProc>> {
+        let mut raw = vec![NativeUidProcC::default(); 2048];
+        let count = unsafe { sp_list_uid_processes_native(raw.as_mut_ptr(), raw.len() as c_int) };
+        if count < 0 {
+            return None;
+        }
+        let n = (count as usize).min(raw.len());
+        Some(
+            raw.into_iter()
+                .take(n)
+                .map(|r| {
+                    let comm = unsafe { CStr::from_ptr(r.comm.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    super::NativeUidProc {
+                        pid: r.pid,
+                        ppid: r.ppid,
+                        is_stopped: r.is_stopped != 0,
+                        start_sec: r.start_sec,
+                        total_cpu_ns: r.total_cpu_ns,
+                        rss_kb: r.rss_kb,
+                        comm,
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -556,14 +614,18 @@ mod native {
     pub fn is_any_camera_active_native() -> Option<bool> {
         None
     }
+
+    pub fn list_uid_processes_native() -> Option<Vec<super::NativeUidProc>> {
+        None
+    }
 }
 
 pub use native::{
     audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
     is_any_camera_active_native, is_any_mic_active_native, list_audio_devices,
-    list_audio_processes, post_user_notification, read_native_apfs_space,
-    read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
-    rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
-    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
-    set_input_mute_native, set_native_audio_volume,
+    list_audio_processes, list_uid_processes_native, post_user_notification,
+    read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
+    read_now_playing_mediaremote, read_proc_rusage, rebind_audio_taps_to_default_output,
+    register_global_hotkey, register_mic_mute_hotkey, sample_apple_silicon_metrics,
+    set_app_audio_volume, set_default_audio_device, set_input_mute_native, set_native_audio_volume,
 };

@@ -1,13 +1,72 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SHARED_PS_TTL: Duration = Duration::from_secs(2);
 
 static SHARED_PS: Mutex<Option<(Instant, Arc<String>)>> = Mutex::new(None);
+static UID_CPU_PREV: OnceLock<Mutex<HashMap<u32, (Instant, u64)>>> = OnceLock::new();
+
+pub(crate) fn fresh_shared_ps_snapshot() -> Option<Arc<String>> {
+    let guard = SHARED_PS.lock().unwrap_or_else(|e| e.into_inner());
+    let (captured_at, table) = guard.as_ref()?;
+    (captured_at.elapsed() < SHARED_PS_TTL).then(|| table.clone())
+}
+
+fn format_etime(elapsed_secs: u64) -> String {
+    let days = elapsed_secs / 86_400;
+    let hours = (elapsed_secs % 86_400) / 3600;
+    let mins = (elapsed_secs % 3600) / 60;
+    let secs = elapsed_secs % 60;
+    if days > 0 {
+        format!("{days}-{hours:02}:{mins:02}:{secs:02}")
+    } else if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Samples processes owned by the current UID via `libproc` in `ps`-compatible
+/// format (`pid ppid state etime pcpu rss comm`) without spawning `/bin/ps`.
+pub(crate) fn user_ps_snapshot_native() -> Option<String> {
+    let procs = crate::macos_bridge::list_uid_processes_native()?;
+    let now = Instant::now();
+    let now_epoch_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let prev_lock = UID_CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_prev = HashMap::with_capacity(procs.len());
+    let mut out = String::with_capacity(procs.len() * 72);
+
+    for p in &procs {
+        let pcpu = match prev_guard.get(&p.pid) {
+            Some(&(prev_at, prev_ns)) => {
+                let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
+                if wall_ns > 0.0 && p.total_cpu_ns >= prev_ns {
+                    ((p.total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        next_prev.insert(p.pid, (now, p.total_cpu_ns));
+        let state = if p.is_stopped { "T" } else { "S" };
+        let etime = format_etime(now_epoch_sec.saturating_sub(p.start_sec));
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {:.1} {} {}",
+            p.pid, p.ppid, state, etime, pcpu, p.rss_kb, p.comm
+        );
+    }
+    *prev_guard = next_prev;
+    Some(out)
+}
 
 /// One coalesced `ps` table (`pid ppid state etime pcpu rss comm`) shared by
 /// the telemetry, extras, and privacy collectors. The mutex is held across the
@@ -158,4 +217,25 @@ pub(crate) fn is_dev_server_binary(comm: &str) -> bool {
             | "cargo"
             | "rust-analyzer"
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::user_ps_snapshot_native;
+
+    #[test]
+    fn user_ps_snapshot_native_includes_current_process() {
+        let raw = user_ps_snapshot_native().expect("libproc user snapshot");
+        let self_pid = std::process::id().to_string();
+        let line = raw
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(self_pid.as_str()))
+            .expect("current pid present in user_ps_snapshot_native");
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        assert!(parts.len() >= 7, "expected 7+ columns, got: {line}");
+        assert!(parts[1].parse::<u32>().is_ok());
+        assert!(parts[3].contains(':'));
+        assert!(parts[4].parse::<f64>().is_ok());
+        assert!(parts[5].parse::<u64>().is_ok());
+    }
 }

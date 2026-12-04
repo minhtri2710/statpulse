@@ -343,7 +343,10 @@ pub(super) static EXTRAS_CACHE: ExtrasCache = ExtrasCache::new();
 static PILL_PROC_CACHE: SwrCache<(SelfCostMetrics, Vec<AgentSessionItem>)> = SwrCache::new();
 
 fn sample_pill_processes() -> (SelfCostMetrics, Vec<AgentSessionItem>) {
-    let ps = crate::proc_info::shared_ps_snapshot().unwrap_or_default();
+    let ps = crate::proc_info::fresh_shared_ps_snapshot()
+        .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
+        .or_else(crate::proc_info::shared_ps_snapshot)
+        .unwrap_or_default();
     let cached_ports = ports::cached_listening_ports_snapshot();
     (
         parse_self_cost(&ps, std::process::id()),

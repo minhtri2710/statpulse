@@ -13,11 +13,13 @@
 #import <UserNotifications/UserNotifications.h>
 #include <dlfcn.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <math.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/proc.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -1511,4 +1513,87 @@ int sp_is_any_camera_active_native(void) {
     }
 
     return (cmio_ok || iokit_ok) ? 0 : -1;
+}
+
+#ifndef SSTOP
+#define SSTOP 4
+#endif
+
+typedef struct {
+    uint32_t pid;
+    uint32_t ppid;
+    uint8_t is_stopped;
+    uint64_t start_sec;
+    uint64_t total_cpu_ns;
+    uint64_t rss_kb;
+    char comm[512];
+} NativeUidProcC;
+
+int sp_list_uid_processes_native(NativeUidProcC *out, int max_count) {
+    if (!out || max_count <= 0) {
+        return -1;
+    }
+    uid_t uid = getuid();
+    int bytes = proc_listpids(PROC_UID_ONLY, (uint32_t)uid, NULL, 0);
+    if (bytes < 0) {
+        return -1;
+    }
+    if (bytes == 0) {
+        return 0;
+    }
+    size_t cap_bytes = (size_t)bytes + sizeof(pid_t) * 32;
+    pid_t *pids = (pid_t *)malloc(cap_bytes);
+    if (!pids) {
+        return -1;
+    }
+    int actual_bytes = proc_listpids(PROC_UID_ONLY, (uint32_t)uid, pids, (int)cap_bytes);
+    if (actual_bytes <= 0) {
+        free(pids);
+        return (actual_bytes < 0) ? -1 : 0;
+    }
+
+    mach_timebase_info_data_t tb = { 1, 1 };
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.denom == 0) {
+        tb.numer = 1;
+        tb.denom = 1;
+    }
+
+    int pid_count = actual_bytes / (int)sizeof(pid_t);
+    int written = 0;
+    for (int i = 0; i < pid_count && written < max_count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) {
+            continue;
+        }
+        struct proc_bsdinfo bsd;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != (int)sizeof(bsd)) {
+            continue;
+        }
+        struct proc_taskinfo task;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, sizeof(task)) != (int)sizeof(task)) {
+            continue;
+        }
+        uint64_t raw_ticks = task.pti_total_user + task.pti_total_system;
+        uint64_t cpu_ns = (raw_ticks / tb.denom) * tb.numer
+            + ((raw_ticks % tb.denom) * tb.numer) / tb.denom;
+
+        memset(&out[written], 0, sizeof(out[written]));
+        out[written].pid = (uint32_t)pid;
+        out[written].ppid = bsd.pbi_ppid;
+        out[written].is_stopped = (bsd.pbi_status == SSTOP) ? 1 : 0;
+        out[written].start_sec = (uint64_t)bsd.pbi_start_tvsec;
+        out[written].total_cpu_ns = cpu_ns;
+        out[written].rss_kb = (uint64_t)(task.pti_resident_size / 1024);
+
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        int plen = proc_pidpath(pid, path, sizeof(path));
+        if (plen > 0) {
+            snprintf(out[written].comm, sizeof(out[written].comm), "%s", path);
+        } else {
+            snprintf(out[written].comm, sizeof(out[written].comm), "%s", bsd.pbi_comm);
+        }
+        written++;
+    }
+    free(pids);
+    return written;
 }
