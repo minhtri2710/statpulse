@@ -92,6 +92,26 @@ pub struct SiliconPowerBreakdown {
 const DEVICES_CACHE_TTL: Duration = Duration::from_millis(2500);
 
 static DEVICES_CACHE: Mutex<Option<(Instant, DevicesSnapshot)>> = Mutex::new(None);
+static BLUETOOTH_CACHE: Mutex<Option<(Instant, Vec<BluetoothDeviceItem>)>> = Mutex::new(None);
+
+/// Polls only Bluetooth devices (`system_profiler SPBluetoothDataType -json`),
+/// skipping USB and SmartBattery `ioreg` probes.
+pub fn collect_bluetooth_devices() -> Vec<BluetoothDeviceItem> {
+    let mut guard = BLUETOOTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((captured_at, cached)) = guard.as_ref() {
+        if captured_at.elapsed() < DEVICES_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let raw = cmd_stdout(
+        "/usr/sbin/system_profiler",
+        &["SPBluetoothDataType", "-json"],
+    )
+    .unwrap_or_default();
+    let items = parse_bluetooth_profiler_json(&raw);
+    *guard = Some((Instant::now(), items.clone()));
+    items
+}
 
 /// The mutex is held across the collection, so concurrent callers share one
 /// run; rapid repeat calls inside the TTL reuse its result.
@@ -108,14 +128,8 @@ pub fn collect_devices_snapshot() -> DevicesSnapshot {
 }
 
 fn collect_devices_snapshot_uncached() -> DevicesSnapshot {
-    let (bt_raw, usb_raw, bat_raw) = std::thread::scope(|s| {
-        let bt_h = s.spawn(|| {
-            cmd_stdout(
-                "/usr/sbin/system_profiler",
-                &["SPBluetoothDataType", "-json"],
-            )
-            .unwrap_or_default()
-        });
+    let (bluetooth, usb_raw, bat_raw) = std::thread::scope(|s| {
+        let bt_h = s.spawn(collect_bluetooth_devices);
         let usb_h =
             s.spawn(|| cmd_stdout("/usr/sbin/ioreg", &["-p", "IOUSB", "-w0"]).unwrap_or_default());
         let bat_raw =
@@ -128,7 +142,7 @@ fn collect_devices_snapshot_uncached() -> DevicesSnapshot {
     });
 
     DevicesSnapshot {
-        bluetooth: parse_bluetooth_profiler_json(&bt_raw),
+        bluetooth,
         usb: parse_ioreg_usb_tree(&usb_raw),
         charger: parse_ioreg_adapter_details(&bat_raw),
         battery_health: parse_battery_health_vitals(&bat_raw),

@@ -36,7 +36,10 @@ pub use developer_tools::{
     unload_ollama_model, AgentSessionItem, ContainerItem, LaunchAgentItem, LlmBenchmarkResult,
     OllamaModelItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
 };
-pub use devices::{collect_devices_snapshot, read_macos_power_mode, DevicesSnapshot};
+pub use devices::{
+    collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,
+    BluetoothDeviceItem, DevicesSnapshot,
+};
 pub use network::{
     list_app_connections, probe_localhost_ports, run_network_quality, AppConnectionItem,
     PortHttpProbe, SpeedTestResult,

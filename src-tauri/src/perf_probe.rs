@@ -125,10 +125,10 @@ fn jobs_for(scenario: &str) -> Vec<Job> {
         }),
     ));
     jobs.push(Job::new(
-        "collect_devices_snapshot",
+        "poll_island_bluetooth",
         12000,
         Box::new(|| {
-            let _ = system_extras::collect_devices_snapshot();
+            let _ = crate::poll_island_bluetooth();
         }),
     ));
     jobs

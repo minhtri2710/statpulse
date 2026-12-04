@@ -125,6 +125,10 @@ pub(crate) fn tray_telemetry_snapshot(include_processes: bool) -> HardwareTeleme
     }
 }
 
+pub(crate) fn poll_island_bluetooth() -> Vec<system_extras::BluetoothDeviceItem> {
+    system_extras::collect_bluetooth_devices()
+}
+
 #[tauri::command]
 async fn fetch_telemetry(
     tray_cache: tauri::State<'_, Arc<TrayRuntimeCache>>,
@@ -1736,13 +1740,12 @@ pub fn run() {
                                     }
                                 }
                                 if check_bt {
-                                    let devices = system_extras::collect_devices_snapshot();
+                                    let bluetooth = poll_island_bluetooth();
                                     let mut seen =
                                         peek_cache.seen_bluetooth_devices.lock().unwrap();
                                     let seeded =
                                         peek_cache.bluetooth_seeded.swap(true, Ordering::SeqCst);
-                                    let connected_names: Vec<(String, Option<u8>)> = devices
-                                        .bluetooth
+                                    let connected_names: Vec<(String, Option<u8>)> = bluetooth
                                         .iter()
                                         .filter(|b| b.connected)
                                         .map(|b| (b.name.clone(), b.battery_percent))
