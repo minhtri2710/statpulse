@@ -9,7 +9,7 @@ This document records the measurement method, HEAD baselines (`efbbeb2`), and ev
    - `island_collapsed`: `tray_telemetry_snapshot(false)` every 1.5 s, `collect_pill_extras()` every 3.5 s, `is_camera_or_mic_active()` every 6 s, `collect_devices_snapshot()` every 12 s.
    - `island_expanded_home`: `tray_telemetry_snapshot(true)` every 1.5 s, `collect_system_extras()` and `ports::list_listening_ports()` every 3.5 s, `is_camera_or_mic_active()` every 6 s, `collect_devices_snapshot()` every 12 s.
    - `collector_breakdown`: each collector isolated at its real cadence for 60 s (warm caches) to attribute CPU cost.
-2. **Field GUI (`field-run.sh`)**: Real `StatPulse.app` launched with isolated `HOME=$TMPDIR/statpulse-perf-home` (`launch_at_login=false`, `layout_density="dynamic_island"`, `telemetry_interval_ms=1500`). After a 30 s warm-up, measures `ps -o time=` CPU delta and `vmmap --summary` physical footprint over 120 s in `collapsed` and `expanded` (`statpulse://open/home`) modes, plus a 15-minute (`900s --memgrowth`) footprint check.
+2. **Field GUI (`field-run.sh`)**: Real `StatPulse.app` launched with isolated `HOME=$TMPDIR/statpulse-perf-home` (`launch_at_login=false`, `telemetry_interval_ms=1500`). `collapsed` runs with `layout_density="dynamic_island"`; `expanded` runs with `layout_density="comfortable"` opened to Home via `statpulse://open/home` (because `dynamic_island` auto-collapses after ~360 ms whenever the cursor is outside the expanded box, whereas `comfortable` stays open and polls the exact same expanded collectors). After a 30 s warm-up, measures `ps -o time=` CPU delta and `vmmap --summary` physical footprint over 120 s, plus a 15-minute (`900s --memgrowth`) collapsed footprint check.
 3. **Build & Binary Size (`build-metrics.sh`)**: Warm `touch src-tauri/src/lib.rs` rebuild timing (3 runs) for `--release --bins` and `--bins`, release binary byte sizes (`statpulse`, `fan-actuation-daemon`), and Vite frontend bundle sizes (`npm run build`).
 
 ### Commands
@@ -31,7 +31,59 @@ This document records the measurement method, HEAD baselines (`efbbeb2`), and ev
 
 ## Baselines (HEAD `efbbeb2`)
 
-_To be populated in Phase 1._
+### 1. Lab CPU (`scripts/perf/probe.sh`, 3 × 60 s after 10 s warm-up)
+
+| Scenario | `cpu_self_s` | `cpu_children_s` | `cpu_total_s` | `cpu_pct_one_core` |
+| --- | --- | --- | --- | --- |
+| `island_collapsed` | `0.258 [0.227–0.263]` | `1.351 [1.239–1.434]` | `1.609 [1.467–1.698]` | `2.680% [2.440–2.830]` |
+| `island_expanded_home` | `0.982 [0.955–0.983]` | `6.369 [6.284–6.538]` | `7.351 [7.240–7.521]` | `12.250% [12.070–12.540]` |
+
+Collector latencies (median across 3 runs):
+- `island_collapsed`: `tray_telemetry_snapshot_no_procs` (~40 calls) p50 `13.43 ms` / p95 `22.16 ms`; `collect_pill_extras` (~17) p50 `0.90 ms` / p95 `2.39 ms`; `is_camera_or_mic_active` (~10) p50 `0.05 ms` / p95 `0.12 ms`; `collect_devices_snapshot` (~5) p50 `97.89 ms` / p95 `162.52 ms`.
+- `island_expanded_home`: `tray_telemetry_snapshot_procs` (~40) p50 `14.23 ms` / p95 `88.25 ms`; `collect_system_extras` (~17) p50 `123.46 ms` / p95 `137.45 ms`; `list_listening_ports` (~17) p50 `85.87 ms` / p95 `91.22 ms`; `is_camera_or_mic_active` (~10) p50 `0.00 ms` / p95 `0.00 ms`; `collect_devices_snapshot` (~5) p50 `94.23 ms` / p95 `155.46 ms`.
+
+### 2. Collector Attribution (`perf_probe::collector_breakdown`, 60 s warm per collector)
+
+| Collector | Cadence | Calls | p50 / p95 (ms) | `cpu_self_s` | `cpu_children_s` | `cpu_total_s` | 1-core % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `collect_system_extras` | 3500 ms | 17 | `116.93 / 138.75` | `0.742` | `4.555` | `5.297` | `8.83%` |
+| `list_listening_ports` | 3500 ms | 17 | `121.24 / 131.54` | `0.038` | `1.866` | `1.905` | `3.17%` |
+| `tray_telemetry_snapshot_procs` | 1500 ms | 40 | `14.58 / 101.87` | `0.201` | `0.889` | `1.091` | `1.82%` |
+| `is_camera_or_mic_active` | 6000 ms | 10 | `0.07 / 0.29` | `0.031` | `0.539` | `0.570` | `0.95%` |
+| `collect_devices_snapshot` | 12000 ms | 5 | `106.61 / 167.87` | `0.030` | `0.498` | `0.528` | `0.88%` |
+| `collect_pill_extras` | 3500 ms | 17 | `0.88 / 1.73` | `0.032` | `0.483` | `0.515` | `0.86%` |
+| `tray_telemetry_snapshot_no_procs` | 1500 ms | 40 | `14.86 / 19.19` | `0.168` | `0.000` | `0.168` | `0.28%` |
+
+### 3. Field GUI (`scripts/perf/field-run.sh`, 3 × 120 s after 30 s warm-up)
+
+| Mode | `statpulse` CPU | `WebContent` CPU | `statpulse` End Footprint | `WebContent` End Footprint |
+| --- | --- | --- | --- | --- |
+| `collapsed` (`dynamic_island`) | `0.78% [0.76–0.82%]` (`0.94s`) | `0.56% [0.52–0.61%]` (`0.67s`) | `25.0 MB [22.9–25.2]` | `30.4 MB [29.5–31.7]` |
+| `expanded` (`comfortable` Home) | `2.88% [1.47–3.24%]` (`3.46s`) | `1.20% [0.87–1.78%]` (`1.44s`) | `29.8 MB [26.7–31.6]` | `71.9 MB [58.3–78.8]` |
+
+15-minute collapsed memory-growth check (`900s --memgrowth`, 1 run, `wall=902.2s`):
+- ~50 s (measurement start): `statpulse` `22.8 MB`, `WebContent` `28.9 MB`
+- ~2.5 min: `statpulse` `22.3 MB`, `WebContent` `29.5 MB`
+- ~15 min: `statpulse` `30.5 MB` (`+8.2 MB` vs 2.5 min), `WebContent` `65.6 MB` (`+36.1 MB` vs 2.5 min)
+- CPU over 902.2 s: `statpulse` `8.34 s` (`0.92%`), `WebContent` `5.06 s` (`0.56%`)
+
+### 4. In-Process GUI Attribution (`sample` 30 s, collapsed)
+
+Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed sample:
+- `smc`: `64` (`collect_sensors`, `read_temp_keys`, `read_smc_key`)
+- `native_window`: `8` (`spawn_cursor_watcher`)
+- `telemetry_history`: `3` (`write_persisted_atomic`)
+- `tray_menu`: `2` (`update_tray_presentation`)
+- `menu_bar`: `0`
+- `alerts`: `0`
+
+### 5. Build Times, Binary Sizes & Frontend Bundle
+
+- Release rebuild (`--release --bins`, 3 runs): median `31.7 s` `[30.9–32.5]` (`[30.9, 31.7, 32.5]`)
+- Dev rebuild (`--bins`, 3 runs): median `3.3 s` `[3.2–3.3]` (`[3.3, 3.2, 3.3]`)
+- `statpulse` (release): `18,956,512 bytes`
+- `fan-actuation-daemon` (release): `749,360 bytes`
+- Frontend `dist/assets` total `664 KB`: `index-*.js` `194,986 B` (gzip `61.48 kB`), `index-*.css` `76,539 B` (gzip `13.63 kB`), `App-*.js` `66,538 B` (gzip `20.89 kB`), `index.html` `395 B` (gzip `0.26 kB`)
 
 ## Attempt Log
 

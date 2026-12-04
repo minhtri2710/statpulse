@@ -2,7 +2,8 @@
 # Field measurement of the real GUI with an isolated HOME (never touches the real profile).
 # Usage: scripts/perf/field-run.sh <path/to/StatPulse.app> <collapsed|expanded> <secs> [--memgrowth]
 set -euo pipefail
-APP="${1:?path to StatPulse.app}"
+APP_ARG="${1:?path to StatPulse.app}"
+APP="$(cd "$APP_ARG" && pwd)"
 MODE="${2:?collapsed|expanded}"
 SECS="${3:-120}"
 MEMGROWTH="${4:-}"
@@ -24,12 +25,12 @@ fi
 rm -rf "$FAKE_HOME"
 mkdir -p "$FAKE"
 cp "$REAL/thermal-policy.json" "$FAKE/" 2>/dev/null || true
-python3 - "$REAL/application-preferences.json" "$FAKE/application-preferences.json" <<'EOF'
+python3 - "$REAL/application-preferences.json" "$FAKE/application-preferences.json" "$MODE" <<'EOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 p = d.get("preferences", d)
 p["launch_at_login"] = False
-p["layout_density"] = "dynamic_island"
+p["layout_density"] = "comfortable" if sys.argv[3] == "expanded" else "dynamic_island"
 p["telemetry_interval_ms"] = 1500
 json.dump(d, open(sys.argv[2], "w"), indent=2)
 EOF
@@ -43,8 +44,12 @@ after_pids="$(pgrep -f com.apple.WebKit.WebContent | sort || true)"
 WEB_PIDS="$(comm -13 <(echo "$before_pids") <(echo "$after_pids") | tr '\n' ' ')"
 
 if [ "$MODE" = "expanded" ]; then
-  open -a "$APP" 'statpulse://open/home' || true
+  HOME="$FAKE_HOME" open -a "$APP" 'statpulse://open/home' || true
   sleep 5
+  PROC_COUNT="$(pgrep -f "$BIN" | wc -l | tr -d ' ')"
+  if [ "$PROC_COUNT" -ne 1 ]; then
+    echo "expected 1 running $BIN process, found $PROC_COUNT" >&2
+  fi
   screencapture -x "$TMP/sp-expanded.png" || true
 fi
 
