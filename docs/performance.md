@@ -103,13 +103,59 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | 10 (3.4) | Lab CPU (expanded) | Coalesce raw `lsof -iTCP -sTCP:LISTEN` across `list_listening_ports_fast()` and `list_listening_ports()` via `RAW_PORTS_CACHE` | `island_expanded_home` `cpu_total_s`: `7.300 [7.166–7.313]` -> `6.025 [6.020–6.071]` (`-17.5%`), `cpu_children_s`: `6.232 [6.076–6.243]` -> `4.949 [4.931–4.959]` (`-20.6%`), `list_listening_ports` p50: `84.47ms` -> `0.01ms` | Kept | Non-overlapping `-17.5%` drop; eliminates duplicate `lsof` per 3.5s expanded tick |
 | 11 (3.5) | Lab CPU (expanded) | Tri-state `sp_read_wifi_native` to skip `system_profiler SPAirPortDataType` when Wi-Fi is disconnected | `island_expanded_home` `cpu_total_s`: `6.025 [6.020–6.071]` -> `5.981 [5.802–6.037]` (`-0.7%`) | Reverted | Within noise (`-0.7%`, overlapping ranges) because Wi-Fi is connected on this host so CoreWLAN never fell back |
 | 12 (4.1) | Lab CPU (expanded) | Read `.git/HEAD` directly in Rust for single-worktree repos instead of spawning `git worktree list --porcelain` | `island_expanded_home` `cpu_total_s`: `6.025 [6.020–6.071]` -> `5.785 [5.595–5.788]` (`-4.0%`, `cpu_children_s`: `4.949` -> `4.702`) | Reverted | Non-overlapping `-4.0%` improvement (`-0.24s`/60s), below the `>= 5%` scenario keep threshold |
+| 13 (4.2a) | IPC / Collapsed | Gate `pill-extras-sync` event emission in `src-tauri/src/lib.rs` on active `island-mirror-*` windows | — (bundled with 4.2b during initial field check; `lib.rs` reverted cleanly) | Reverted | Reverted per one-variable rule (`~17` small emits/min, `< 1%` theoretical impact, below `>= 5%` threshold) |
+| 14 (4.2b) | RAM / Growth (UI) | Defer `setHistory`, `setLongHistory`, and `localStorage` writes in `useTelemetryHistory.ts` while collapsed (buffer up to 120 samples, flush on expand) | 15-min `WebContent` footprint: `65.6 MB` (`+36.1 MB` vs 2.5m) -> `30.9 MB` (`+10.2 MB` vs 2.5m, `-71.7%` growth, `-52.9%` end); 120s `WebContent` collapsed: `30.4 [29.5–31.7]` -> `23.0`–`23.3 MB` | Kept | Beats `<= 45.0 MB` / `<= 18.0 MB` growth threshold with lower `WebContent` CPU (`0.56% -> 0.46%`) |
 | — | Build size | `[profile.release] panic = "abort"` | — | Rejected (not tried) | A panic in any thread would abort the tray app and fan/charge lease safety paths |
 | — | Build size | `[profile.release] opt-level = "s"` / `"z"` | — | Rejected (not tried) | Trades runtime CPU (goal 1) for binary size |
 | — | Build time | Make `ts-rs` an optional feature | — | Rejected (not tried) | Large `cfg_attr` churn across contract types for a build-only gain |
 
+## Phase 4 Final Verification
+
+### 1. Lab CPU (`perf_probe`, unchanged in `src-tauri` after `6353055`)
+- `island_collapsed`: `0.684s [0.594–0.711]` (`1.14%` 1-core; `0.342s` self + `0.342s` children) vs HEAD `1.609s [1.467–1.698]` (**`-57.5%`**)
+- `island_expanded_home`: `6.025s [6.020–6.071]` (`10.04%` 1-core; `1.094s` self + `4.949s` children) vs HEAD `7.351s [7.240–7.521]` (**`-18.0%`**); `list_listening_ports` p50 `84.47 ms -> 0.01 ms`
+- Collector breakdown (60s warm): `collect_system_extras` `5.279s` (p50 `133.32 ms`), `list_listening_ports` (isolated) `2.044s`, `tray_telemetry_snapshot_procs` `1.253s`, `poll_island_bluetooth` `0.402s` (vs `0.528s`), `tray_telemetry_snapshot_no_procs` `0.268s`, `collect_pill_extras` `0.162s` (vs `0.515s`, `-68.5%`), `is_camera_or_mic_active` `0.013s` (vs `0.570s`, `-97.7%`).
+
+### 2. Field GUI (`field-run.sh`, isolated `HOME`, measured on Battery Power 14–19%)
+- **15-min `collapsed` (`900s --memgrowth`, `wall=901.9s`)**:
+  - `statpulse` footprint: `24.3 MB` (~50s) -> `23.6 MB` (~2.5m) -> `23.8 MB` (`+0.2 MB` vs 2.5m, vs HEAD `30.5 MB` / `+8.2 MB`)
+  - `WebContent` footprint: `20.4 MB` (~50s) -> `20.7 MB` (~2.5m) -> `30.9 MB` (`+10.2 MB` vs 2.5m, vs HEAD `65.6 MB` / `+36.1 MB`, **`-71.7%`** growth / **`-52.9%`** end)
+  - `WebContent` CPU: `0.46%` (`4.13s`) vs HEAD `0.56%` (`5.06s`, `-17.9%`); `statpulse` self CPU `2.43%` (`21.91s`)
+- **Final `collapsed` sanity (`120s`, `3ea5683` bundle)**:
+  - `statpulse` CPU `2.16%` (`2.59s`), `WebContent` CPU `0.44%` (`0.53s`), end footprint `statpulse` `23.6 MB`, `WebContent` `23.0 MB` (vs Phase 1 `25.0 MB` / `30.4 MB`).
+- **Final `expanded` (`3 × 120s`, `3ea5683` bundle)**:
+  - `statpulse` CPU median `2.79% [2.77–2.82%]` (`3.35s`, vs Phase 1 `2.88% [1.47–3.24%]`), `WebContent` CPU median `1.06% [1.05–1.35%]` (`1.27s`, vs Phase 1 `1.20% [0.87–1.78%]`, `-11.7%`)
+  - End footprint medians: `statpulse` `26.2 MB [26.2–26.4]` (vs Phase 1 `29.8 MB [26.7–31.6]`, `-12.1%`), `WebContent` `65.4 MB [49.2–70.5]` (vs Phase 1 `71.9 MB [58.3–78.8]`, `-9.0%`).
+- **Same-condition Battery-Power A/B vs unmodified `/Applications/StatPulse.app`** (explains host clock scaling vs Phase 1):
+  - `collapsed` (60s): unmodified `statpulse` `2.60%` / `WebContent` `0.65%` vs `perf/optimize` `statpulse` `2.33%` / `WebContent` `0.58%` (`-10.4%` / `-10.8%`).
+  - `expanded` (120s): unmodified `statpulse` `2.48%` / `WebContent` `1.28%` (`41.2 MB`) vs `perf/optimize` median `2.79%` / `WebContent` `1.06%`. Note: `field-run.sh` (`ps -o time=`) counts `RUSAGE_SELF` only and excludes child processes (`ps`, `ioreg`, `pmset`); Exp 3.2 moved UID process enumeration in-process via `libproc`, shifting `~0.3%` into `statpulse`'s own `RUSAGE_SELF` while eliminating child spawns and reducing total `self + children` CPU by `-18.0%` (`island_expanded_home`) and `-57.5%` (`island_collapsed`).
+
+### 3. Build Time & Binary Size (`3ea5683` clean bundle + `build-metrics.sh --runs 1 --skip-dev`)
+- `statpulse` bundle binary: `9,359,088 bytes` (vs HEAD `18,956,512 bytes`, **`-50.6%`**)
+- `statpulse` release binary (`--release --bins`): `10,491,344 bytes` (`<= 11,500,000 bytes`)
+- `fan-actuation-daemon` release binary: `472,816 bytes` (vs HEAD `749,360 bytes`, **`-36.9%`**)
+- Release warm rebuild: `111.3s` (`<= 180s`); Dev warm rebuild: `2.8s [2.7–2.9]` (vs `3.3s`, **`-15.2%`**); Vite `dist/assets`: unchanged (`index.html` `0.40 kB`, `index-*.js` `194.99 kB` / gzip `61.48 kB`).
+
+## Before vs After Summary
+
+| Goal | Metric (Source) | HEAD (`efbbeb2`) | `perf/optimize` (`3ea5683`) | Change |
+| --- | --- | --- | --- | --- |
+| 1. Background CPU (`collapsed`) | Lab CPU 60s (`probe.sh`) | `1.609s [1.467–1.698]` (`2.68%` 1-core) | `0.684s [0.594–0.711]` (`1.14%` 1-core) | **`-57.5%`** |
+| 1. Background GUI A/B | `collapsed` 60s on Battery (`field-run.sh`) | `2.60%` app / `0.65%` WebContent (installed app) | `2.33%` app / `0.58%` WebContent | **`-10.4%` / `-10.8%`** |
+| 2. Expanded CPU & latency | Lab CPU 60s (`probe.sh`) / ports p50 | `7.351s [7.240–7.521]` / `85.87 ms` | `6.025s [6.020–6.071]` / `0.01 ms` (coalesced) | **`-18.0%`** / **`-99.99%`** |
+| 2. Expanded GUI CPU | `expanded` 120s (`field-run.sh`) | `2.88%` app / `1.20%` WebContent | `2.79%` app / `1.06%` WebContent | **`-3.1%` / `-11.7%`** |
+| 3. RAM & 15-min growth | `900s --memgrowth` end (`2.5m -> 15m` delta) | `statpulse`: `30.5 MB` (`+8.2`); `WebContent`: `65.6 MB` (`+36.1`) | `statpulse`: `23.8 MB` (`+0.2`); `WebContent`: `30.9 MB` (`+10.2`) | **`-22.0%`** / **`-52.9%` (`-71.7%` growth)** |
+| 4. Binary size & Dev build | `statpulse` bundle / daemon / dev rebuild | `18,956,512 B` / `749,360 B` / `3.3s` | `9,359,088 B` / `472,816 B` / `2.8s` | **`-50.6%`** / **`-36.9%`** / **`-15.2%`** |
+
 ## Budgets
 
-_To be established from Phase 1/2 measurements._
+- **Release Binary Size**: `statpulse` `--release --bins` `<= 11,500,000 bytes`, `fan-actuation-daemon <= 550,000 bytes` — guard: `scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 11500000`
+- **Build Time**: Release warm rebuild `<= 180 s`, Dev warm rebuild `<= 3.5 s` — guard: `scripts/perf/build-metrics.sh`
+- **Lab CPU (60 s warm, `scripts/perf/probe.sh`)**:
+  - `island_collapsed` median `<= 1.00 s` (`<= 1.67%` 1-core)
+  - `island_expanded_home` median `<= 6.60 s` (`<= 11.0%` 1-core)
+- **Field 15-min Collapsed Memory (`scripts/perf/field-run.sh <app> collapsed 900 --memgrowth`)**:
+  - `statpulse` end footprint `<= 28.0 MB`, `WebContent` end footprint `<= 40.0 MB`, `WebContent` 2.5m->15m growth `<= 15.0 MB`.
 
 ## How to Re-run
 
