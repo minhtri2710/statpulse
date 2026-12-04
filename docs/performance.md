@@ -95,6 +95,10 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | 2b | Build size | `[profile.release] lto = true` | `statpulse`: `13,071,040 B` -> `11,251,760 B` (`-13.9%` vs strip, `-17.3%` vs thin), `fan-actuation-daemon`: `574,624 B` -> `472,816 B` (`-17.7%`), rebuild `32.7s` -> `81.0s [81.0-82.3]` | Kept | >= 5% smaller than thin & no-LTO; rebuild median `81.0s <= 180s` |
 | 3 | Build size | `[profile.release] codegen-units = 1` | `statpulse`: `11,251,760 B` -> `10,507,232 B` (`-6.6%`), `fan-actuation-daemon`: `472,816 B` (unchanged), rebuild `81.0s` -> `112.1s [110.0-115.1]` | Kept | Exceeds >= 3% size threshold; rebuild median `112.1s <= 180s` |
 | 4 | Build size / deps | Move `tokio/test-util` to `[dev-dependencies]` | `statpulse`: `10,507,232 B` -> `10,474,192 B` (`-0.31%`, `-33,040 B`), rebuild `112.1s [110.0-115.1]` -> `110.0s [109.8-110.3]` | Kept | Removes `test-util` from release builds while `cargo test --locked` passes unchanged |
+| 5 | Dev build | `[profile.dev] debug = "line-tables-only"` | dev rebuild: `3.3s [3.2-3.3]` -> `2.8s [2.7-2.9]` (`-15.2%`) | Kept | Non-overlapping `[2.7-2.9]` vs `[3.2-3.3]`; >= 5% gain |
+| — | Build size | `[profile.release] panic = "abort"` | — | Rejected (not tried) | A panic in any thread would abort the tray app and fan/charge lease safety paths |
+| — | Build size | `[profile.release] opt-level = "s"` / `"z"` | — | Rejected (not tried) | Trades runtime CPU (goal 1) for binary size |
+| — | Build time | Make `ts-rs` an optional feature | — | Rejected (not tried) | Large `cfg_attr` churn across contract types for a build-only gain |
 
 ## Budgets
 

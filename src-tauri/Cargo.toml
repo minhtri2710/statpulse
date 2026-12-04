@@ -50,3 +50,6 @@ tokio = { version = "1", features = ["full", "test-util"] }
 strip = true
 lto = true
 codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
