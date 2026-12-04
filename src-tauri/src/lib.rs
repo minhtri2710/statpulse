@@ -11,6 +11,8 @@ mod macos_bridge;
 pub mod mcp;
 mod menu_bar;
 mod native_window;
+#[cfg(test)]
+mod perf_probe;
 mod ports;
 mod power_management;
 mod proc_info;
