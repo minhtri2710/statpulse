@@ -19,6 +19,7 @@ type PortsCache = OnceLock<Mutex<Option<(Instant, Vec<ListeningPort>)>>>;
 
 static LISTENING_PORTS_CACHE: PortsCache = OnceLock::new();
 static FAST_PORTS_CACHE: PortsCache = OnceLock::new();
+static RAW_PORTS_CACHE: PortsCache = OnceLock::new();
 static PID_METADATA_CACHE: OnceLock<Mutex<HashMap<u32, PidMetadata>>> = OnceLock::new();
 static PID_CWD_CACHE: OnceLock<Mutex<HashMap<u32, Option<String>>>> = OnceLock::new();
 
@@ -29,6 +30,11 @@ pub fn invalidate_ports_cache() {
         }
     }
     if let Some(cache) = FAST_PORTS_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+    if let Some(cache) = RAW_PORTS_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             *guard = None;
         }
@@ -96,6 +102,19 @@ fn apply_container_attribution(
     }
 }
 
+fn list_raw_listening_ports_cached() -> Result<Vec<ListeningPort>, String> {
+    let lock = RAW_PORTS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((captured_at, cached)) = guard.as_ref() {
+        if captured_at.elapsed() < PORTS_CACHE_TTL {
+            return Ok(cached.clone());
+        }
+    }
+    let list = spawn_lsof_listening_ports()?;
+    *guard = Some((Instant::now(), list.clone()));
+    Ok(list)
+}
+
 pub fn list_listening_ports_fast() -> Result<Vec<ListeningPort>, String> {
     if let Some(cached) = read_cached_ports(&LISTENING_PORTS_CACHE) {
         return Ok(cached);
@@ -104,7 +123,7 @@ pub fn list_listening_ports_fast() -> Result<Vec<ListeningPort>, String> {
         return Ok(cached);
     }
 
-    let mut list = spawn_lsof_listening_ports()?;
+    let mut list = list_raw_listening_ports_cached()?;
     if let Some(pid_cache) = PID_METADATA_CACHE.get() {
         if let Ok(guard) = pid_cache.lock() {
             for port in list.iter_mut() {
@@ -145,7 +164,7 @@ pub fn list_listening_ports() -> Result<Vec<ListeningPort>, String> {
         return Ok(cached);
     }
 
-    let mut list = spawn_lsof_listening_ports()?;
+    let mut list = list_raw_listening_ports_cached()?;
     enrich_listening_ports(&mut list);
 
     if let Ok(mut guard) = LISTENING_PORTS_CACHE
