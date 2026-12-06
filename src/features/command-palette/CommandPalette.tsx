@@ -6,6 +6,7 @@ import type {
   ApplicationPreferenceChange,
   AudioSnapshot,
   ContainerItem,
+  EnabledFeatures,
   LayoutDensity,
   ListeningPort,
   OllamaModelItem,
@@ -16,11 +17,13 @@ import type {
 } from "../../types";
 import { canUnloadModel } from "../agents/useAgentTools";
 import { PALETTE_LOOK_IDS, lookName } from "../looks";
+import { filterEnabledTabs } from "../preferences/featureFlags";
 import { POLICY_MODES } from "../thermals/policyModes";
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
+  enabledFeatures: EnabledFeatures;
   ports: ListeningPort[];
   processes: ProcessReading[];
   audio: AudioSnapshot | null;
@@ -65,6 +68,7 @@ interface CommandPaletteProps {
 export function CommandPalette({
   open,
   onClose,
+  enabledFeatures,
   ports,
   processes,
   audio,
@@ -122,83 +126,99 @@ export function CommandPalette({
 
   const commandItems = useMemo(() => {
     if (!open) return [];
-    const themeItems = PALETTE_LOOK_IDS.map((id) => ({
-      id: `look-${id}`,
-      label: `Theme: ${lookName(id)}`,
-      category: "Theme",
-      run: () => void onUpdatePreferences({ type: "set_popover_look", value: id }),
-    }));
+    const themeItems = enabledFeatures.design
+      ? PALETTE_LOOK_IDS.map((id) => ({
+          id: `look-${id}`,
+          label: `Theme: ${lookName(id)}`,
+          category: "Theme",
+          run: () => void onUpdatePreferences({ type: "set_popover_look", value: id }),
+        }))
+      : [];
 
-    const policyItems = POLICY_MODES.map((mode) => ({
-      id: `pol-${mode.id}`,
-      label: `Thermal Policy: ${"commandLabel" in mode ? mode.commandLabel : mode.label}`,
-      category: "Fans",
-      run: () => void onSelectPolicyMode(mode.id),
-    }));
+    const policyItems = enabledFeatures.fans
+      ? POLICY_MODES.map((mode) => ({
+          id: `pol-${mode.id}`,
+          label: `Thermal Policy: ${"commandLabel" in mode ? mode.commandLabel : mode.label}`,
+          category: "Fans",
+          run: () => void onSelectPolicyMode(mode.id),
+        }))
+      : [];
 
-    const tabItems = TABS.map((tab) => ({
+    const tabItems = filterEnabledTabs(TABS, enabledFeatures).map((tab) => ({
       id: `tab-${tab.id}`,
       label: `Open Tab: ${tab.label}`,
       category: "Navigate",
       run: () => onSelectTab(tab.id),
     }));
 
-    const portKillItems = ports.slice(0, 8).map((p) => ({
-      id: `kill-${p.port}-${p.pid}`,
-      label: `Stop Port :${p.port} (${p.process_name})`,
-      category: "Port",
-      run: () => void onTerminateProcess(p.pid, `${p.process_name} :${p.port}`),
-    }));
+    const portKillItems = enabledFeatures.ports
+      ? ports.slice(0, 8).map((p) => ({
+          id: `kill-${p.port}-${p.pid}`,
+          label: `Stop Port :${p.port} (${p.process_name})`,
+          category: "Port",
+          run: () => void onTerminateProcess(p.pid, `${p.process_name} :${p.port}`),
+        }))
+      : [];
 
-    const portEditorItems = ports
-      .filter((p) => Boolean(p.project_path))
-      .slice(0, 6)
-      .map((p) => ({
-        id: `ide-${p.port}-${p.pid}`,
-        label: `Open :${p.port} (${p.process_name}) in IDE`,
-        category: "IDE",
-        run: () => void onOpenInEditor(p.project_path!),
-      }));
+    const portEditorItems = enabledFeatures.ports
+      ? ports
+          .filter((p) => Boolean(p.project_path))
+          .slice(0, 6)
+          .map((p) => ({
+            id: `ide-${p.port}-${p.pid}`,
+            label: `Open :${p.port} (${p.process_name}) in IDE`,
+            category: "IDE",
+            run: () => void onOpenInEditor(p.project_path!),
+          }))
+      : [];
 
-    const processFreezeItems = processes
-      .filter((p) => p.primary_pid > 1)
-      .slice(0, 6)
-      .map((p) => ({
-        id: `freeze-${p.primary_pid}`,
-        label: `${p.is_paused ? "Resume" : "Pause"} ${p.name} (${p.cpu_percent.toFixed(0)}% CPU)`,
-        category: "Process",
-        run: () => void onTogglePauseProcess(p.primary_pid, p.name, !p.is_paused),
-      }));
+    const processFreezeItems = enabledFeatures.apps
+      ? processes
+          .filter((p) => p.primary_pid > 1)
+          .slice(0, 6)
+          .map((p) => ({
+            id: `freeze-${p.primary_pid}`,
+            label: `${p.is_paused ? "Resume" : "Pause"} ${p.name} (${p.cpu_percent.toFixed(0)}% CPU)`,
+            category: "Process",
+            run: () => void onTogglePauseProcess(p.primary_pid, p.name, !p.is_paused),
+          }))
+      : [];
 
-    const audioOutItems = (audio?.output_devices ?? []).map((d) => ({
-      id: `audio-out-${d.id}`,
-      label: `Audio Out: ${d.name}${d.is_default_output ? " (Active)" : ""}`,
-      category: "Audio",
-      run: () => void onSetAudioDevice(d.id, "output"),
-    }));
+    const audioOutItems = enabledFeatures.volume
+      ? (audio?.output_devices ?? []).map((d) => ({
+          id: `audio-out-${d.id}`,
+          label: `Audio Out: ${d.name}${d.is_default_output ? " (Active)" : ""}`,
+          category: "Audio",
+          run: () => void onSetAudioDevice(d.id, "output"),
+        }))
+      : [];
 
-    const audioInItems = (audio?.input_devices ?? []).map((d) => ({
-      id: `audio-in-${d.id}`,
-      label: `Audio In: ${d.name}${d.is_default_input ? " (Active)" : ""}`,
-      category: "Audio",
-      run: () => void onSetAudioDevice(d.id, "input"),
-    }));
+    const audioInItems = enabledFeatures.volume
+      ? (audio?.input_devices ?? []).map((d) => ({
+          id: `audio-in-${d.id}`,
+          label: `Audio In: ${d.name}${d.is_default_input ? " (Active)" : ""}`,
+          category: "Audio",
+          run: () => void onSetAudioDevice(d.id, "input"),
+        }))
+      : [];
 
-    const containerItems = containers.slice(0, 6).map((c) => ({
-      id: `ctr-restart-${c.id}`,
-      label: `Restart Container: ${c.name}`,
-      category: "Docker",
-      run: () => void onControlContainer(c.id, "restart"),
-    }));
+    const containerItems = enabledFeatures.agents
+      ? containers.slice(0, 6).map((c) => ({
+          id: `ctr-restart-${c.id}`,
+          label: `Restart Container: ${c.name}`,
+          category: "Docker",
+          run: () => void onControlContainer(c.id, "restart"),
+        }))
+      : [];
 
-    const ollamaItems = ollamaModels
-      .filter(canUnloadModel)
-      .map((m) => ({
-        id: `ollama-unload-${m.name}`,
-        label: `Unload LLM: ${m.name}`,
-        category: "AI",
-        run: () => void onUnloadOllama(m.name),
-      }));
+    const ollamaItems = enabledFeatures.agents
+      ? ollamaModels.filter(canUnloadModel).map((m) => ({
+          id: `ollama-unload-${m.name}`,
+          label: `Unload LLM: ${m.name}`,
+          category: "AI",
+          run: () => void onUnloadOllama(m.name),
+        }))
+      : [];
 
     const scriptItems = userScripts.map((s) => ({
       id: `script-${s.id}`,
@@ -223,64 +243,90 @@ export function CommandPalette({
           onOpenHealthReport();
         },
       },
-      {
-        id: "op-dns",
-        label: "Flush DNS Directory Cache",
-        category: "Action",
-        run: () => void onRunMaintenance("flush_dns"),
-      },
-      {
-        id: "op-orphans",
-        label: "Clean Orphaned Dev Servers",
-        category: "Action",
-        run: () => void onCleanupOrphans(),
-      },
-      {
-        id: "op-awake",
-        label: keepAwakeActive ? "Disable Keep Awake" : "Keep Awake for 1h",
-        category: "Awake",
-        run: () => void onSetKeepAwake(!keepAwakeActive, keepAwakeActive ? null : 3600),
-      },
-      {
-        id: "op-focus",
-        label: focusRemainingSecs !== null ? "Stop Focus Timer" : "Start 25m Focus Timer",
-        category: "Focus",
-        run: () => onStartFocusTimer(focusRemainingSecs !== null ? null : 1500),
-      },
-      {
-        id: "op-mic-mute",
-        label: audio?.input_muted ? "Audio: Unmute Microphone" : "Audio: Mute Microphone",
-        category: "Audio",
-        run: () => void onToggleMicMute(),
-      },
-      {
-        id: "op-media",
-        label: "Media: Play / Pause Music or Spotify",
-        category: "Audio",
-        run: () => void onMediaControl("play_pause"),
-      },
-      ...QUICK_SWITCHES.map((sw) => ({
-        id: `op-${sw.id}`,
-        label: sw.commandLabel,
-        category: "Switch",
-        run: () => void onRunQuickSwitch(sw.id),
-      })),
-      {
-        id: "op-dust-blast",
-        label: dustBlastSecs > 0 ? "Stop 15s Fan Dust Blast" : "Run 15s Fan Dust Blast (100% RPM)",
-        category: "Fans",
-        run: () => void (dustBlastSecs > 0 ? onCancelDustBlast() : onStartDustBlast()),
-      },
-      {
-        id: "op-disk-bench",
-        label: "Run NVMe Disk Speed Benchmark (64 MB)",
-        category: "System",
-        run: () => {
-          onSelectTab("system");
-          void onRunDiskBenchmark();
-        },
-      },
-      ...(onTriggerChargeTopUp
+      ...(enabledFeatures.system
+        ? [
+            {
+              id: "op-dns",
+              label: "Flush DNS Directory Cache",
+              category: "Action",
+              run: () => void onRunMaintenance("flush_dns"),
+            },
+          ]
+        : []),
+      ...(enabledFeatures.apps
+        ? [
+            {
+              id: "op-orphans",
+              label: "Clean Orphaned Dev Servers",
+              category: "Action",
+              run: () => void onCleanupOrphans(),
+            },
+          ]
+        : []),
+      ...(enabledFeatures.awake
+        ? [
+            {
+              id: "op-awake",
+              label: keepAwakeActive ? "Disable Keep Awake" : "Keep Awake for 1h",
+              category: "Awake",
+              run: () => void onSetKeepAwake(!keepAwakeActive, keepAwakeActive ? null : 3600),
+            },
+            {
+              id: "op-focus",
+              label: focusRemainingSecs !== null ? "Stop Focus Timer" : "Start 25m Focus Timer",
+              category: "Focus",
+              run: () => onStartFocusTimer(focusRemainingSecs !== null ? null : 1500),
+            },
+          ]
+        : []),
+      ...(enabledFeatures.volume
+        ? [
+            {
+              id: "op-mic-mute",
+              label: audio?.input_muted ? "Audio: Unmute Microphone" : "Audio: Mute Microphone",
+              category: "Audio",
+              run: () => void onToggleMicMute(),
+            },
+            {
+              id: "op-media",
+              label: "Media: Play / Pause Music or Spotify",
+              category: "Audio",
+              run: () => void onMediaControl("play_pause"),
+            },
+          ]
+        : []),
+      ...(enabledFeatures.system
+        ? QUICK_SWITCHES.map((sw) => ({
+            id: `op-${sw.id}`,
+            label: sw.commandLabel,
+            category: "Switch",
+            run: () => void onRunQuickSwitch(sw.id),
+          }))
+        : []),
+      ...(enabledFeatures.fans
+        ? [
+            {
+              id: "op-dust-blast",
+              label: dustBlastSecs > 0 ? "Stop 15s Fan Dust Blast" : "Run 15s Fan Dust Blast (100% RPM)",
+              category: "Fans",
+              run: () => void (dustBlastSecs > 0 ? onCancelDustBlast() : onStartDustBlast()),
+            },
+          ]
+        : []),
+      ...(enabledFeatures.system
+        ? [
+            {
+              id: "op-disk-bench",
+              label: "Run NVMe Disk Speed Benchmark (64 MB)",
+              category: "System",
+              run: () => {
+                onSelectTab("system");
+                void onRunDiskBenchmark();
+              },
+            },
+          ]
+        : []),
+      ...(enabledFeatures.devices && onTriggerChargeTopUp
         ? [
             {
               id: "op-charge-topup",
@@ -290,7 +336,7 @@ export function CommandPalette({
             },
           ]
         : []),
-      ...(onThinSnapshots
+      ...(enabledFeatures.system && onThinSnapshots
         ? [
             {
               id: "op-thin-snaps",
@@ -300,7 +346,7 @@ export function CommandPalette({
             },
           ]
         : []),
-      ...(onSetPowerMode
+      ...(enabledFeatures.devices && onSetPowerMode
         ? (["low", "auto", "high"] as const).map((m) => ({
             id: `op-power-${m}`,
             label: `Power Mode: ${m === "low" ? "Low Power" : m === "high" ? "High Power" : "Automatic"}`,
@@ -308,7 +354,7 @@ export function CommandPalette({
             run: () => void onSetPowerMode(m),
           }))
         : []),
-      ...(onInstallClaudeHooks
+      ...(enabledFeatures.agents && onInstallClaudeHooks
         ? [
             {
               id: "op-claude-hooks",
@@ -381,6 +427,7 @@ export function CommandPalette({
     );
   }, [
     open,
+    enabledFeatures,
     ports,
     processes,
     audio,

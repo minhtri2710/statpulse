@@ -8,12 +8,22 @@ import {
 } from "../../types";
 import {
   Activity,
+  ArrowLeftRight,
   Bell,
   ShieldCheck,
   ShieldAlert,
   Clock,
+  Coffee,
   Command,
+  Cpu,
+  Fan,
+  List,
+  Palette,
+  SlidersHorizontal,
   Thermometer,
+  Usb,
+  Volume2,
+  Wifi,
   Wrench,
   CheckCircle2,
   Power,
@@ -29,6 +39,7 @@ import {
   Link2,
   Plus,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { checkForAppUpdate, CURRENT_VERSION } from "../updates/updater";
@@ -38,6 +49,25 @@ import {
   captureShortcutEvent,
   effectiveMicShortcutLabel,
 } from "../../services/shortcutKeymap";
+import {
+  countEnabledFeatures,
+  FEATURE_DEFINITIONS,
+  type FeatureKey,
+  toggleAllFeatures,
+} from "./featureFlags";
+
+const FEATURE_ICONS: Record<FeatureKey, LucideIcon> = {
+  fans: Fan,
+  system: Cpu,
+  apps: List,
+  network: Wifi,
+  devices: Usb,
+  volume: Volume2,
+  ports: ArrowLeftRight,
+  agents: Sparkles,
+  awake: Coffee,
+  design: Palette,
+};
 
 interface SettingsModalProps {
   preferences: ApplicationPreferences;
@@ -70,6 +100,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [copiedDeepLink, setCopiedDeepLink] = useTransientValue<string>(1500);
   const [recordingTarget, setRecordingTarget] = useState<"global" | "mic" | null>(null);
   const [shortcutError, setShortcutError] = useState<string | null>(null);
+  const { enabled: enabledFeatureCount, total: totalFeatureCount } = countEnabledFeatures(
+    preferences.enabled_features,
+  );
 
   useEffect(() => {
     if (!recordingTarget) return;
@@ -360,6 +393,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </select>
       </div>
 
+      <div className="glass-card p-3 rounded-xl flex flex-col gap-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <SlidersHorizontal className="w-4 h-4 text-cyan-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-white">Feature Modules</span>
+                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/25 text-[9px] font-mono text-cyan-300">
+                  {enabledFeatureCount}/{totalFeatureCount} on
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Hide tabs &amp; pause background polling to save CPU and battery
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={enabledFeatureCount === totalFeatureCount}
+              onClick={() =>
+                void onUpdatePreferences({
+                  type: "set_enabled_features",
+                  value: toggleAllFeatures(true),
+                })
+              }
+              className="px-2 py-0.5 rounded-md bg-slate-900/70 hover:bg-slate-800 border border-white/10 text-[9.5px] font-semibold text-slate-200 disabled:opacity-40 cursor-pointer transition-colors"
+            >
+              All On
+            </button>
+            <button
+              type="button"
+              disabled={enabledFeatureCount === 0}
+              onClick={() =>
+                void onUpdatePreferences({
+                  type: "set_enabled_features",
+                  value: toggleAllFeatures(false),
+                })
+              }
+              className="px-2 py-0.5 rounded-md bg-slate-900/70 hover:bg-slate-800 border border-white/10 text-[9.5px] font-semibold text-slate-300 disabled:opacity-40 cursor-pointer transition-colors"
+            >
+              All Off
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {FEATURE_DEFINITIONS.map((def) => {
+            const enabled = preferences.enabled_features[def.key];
+            const Icon = FEATURE_ICONS[def.key];
+            return (
+              <div
+                key={def.key}
+                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border transition-colors ${
+                  enabled
+                    ? "bg-slate-900/65 border-white/10"
+                    : "bg-slate-950/50 border-white/5 opacity-65"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Icon
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      enabled ? "text-cyan-400" : "text-slate-500"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] font-semibold text-white truncate">
+                      {def.label}
+                    </div>
+                    <div className="text-[9px] text-slate-400 truncate">{def.description}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  aria-label={`Toggle ${def.label}`}
+                  onClick={() =>
+                    void onUpdatePreferences({
+                      type: "set_enabled_features",
+                      value: {
+                        ...preferences.enabled_features,
+                        [def.key]: !enabled,
+                      },
+                    })
+                  }
+                  className="shrink-0 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  {enabled ? (
+                    <ToggleRight className="w-5 h-5 text-cyan-400" />
+                  ) : (
+                    <ToggleLeft className="w-5 h-5 text-slate-600" />
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="text-[9.5px] text-slate-500">
+          Home and Settings always stay enabled.
+        </div>
+      </div>
+
       <div className="glass-card p-3 rounded-xl flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -506,7 +644,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex items-center gap-2">
           <FolderSearch className="w-4 h-4 text-emerald-400" />
           <div>
-            <div className="text-xs font-semibold text-white">Workspace Scan Folders</div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-white">Workspace Scan Folders</span>
+              {!preferences.enabled_features.system && (
+                <span className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-white/10 text-[9px] font-mono text-slate-400">
+                  System Off
+                </span>
+              )}
+            </div>
             <div className="text-[10px] text-slate-400">
               Home-relative folders scanned for stale node_modules, target, .next &amp; .venv
             </div>
@@ -621,7 +766,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       </div>
 
       <div className="glass-card p-3 rounded-xl flex flex-col gap-2">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Bell className="w-4 h-4 text-amber-400" />
             <div>
@@ -632,31 +777,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              void onUpdatePreferences({
-                type: "set_alerts",
-                value: {
-                  ...preferences.alerts,
-                  native_notifications: !preferences.alerts.native_notifications,
-                },
-              })
-            }
-            className={`px-2 py-1 rounded-md text-[10px] font-semibold border transition-colors ${
-              preferences.alerts.native_notifications
-                ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
-                : "bg-cyan-500/20 text-cyan-300 border-cyan-500/30"
-            }`}
-          >
-            {preferences.alerts.native_notifications ? "+ macOS Banner" : "Island Only"}
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={!preferences.alerts.enabled}
+              onClick={() =>
+                void onUpdatePreferences({
+                  type: "set_alerts",
+                  value: {
+                    ...preferences.alerts,
+                    native_notifications: !preferences.alerts.native_notifications,
+                  },
+                })
+              }
+              className={`px-2 py-1 rounded-md text-[10px] font-semibold border transition-colors ${
+                !preferences.alerts.enabled
+                  ? "bg-slate-900/60 text-slate-500 border-white/10 opacity-45 pointer-events-none"
+                  : preferences.alerts.native_notifications
+                    ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
+                    : "bg-cyan-500/20 text-cyan-300 border-cyan-500/30"
+              }`}
+            >
+              {preferences.alerts.native_notifications ? "+ macOS Banner" : "Island Only"}
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={preferences.alerts.enabled}
+              aria-label="Toggle Smart Alerts"
+              onClick={() =>
+                void onUpdatePreferences({
+                  type: "set_alerts",
+                  value: {
+                    ...preferences.alerts,
+                    enabled: !preferences.alerts.enabled,
+                  },
+                })
+              }
+              className="text-slate-300 hover:text-white cursor-pointer"
+            >
+              {preferences.alerts.enabled ? (
+                <ToggleRight className="w-6 h-6 text-cyan-400" />
+              ) : (
+                <ToggleLeft className="w-6 h-6 text-slate-600" />
+              )}
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+        <div
+          className={`grid grid-cols-3 gap-1.5 text-[10px] transition-opacity ${
+            preferences.alerts.enabled ? "" : "opacity-45 pointer-events-none"
+          }`}
+        >
           <label className="flex flex-col gap-0.5 text-slate-400">
             <span>CPU Alert</span>
             <select
+              disabled={!preferences.alerts.enabled}
               value={preferences.alerts.high_cpu_celsius}
               onChange={(e) =>
                 void onUpdatePreferences({
@@ -676,6 +853,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <label className="flex flex-col gap-0.5 text-slate-400">
             <span>Swap Alert</span>
             <select
+              disabled={!preferences.alerts.enabled}
               value={preferences.alerts.high_swap_mb}
               onChange={(e) =>
                 void onUpdatePreferences({
@@ -694,6 +872,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <label className="flex flex-col gap-0.5 text-slate-400">
             <span>Charge Target</span>
             <select
+              disabled={!preferences.alerts.enabled}
               value={preferences.alerts.notify_charge_limit ? preferences.alerts.charge_limit_percent : 0}
               onChange={(e) => {
                 const v = Number(e.target.value);

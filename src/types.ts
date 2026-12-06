@@ -22,6 +22,7 @@ export type { CustomShortcutBinding } from "./generated/CustomShortcutBinding";
 export type { DevicesSnapshot } from "./generated/DevicesSnapshot";
 export type { DiskBenchmarkResult } from "./generated/DiskBenchmarkResult";
 export type { DynamicIslandDisplayMode } from "./generated/DynamicIslandDisplayMode";
+export type { EnabledFeatures } from "./generated/EnabledFeatures";
 export type { FanActuationStatus } from "./generated/FanActuationStatus";
 export type { FanReading } from "./generated/FanReading";
 export type { GitWorktreeItem } from "./generated/GitWorktreeItem";

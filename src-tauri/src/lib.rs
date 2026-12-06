@@ -566,10 +566,49 @@ pub(crate) fn publish_preferences(
             );
         }
     }
+    if updated.enabled_features != previous.enabled_features {
+        system_extras::set_enabled_features(updated.enabled_features);
+        if !updated.enabled_features.volume && previous.enabled_features.volume {
+            system_extras::sync_auto_ducking(false);
+        }
+        if !updated.enabled_features.awake && previous.enabled_features.awake {
+            if let Some(awake_state) = app.try_state::<Arc<Mutex<awake::KeepAwakeManager>>>() {
+                let mut manager = awake_state.lock().unwrap();
+                let _ = manager.set_keep_awake(false, None);
+                let status = manager.status();
+                drop(manager);
+                crate::tray_menu::sync_menu_awake(app, &status);
+            }
+        }
+        if !updated.enabled_features.agents && previous.enabled_features.agents {
+            native_window::sync_island_approval_frame(app, false);
+        }
+        if !updated.enabled_features.devices && previous.enabled_features.devices {
+            if let Some(charge_rt) = app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>()
+            {
+                let mut rt = charge_rt.lock().unwrap();
+                if rt.last_applied_enabled == Some(false) {
+                    let _ = client::set_charging_enabled(true);
+                }
+                rt.holding = false;
+                rt.heat_inhibited = false;
+                rt.top_up_active = false;
+                rt.last_applied_enabled = None;
+                rt.last_reason = None;
+            }
+        }
+        if !updated.enabled_features.fans && previous.enabled_features.fans {
+            if let Some(policy_state) = app.try_state::<PolicyState>() {
+                let _ = policy_state.lock().unwrap().force_restore_system_auto();
+            }
+        }
+    }
     if !updated.auto_duck_media_on_call && previous.auto_duck_media_on_call {
         system_extras::sync_auto_ducking(false);
     }
-    if updated.charge_limit != previous.charge_limit {
+    if updated.enabled_features.devices
+        && (updated.charge_limit != previous.charge_limit || !previous.enabled_features.devices)
+    {
         // A preference change (cap, sailing, heat, limiter toggle) reaches the
         // hardware now instead of at the next telemetry tick.
         if let Some(charge_rt) = app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>() {
@@ -583,7 +622,10 @@ pub(crate) fn publish_preferences(
             }
         }
     }
-    if updated.keep_awake_rules != previous.keep_awake_rules {
+    if updated.enabled_features.awake
+        && (updated.keep_awake_rules != previous.keep_awake_rules
+            || !previous.enabled_features.awake)
+    {
         if let Some(awake_state) = app.try_state::<Arc<Mutex<awake::KeepAwakeManager>>>() {
             let next_rules = updated.keep_awake_rules;
             if let Ok(status) = awake::apply_rule_change(&awake_state, move |committed| {
@@ -1459,21 +1501,6 @@ pub fn run() {
             ));
             _app.manage(hooks_state.clone());
             agent_hooks::spawn_hook_server(hooks_state.clone());
-            {
-                let hooks_app = app_handle.clone();
-                let hooks_arc = hooks_state.clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        hooks_arc.notify_handle().notified().await;
-                        let status = hooks_arc.status();
-                        let _ = hooks_app.emit("agent-hooks-updated", &status);
-                        native_window::sync_island_approval_frame(
-                            &hooks_app,
-                            !status.pending_approvals.is_empty(),
-                        );
-                    }
-                });
-            }
             let preferences =
                 ApplicationPreferencesModule::load(profile_files.clone(), login_item.clone())?;
             let (telemetry_interval, mut telemetry_interval_updates) =
@@ -1491,6 +1518,29 @@ pub fn run() {
             });
             _app.manage(preferences_state.clone());
             _app.manage(login_item);
+            {
+                let hooks_app = app_handle.clone();
+                let hooks_arc = hooks_state.clone();
+                let hooks_prefs = preferences_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        hooks_arc.notify_handle().notified().await;
+                        let agents_enabled = hooks_prefs
+                            .preferences
+                            .lock()
+                            .unwrap()
+                            .current()
+                            .enabled_features
+                            .agents;
+                        let status = hooks_arc.status();
+                        let _ = hooks_app.emit("agent-hooks-updated", &status);
+                        native_window::sync_island_approval_frame(
+                            &hooks_app,
+                            agents_enabled && !status.pending_approvals.is_empty(),
+                        );
+                    }
+                });
+            }
 
             let policy = ThermalPolicyState::load(profile_files, ProductionFanActuation);
             let policy_state = Arc::new(Mutex::new(policy));
@@ -1524,7 +1574,8 @@ pub fn run() {
 
             let initial_policy_mode = policy_state.lock().unwrap().current().mode;
             let initial_awake = awake_state.lock().unwrap().status();
-            if initial_prefs.keep_awake_rules.any_enabled() {
+            if initial_prefs.enabled_features.awake && initial_prefs.keep_awake_rules.any_enabled()
+            {
                 let startup_awake = awake_state.clone();
                 let startup_app = app_handle.clone();
                 let startup_rules = initial_prefs.keep_awake_rules;
@@ -1545,6 +1596,7 @@ pub fn run() {
             native_window::apply_global_shortcut(&app_handle, &initial_prefs);
             native_window::apply_mic_mute_shortcut(&app_handle, &initial_prefs);
             system_extras::set_workspace_roots(initial_prefs.workspace_roots.clone());
+            system_extras::set_enabled_features(initial_prefs.enabled_features);
             tray_menu::install(_app, &initial_prefs, initial_policy_mode, &initial_awake)?;
 
             let initial_snapshot = telemetry_snapshot();
@@ -1612,10 +1664,12 @@ pub fn run() {
                             let current_prefs = prefs_state.preferences.lock().unwrap().current();
                             let need_procs = (win_visible
                                 && !(current_layout == LayoutDensity::DynamicIsland
-                                    && island_collapsed))
-                                || !current_prefs.auto_thermal.performance_apps.is_empty();
+                                    && island_collapsed)
+                                && current_prefs.enabled_features.apps)
+                                || (current_prefs.enabled_features.fans
+                                    && !current_prefs.auto_thermal.performance_apps.is_empty());
                             let snapshot = tray_telemetry_snapshot(need_procs);
-                            {
+                            if current_prefs.enabled_features.fans {
                                 let mut policy_guard = policy.lock().unwrap();
                                 policy_guard.apply_auto_thermal_triggers(
                                     &current_prefs.auto_thermal,
@@ -1646,6 +1700,7 @@ pub fn run() {
                         let fired = tray_cache.alerts.lock().unwrap().evaluate(
                             data.captured_at_unix_ms,
                             &current_prefs.alerts,
+                            &current_prefs.enabled_features,
                             &data,
                             cached_extras.as_ref(),
                         );
@@ -1673,10 +1728,11 @@ pub fn run() {
                     // fail-safe lease releases it after 5s without a heartbeat,
                     // and any fan RestoreAll re-enables charging behind this
                     // loop's back.
-                    let charge_active = periodic_charge_policy_active(
-                        &current_prefs.charge_limit,
-                        &charge_loop.lock().unwrap(),
-                    );
+                    let charge_active = current_prefs.enabled_features.devices
+                        && periodic_charge_policy_active(
+                            &current_prefs.charge_limit,
+                            &charge_loop.lock().unwrap(),
+                        );
                     if charge_active {
                         if let Some(battery) = extract_battery_reading(&data).cloned() {
                             let charge_prefs = current_prefs.charge_limit;
@@ -1694,18 +1750,23 @@ pub fn run() {
 
                     if tick_count.is_multiple_of(4) {
                         let rules = awake_state_loop.lock().unwrap().rules();
-                        let has_rules = rules.any_enabled();
+                        let eval_awake =
+                            current_prefs.enabled_features.awake && rules.any_enabled();
                         let was_active = tray_cache.keep_awake_active.load(Ordering::Relaxed);
                         let is_island =
                             current_prefs.layout_density == LayoutDensity::DynamicIsland;
-                        let duck_enabled = current_prefs.auto_duck_media_on_call;
-                        let check_bt = is_island && tick_count.is_multiple_of(8);
-                        if has_rules || was_active || is_island || duck_enabled {
+                        let check_cam_mic = is_island && current_prefs.enabled_features.volume;
+                        let duck_enabled = current_prefs.enabled_features.volume
+                            && current_prefs.auto_duck_media_on_call;
+                        let check_bt = is_island
+                            && current_prefs.enabled_features.devices
+                            && tick_count.is_multiple_of(8);
+                        if eval_awake || was_active || check_cam_mic || duck_enabled || check_bt {
                             let awake_arc = awake_state_loop.clone();
                             let peek_app = app_handle.clone();
                             let peek_cache = tray_cache.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                if has_rules {
+                                if eval_awake {
                                     let conditions = awake::RuleConditions::observe(&rules);
                                     let mut manager = awake_arc.lock().unwrap();
                                     if manager.rules() == rules {
@@ -1723,7 +1784,7 @@ pub fn run() {
                                     }
                                 }
                                 system_extras::sync_auto_ducking(duck_enabled);
-                                if is_island {
+                                if check_cam_mic {
                                     let cam_or_mic = system_extras::is_camera_or_mic_active();
                                     let prev = peek_cache
                                         .prev_cam_or_mic_active
@@ -1923,7 +1984,25 @@ fn handle_deep_link_url(app: &tauri::AppHandle, raw_url: &str) {
     tauri::async_runtime::spawn(async move {
         match action {
             DeepLinkAction::OpenTab(tab) => {
-                let _ = app.emit("navigate-tab", &tab);
+                let target_tab = if let Some(prefs) =
+                    app.try_state::<Arc<ApplicationPreferencesState>>()
+                {
+                    let enabled = prefs
+                        .preferences
+                        .lock()
+                        .unwrap()
+                        .current()
+                        .enabled_features
+                        .is_tab_enabled(&tab);
+                    if enabled {
+                        tab
+                    } else {
+                        "home".to_string()
+                    }
+                } else {
+                    tab
+                };
+                let _ = app.emit("navigate-tab", &target_tab);
                 if let Some(prefs) = app.try_state::<Arc<ApplicationPreferencesState>>() {
                     let density = *prefs.layout_density.borrow();
                     if density == LayoutDensity::DynamicIsland {

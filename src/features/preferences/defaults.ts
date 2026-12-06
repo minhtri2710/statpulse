@@ -1,4 +1,17 @@
-import type { ApplicationPreferences } from "../../types";
+import type { ApplicationPreferences, EnabledFeatures } from "../../types";
+
+export const DEFAULT_ENABLED_FEATURES: EnabledFeatures = {
+  fans: true,
+  system: true,
+  apps: true,
+  network: true,
+  devices: true,
+  volume: true,
+  ports: true,
+  agents: true,
+  awake: true,
+  design: true,
+};
 
 export const DEFAULT_PREFERENCES: ApplicationPreferences = {
   temperature_unit: "celsius",
@@ -49,4 +62,5 @@ export const DEFAULT_PREFERENCES: ApplicationPreferences = {
   prometheus_exporter_enabled: false,
   prometheus_exporter_port: 9108,
   workspace_roots: ["Work"],
+  enabled_features: DEFAULT_ENABLED_FEATURES,
 };

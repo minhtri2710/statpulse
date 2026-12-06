@@ -76,6 +76,10 @@ pub(crate) const STYLES: &[(&str, &str, MenuBarStyle)] = &[
 
 pub(crate) struct TrayMenuHandles {
     status_item: MenuItem<tauri::Wry>,
+    thermal_submenu: Submenu<tauri::Wry>,
+    awake_submenu: Submenu<tauri::Wry>,
+    switches_submenu: Submenu<tauri::Wry>,
+    maint_submenu: Submenu<tauri::Wry>,
     policy_auto: CheckMenuItem<tauri::Wry>,
     policy_quiet: CheckMenuItem<tauri::Wry>,
     policy_perf: CheckMenuItem<tauri::Wry>,
@@ -170,6 +174,14 @@ pub(crate) fn sync_menu_prefs(app: &tauri::AppHandle, prefs: &ApplicationPrefere
     let _ = handles
         .traffic_light
         .set_checked(prefs.traffic_light_menu_bar);
+    let _ = handles.thermal_submenu.set_enabled(prefs.enabled_features.fans);
+    let _ = handles.awake_submenu.set_enabled(prefs.enabled_features.awake);
+    let _ = handles
+        .switches_submenu
+        .set_enabled(prefs.enabled_features.system);
+    let _ = handles
+        .maint_submenu
+        .set_enabled(prefs.enabled_features.system || prefs.enabled_features.apps);
 }
 
 pub(crate) fn sync_menu_awake(app: &tauri::AppHandle, status: &AwakeStatus) {
@@ -394,7 +406,7 @@ pub(crate) fn install(
     let thermal_submenu = Submenu::with_items(
         app,
         "Thermal · Fans",
-        true,
+        initial_prefs.enabled_features.fans,
         &[
             &policy_auto,
             &policy_quiet,
@@ -467,7 +479,7 @@ pub(crate) fn install(
     let awake_submenu = Submenu::with_items(
         app,
         "Keep Awake (Caffeinate)",
-        true,
+        initial_prefs.enabled_features.awake,
         &[
             &awake_indefinite,
             &awake_30m,
@@ -514,7 +526,7 @@ pub(crate) fn install(
     let switches_submenu = Submenu::with_items(
         app,
         "Quick Switches",
-        true,
+        initial_prefs.enabled_features.system,
         &[
             &switch_dark,
             &switch_hidden,
@@ -549,7 +561,7 @@ pub(crate) fn install(
     let maint_submenu = Submenu::with_items(
         app,
         "Developer · Maintenance",
-        true,
+        initial_prefs.enabled_features.system || initial_prefs.enabled_features.apps,
         &[&maint_orphans, &maint_dns, &maint_ram],
     )?;
 
@@ -640,6 +652,10 @@ pub(crate) fn install(
 
     app.manage(TrayMenuHandles {
         status_item,
+        thermal_submenu,
+        awake_submenu,
+        switches_submenu,
+        maint_submenu,
         policy_auto,
         policy_quiet,
         policy_perf,

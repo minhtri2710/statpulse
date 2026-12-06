@@ -12,6 +12,8 @@ interface IslandNotchRowProps {
   unit: "C" | "F";
   dustBlastSecs: number;
   primaryFanRpm: number | null;
+  showFan?: boolean;
+  showNetwork?: boolean;
   cameraActive: boolean;
   micInUseBy: string | null;
   micMuted?: boolean;
@@ -33,6 +35,8 @@ export const IslandNotchRow = memo(function IslandNotchRow({
   unit,
   dustBlastSecs,
   primaryFanRpm,
+  showFan = true,
+  showNetwork = true,
   cameraActive,
   micInUseBy,
   micMuted = false,
@@ -61,12 +65,14 @@ export const IslandNotchRow = memo(function IslandNotchRow({
         </span>
         <span className="font-mono tabular-nums text-[9px] tracking-tight font-semibold text-[var(--ink)] truncate">
           {cpuCelsius !== null ? `${Math.round(displayTemperature(cpuCelsius, unit))}` : "--"}/
-          {gpuCelsius !== null ? `${Math.round(displayTemperature(gpuCelsius, unit))}°` : "--°"}{" "}
-          {dustBlastSecs > 0
-            ? `Blast ${dustBlastSecs}s`
-            : primaryFanRpm !== null
-              ? `${primaryFanRpm}rpm`
-              : "Fan --"}
+          {gpuCelsius !== null ? `${Math.round(displayTemperature(gpuCelsius, unit))}°` : "--°"}
+          {showFan
+            ? dustBlastSecs > 0
+              ? ` Blast ${dustBlastSecs}s`
+              : primaryFanRpm !== null
+                ? ` ${primaryFanRpm}rpm`
+                : " Fan --"
+            : ""}
         </span>
       </div>
 
@@ -85,8 +91,10 @@ export const IslandNotchRow = memo(function IslandNotchRow({
       ) : (
         <div className="flex items-center justify-end gap-1 min-w-0 cursor-pointer py-0.5">
           <span className="font-mono tabular-nums text-[9px] tracking-tight font-medium text-[var(--sec)] truncate">
-            {watts.toFixed(1)}W {usedGb !== null ? `${usedGb.toFixed(1)}G` : "--G"} ↓
-            {rxBytesPerSec !== null ? formatRate(rxBytesPerSec) : "0B"}
+            {watts.toFixed(1)}W {usedGb !== null ? `${usedGb.toFixed(1)}G` : "--G"}
+            {showNetwork
+              ? ` ↓${rxBytesPerSec !== null ? formatRate(rxBytesPerSec) : "0B"}`
+              : ""}
           </span>
           {agentCount > 0 && (
             <span className="font-mono text-[8px] font-semibold px-1 py-0.5 rounded-full bg-[var(--acc)]/15 text-[var(--acc)] shrink-0">

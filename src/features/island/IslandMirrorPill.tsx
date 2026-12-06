@@ -101,10 +101,14 @@ export function IslandMirrorPill() {
   const unit = preferences.temperature_unit === "celsius" ? "C" : "F";
   const cpuCelsius = temperatures?.cpu_celsius ?? null;
   const gpuCelsius = temperatures?.gpu_celsius ?? null;
-  const agents = extras?.agents ?? [];
-  const cameraActive = Boolean(extras?.audio.camera_in_use);
+  const enabledFeatures = preferences.enabled_features;
+  const agents = enabledFeatures.agents ? (extras?.agents ?? []) : [];
+  const cameraActive = enabledFeatures.volume && Boolean(extras?.audio.camera_in_use);
+  const micInUseBy = enabledFeatures.volume ? (extras?.audio.mic_in_use_by ?? null) : null;
+  const micMuted = enabledFeatures.volume && (extras?.audio.input_muted ?? false);
+  const effectiveDustBlastSecs = enabledFeatures.fans ? dustBlastSecs : 0;
   const islandDotTone = computeIslandDotTone(
-    dustBlastSecs,
+    effectiveDustBlastSecs,
     cameraActive,
     cpuCelsius,
     agents.length,
@@ -115,7 +119,9 @@ export function IslandMirrorPill() {
     void invoke("expand_island_on_display", { displayIndex }).catch(() => {});
   }, [clearAlert, displayIndex]);
 
-  const pendingApproval = agentHookStatus?.pending_approvals[0] ?? null;
+  const pendingApproval = enabledFeatures.agents
+    ? (agentHookStatus?.pending_approvals[0] ?? null)
+    : null;
   const handleResolveApproval = useCallback(
     async (id: string, decision: "allow" | "deny" | "defer") => {
       try {
@@ -146,16 +152,18 @@ export function IslandMirrorPill() {
             cpuCelsius={cpuCelsius}
             gpuCelsius={gpuCelsius}
             unit={unit}
-            dustBlastSecs={dustBlastSecs}
+            dustBlastSecs={effectiveDustBlastSecs}
             primaryFanRpm={primaryFanRpm}
+            showFan={enabledFeatures.fans}
+            showNetwork={enabledFeatures.network}
             cameraActive={cameraActive}
-            micInUseBy={extras?.audio.mic_in_use_by ?? null}
-            micMuted={extras?.audio.input_muted ?? false}
+            micInUseBy={micInUseBy}
+            micMuted={micMuted}
             watts={battery?.power_watts ?? extras?.silicon_power.package_watts ?? 0}
             usedGb={extras?.memory.used_gb ?? null}
             rxBytesPerSec={extras?.network.rx_bytes_per_sec ?? null}
             agentCount={agents.length}
-            awakeStatus={awakeStatus}
+            awakeStatus={enabledFeatures.awake ? awakeStatus : null}
             onClick={handleOpenPanelHere}
           />
 

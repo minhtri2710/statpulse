@@ -1,14 +1,16 @@
 import React from "react";
 import { X, ShieldAlert, Activity, Command, Coffee, Timer } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ThermalPolicyMode } from "../../types";
+import { ThermalPolicyMode, type EnabledFeatures } from "../../types";
 import { AppTab, getTabBadge, TABS } from "../../navigation";
+import { filterEnabledTabs } from "../preferences/featureFlags";
 import { POLICY_MODES } from "../thermals/policyModes";
 import { formatDuration } from "../../services/format";
 
 interface NavigationRailProps {
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
+  enabledFeatures: EnabledFeatures;
   fanCount: number;
   appCount: number;
   portCount: number;
@@ -19,6 +21,7 @@ interface NavigationRailProps {
 export const NavigationRail: React.FC<NavigationRailProps> = ({
   activeTab,
   setActiveTab,
+  enabledFeatures,
   fanCount,
   appCount,
   portCount,
@@ -31,13 +34,16 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
     ports: portCount,
     agents: agentCount,
   };
-  const navItems = TABS.filter((tab) => tab.id !== "settings").map((tab) => ({
-    id: tab.id,
-    label: tab.label,
-    icon: <tab.icon className="w-3.5 h-3.5" />,
-    badge: getTabBadge(tab.id, counts),
-    activeDot: tab.id === "awake" ? keepAwakeActive : undefined,
-  }));
+  const visibleTabs = filterEnabledTabs(TABS, enabledFeatures);
+  const navItems = visibleTabs
+    .filter((tab) => tab.id !== "settings")
+    .map((tab) => ({
+      id: tab.id,
+      label: tab.label,
+      icon: <tab.icon className="w-3.5 h-3.5" />,
+      badge: getTabBadge(tab.id, counts),
+      activeDot: tab.id === "awake" ? keepAwakeActive : undefined,
+    }));
   const settingsTab = TABS.find((tab) => tab.id === "settings")!;
   const SettingsIcon = settingsTab.icon;
 
@@ -93,6 +99,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
 
 interface HeaderProps {
   activeTab: AppTab;
+  enabledFeatures: EnabledFeatures;
   hasAccess: boolean;
   policyMode: ThermalPolicyMode;
   keepAwakeActive: boolean;
@@ -114,6 +121,7 @@ const POLICY_BADGES: Record<ThermalPolicyMode, string> = Object.fromEntries(
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
+  enabledFeatures,
   hasAccess,
   policyMode,
   keepAwakeActive,
@@ -152,7 +160,7 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
-        {focusRemainingSecs !== null && (
+        {enabledFeatures.awake && focusRemainingSecs !== null && (
           <button
             type="button"
             onClick={onOpenAwake}
@@ -163,7 +171,7 @@ export const Header: React.FC<HeaderProps> = ({
             <span>{formatDuration(focusRemainingSecs)}</span>
           </button>
         )}
-        {keepAwakeActive && (
+        {enabledFeatures.awake && keepAwakeActive && (
           <button
             type="button"
             onClick={onOpenAwake}
@@ -189,14 +197,16 @@ export const Header: React.FC<HeaderProps> = ({
           <Command className="w-2.5 h-2.5" />K
         </button>
 
-        <button
-          type="button"
-          onClick={onCyclePolicy}
-          className="pp-pin hover:border-white/30 transition-colors cursor-pointer"
-          title="Click to cycle Thermal Policy"
-        >
-          {POLICY_BADGES[policyMode]}
-        </button>
+        {enabledFeatures.fans && (
+          <button
+            type="button"
+            onClick={onCyclePolicy}
+            className="pp-pin hover:border-white/30 transition-colors cursor-pointer"
+            title="Click to cycle Thermal Policy"
+          >
+            {POLICY_BADGES[policyMode]}
+          </button>
+        )}
 
         <button
           type="button"

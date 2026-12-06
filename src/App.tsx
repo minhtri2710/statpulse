@@ -1,8 +1,9 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Header, NavigationRail } from "./features/shell/Header";
 import { DEFAULT_PREFERENCES } from "./features/preferences/defaults";
+import { filterEnabledTabs, resolveActiveTab } from "./features/preferences/featureFlags";
 import { CURRENT_VERSION } from "./features/updates/updater";
 import { AppTab, TABS, getTabBadge } from "./navigation";
 import { POLICY_MODES } from "./features/thermals/policyModes";
@@ -31,6 +32,7 @@ import {
   ChargeControlState,
   ChargeLimitPreferences,
   DevicesSnapshot,
+  EnabledFeatures,
   HardwareTelemetrySnapshot,
   KeepAwakeRules,
   NowPlayingItem,
@@ -177,6 +179,14 @@ function App() {
   const isDynamicIslandRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   const keepAwakeActiveRef = useRef(awakeStatus.keep_awake_active);
+  const enabledFeatures = preferences.enabled_features;
+  const visibleTabs = useMemo(
+    () => filterEnabledTabs(TABS, enabledFeatures),
+    [enabledFeatures],
+  );
+  const enabledFeaturesRef = useRef<EnabledFeatures>(enabledFeatures);
+  const visibleTabsRef = useRef(visibleTabs);
+  const prevEnabledFeaturesRef = useRef<EnabledFeatures>(enabledFeatures);
 
   const refreshExtras = useCallback(async () => {
     if (pillInFlightRef.current) {
@@ -355,6 +365,7 @@ function App() {
     invoke<ApplicationPreferences>("application_preferences")
       .then((prefs) => {
         if (cancelled || preferencesEventSeen) return;
+        enabledFeaturesRef.current = prefs.enabled_features;
         setPreferences(prefs);
         if (prefs.layout_density === "dynamic_island") {
           setIslandCollapsed(true);
@@ -362,12 +373,12 @@ function App() {
           isDynamicIslandRef.current = true;
           void invoke("set_island_collapsed", { collapsed: true }).catch(() => {});
           void refreshPillExtras();
-          void refreshAwake();
+          if (prefs.enabled_features.awake) void refreshAwake();
         } else {
-          void refreshPorts();
-          void refreshAwake();
+          if (prefs.enabled_features.ports) void refreshPorts();
+          if (prefs.enabled_features.awake) void refreshAwake();
           void refreshExtras();
-          void refreshDevices();
+          if (prefs.enabled_features.devices) void refreshDevices();
         }
       })
       .catch((error) => console.error("Application preferences fetch failed:", error));
@@ -402,7 +413,9 @@ function App() {
       }
     });
     const unlistenNavigateTab = listen<AppTab>("navigate-tab", (event) => {
-      if (!cancelled) setActiveTab(event.payload);
+      if (!cancelled) {
+        setActiveTab(resolveActiveTab(event.payload, enabledFeaturesRef.current, "home"));
+      }
     });
     const unlistenAudioSync = listen<SystemExtrasSnapshot["audio"]>(
       "audio-snapshot-updated",
@@ -428,8 +441,8 @@ function App() {
         return;
       }
       void refreshExtras();
-      void refreshPorts();
-      void refreshAwake();
+      if (enabledFeaturesRef.current.ports) void refreshPorts();
+      if (enabledFeaturesRef.current.awake) void refreshAwake();
     };
     window.addEventListener("focus", onFocusOrVisible);
     document.addEventListener("visibilitychange", onFocusOrVisible);
@@ -443,13 +456,17 @@ function App() {
       }
       slowTick = (slowTick + 1) % 4;
       void refreshExtras();
-      if (activeTabRef.current === "home" || activeTabRef.current === "ports" || slowTick === 0) {
+      if (
+        enabledFeaturesRef.current.ports &&
+        (activeTabRef.current === "home" || activeTabRef.current === "ports" || slowTick === 0)
+      ) {
         void refreshPorts();
       }
       if (
-        activeTabRef.current === "awake" ||
-        keepAwakeActiveRef.current ||
-        slowTick === 0
+        enabledFeaturesRef.current.awake &&
+        (activeTabRef.current === "awake" ||
+          keepAwakeActiveRef.current ||
+          slowTick === 0)
       ) {
         void refreshAwake();
       }
@@ -458,7 +475,7 @@ function App() {
     const devicesInterval = window.setInterval(() => {
       if (document.hidden) return;
       if (isDynamicIslandRef.current && islandCollapsedRef.current) return;
-      if (activeTabRef.current === "devices") {
+      if (enabledFeaturesRef.current.devices && activeTabRef.current === "devices") {
         void refreshDevices();
       }
     }, 18000);
@@ -505,9 +522,10 @@ function App() {
       }
       if (e.metaKey && !e.shiftKey && !e.altKey) {
         const idx = Number(e.key) - 1;
-        if (idx >= 0 && idx < 9 && idx < TABS.length) {
+        const tabs = visibleTabsRef.current;
+        if (idx >= 0 && idx < 9 && idx < tabs.length) {
           e.preventDefault();
-          setActiveTab(TABS[idx].id);
+          setActiveTab(tabs[idx].id);
         }
       }
     };
@@ -856,12 +874,17 @@ function App() {
           : "hot";
 
   const packageWatts = extras?.silicon_power.package_watts || battery?.power_watts || 0;
-  const agents = extras?.agents ?? [];
-  const cameraActive = Boolean(extras?.audio.camera_in_use);
+  const agents = enabledFeatures.agents ? (extras?.agents ?? []) : [];
+  const cameraActive = enabledFeatures.volume && Boolean(extras?.audio.camera_in_use);
+  const effectiveDustBlastSecs = enabledFeatures.fans ? dustBlastSecs : 0;
+  const effectiveMicInUseBy = enabledFeatures.volume ? (extras?.audio.mic_in_use_by ?? null) : null;
+  const effectiveMicMuted = enabledFeatures.volume && (extras?.audio.input_muted ?? false);
+  const effectiveAwakeStatus = enabledFeatures.awake ? awakeStatus : null;
+  const effectiveFocusRemainingSecs = enabledFeatures.awake ? focusRemainingSecs : null;
   const micShortcutLabel = effectiveMicShortcutLabel(preferences);
 
   const islandDotTone = computeIslandDotTone(
-    dustBlastSecs,
+    effectiveDustBlastSecs,
     cameraActive,
     cpuCelsius,
     agents.length,
@@ -872,11 +895,29 @@ function App() {
   }, [cmdOpen]);
 
   useEffect(() => {
+    enabledFeaturesRef.current = enabledFeatures;
+    visibleTabsRef.current = visibleTabs;
+    setActiveTab((prev) => resolveActiveTab(prev, enabledFeatures, "home"));
+
+    const prev = prevEnabledFeaturesRef.current;
+    prevEnabledFeaturesRef.current = enabledFeatures;
+    const turnedOnAny = (Object.keys(enabledFeatures) as (keyof EnabledFeatures)[]).some(
+      (k) => enabledFeatures[k] && !prev[k],
+    );
+    if (turnedOnAny) {
+      void refreshExtras();
+      if (enabledFeatures.ports && !prev.ports) void refreshPorts();
+      if (enabledFeatures.awake && !prev.awake) void refreshAwake();
+      if (enabledFeatures.devices && !prev.devices) void refreshDevices();
+    }
+  }, [enabledFeatures, visibleTabs, refreshExtras, refreshPorts, refreshAwake, refreshDevices]);
+
+  useEffect(() => {
     activeTabRef.current = activeTab;
-    if (activeTab === "ports") void refreshPorts();
-    else if (activeTab === "awake") void refreshAwake();
-    else if (activeTab === "devices") void refreshDevices();
-  }, [activeTab, refreshPorts, refreshAwake, refreshDevices]);
+    if (activeTab === "ports" && enabledFeatures.ports) void refreshPorts();
+    else if (activeTab === "awake" && enabledFeatures.awake) void refreshAwake();
+    else if (activeTab === "devices" && enabledFeatures.devices) void refreshDevices();
+  }, [activeTab, enabledFeatures.ports, enabledFeatures.awake, enabledFeatures.devices, refreshPorts, refreshAwake, refreshDevices]);
 
   useEffect(() => {
     keepAwakeActiveRef.current = awakeStatus.keep_awake_active;
@@ -889,8 +930,8 @@ function App() {
     if (isDynamicIsland && !islandCollapsed) {
       const timer = window.setTimeout(() => {
         void refreshExtras();
-        void refreshPorts();
-        void refreshAwake();
+        if (enabledFeaturesRef.current.ports) void refreshPorts();
+        if (enabledFeaturesRef.current.awake) void refreshAwake();
       }, 220);
       return () => window.clearTimeout(timer);
     }
@@ -930,32 +971,32 @@ function App() {
     <button
       type="button"
       onClick={() => {
-        const targetTab: AppTab =
-          dustBlastSecs > 0
+        const rawTarget: AppTab =
+          effectiveDustBlastSecs > 0
             ? "fans"
-            : cameraActive || extras?.audio.mic_in_use_by
+            : cameraActive || effectiveMicInUseBy
               ? "volume"
               : agents.length > 0
                 ? "agents"
-                : focusRemainingSecs !== null
+                : effectiveFocusRemainingSecs !== null
                   ? "awake"
-                  : extras?.audio.now_playing?.playing
+                  : enabledFeatures.volume && extras?.audio.now_playing?.playing
                     ? "volume"
-                    : awakeStatus.keep_awake_active
+                    : enabledFeatures.awake && awakeStatus.keep_awake_active
                       ? "awake"
                       : "system";
-        setActiveTab(targetTab);
+        setActiveTab(resolveActiveTab(rawTarget, enabledFeatures, "home"));
         if (islandCollapsed) void handleToggleIslandCollapsed(false);
       }}
       className="di-pill"
       title="Live Activity — click to inspect"
     >
-      {dustBlastSecs > 0 ? (
+      {effectiveDustBlastSecs > 0 ? (
         <>
           <Wind className="w-3 h-3 animate-spin text-[var(--acc)]" />
-          <span>Blast {dustBlastSecs}s</span>
+          <span>Blast {effectiveDustBlastSecs}s</span>
         </>
-      ) : cameraActive || extras?.audio.mic_in_use_by ? (
+      ) : cameraActive || effectiveMicInUseBy ? (
         <>
           <span className="pp-dot pp-dot--bad" />
           <span>{cameraActive ? "Cam Active" : "Mic Active"}</span>
@@ -967,17 +1008,17 @@ function App() {
             {agents.length} AI Agent{agents.length > 1 ? "s" : ""}
           </span>
         </>
-      ) : focusRemainingSecs !== null ? (
+      ) : effectiveFocusRemainingSecs !== null ? (
         <>
           <Timer className="w-3 h-3 text-cyan-400" />
-          <span>Focus · {formatDuration(focusRemainingSecs)}</span>
+          <span>Focus · {formatDuration(effectiveFocusRemainingSecs)}</span>
         </>
-      ) : extras?.audio.now_playing?.playing ? (
+      ) : enabledFeatures.volume && extras?.audio.now_playing?.playing ? (
         <>
           <Music className="w-3 h-3 text-[var(--acc)]" />
           <span className="truncate max-w-[110px]">{extras.audio.now_playing.title}</span>
         </>
-      ) : awakeStatus.keep_awake_active ? (
+      ) : enabledFeatures.awake && awakeStatus.keep_awake_active ? (
         <>
           <Coffee className="w-3 h-3 text-amber-400" />
           <span>
@@ -989,7 +1030,7 @@ function App() {
         </>
       ) : (
         <span className="font-mono">
-          {fans[0]?.speed_rpm ?? 0} RPM ·{" "}
+          {enabledFeatures.fans ? `${fans[0]?.speed_rpm ?? 0} RPM · ` : ""}
           {extras ? `${extras.silicon_power.package_watts.toFixed(1)}W` : "--"}
         </span>
       )}
@@ -1008,11 +1049,12 @@ function App() {
         <NavigationRail
           activeTab={activeTab}
           setActiveTab={setActiveTab}
-          fanCount={fans.length}
-          appCount={processes.length}
-          portCount={ports.length}
+          enabledFeatures={enabledFeatures}
+          fanCount={enabledFeatures.fans ? fans.length : 0}
+          appCount={enabledFeatures.apps ? processes.length : 0}
+          portCount={enabledFeatures.ports ? ports.length : 0}
           agentCount={agents.length}
-          keepAwakeActive={awakeStatus.keep_awake_active}
+          keepAwakeActive={enabledFeatures.awake && awakeStatus.keep_awake_active}
         />
       )}
 
@@ -1025,7 +1067,8 @@ function App() {
                   ? "di-frame--collapsing"
                   : islandCollapsed
                     ? `di-frame--pill${
-                        (agentHookStatus?.pending_approvals.length ?? 0) > 0 || islandAlert
+                        (enabledFeatures.agents && (agentHookStatus?.pending_approvals.length ?? 0) > 0) ||
+                        islandAlert
                           ? " di-frame--alert"
                           : ""
                       }`
@@ -1044,17 +1087,19 @@ function App() {
                 cpuCelsius={cpuCelsius}
                 gpuCelsius={gpuCelsius}
                 unit={unit}
-                dustBlastSecs={dustBlastSecs}
+                dustBlastSecs={effectiveDustBlastSecs}
                 primaryFanRpm={fans.length > 0 ? (fans[0]?.speed_rpm ?? 0) : null}
+                showFan={enabledFeatures.fans}
+                showNetwork={enabledFeatures.network}
                 cameraActive={cameraActive}
-                micInUseBy={extras?.audio.mic_in_use_by ?? null}
-                micMuted={extras?.audio.input_muted ?? false}
+                micInUseBy={effectiveMicInUseBy}
+                micMuted={effectiveMicMuted}
                 watts={battery?.power_watts ?? extras?.silicon_power.package_watts ?? 0}
                 usedGb={extras?.memory.used_gb ?? null}
                 rxBytesPerSec={extras?.network.rx_bytes_per_sec ?? null}
                 agentCount={agents.length}
-                awakeStatus={awakeStatus}
-                focusRemainingSecs={focusRemainingSecs}
+                awakeStatus={effectiveAwakeStatus}
+                focusRemainingSecs={effectiveFocusRemainingSecs}
                 onClick={handleNotchRowClick}
                 title={islandCollapsed ? "Click to open detail panel" : "Click to collapse"}
                 rightContent={
@@ -1081,7 +1126,9 @@ function App() {
                 }
               />
 
-              {!islandCollapsing && (agentHookStatus?.pending_approvals.length ?? 0) > 0 ? (
+              {!islandCollapsing &&
+              enabledFeatures.agents &&
+              (agentHookStatus?.pending_approvals.length ?? 0) > 0 ? (
                 <IslandApprovalStrip
                   request={agentHookStatus!.pending_approvals[0]!}
                   onResolve={handleResolveApproval}
@@ -1094,7 +1141,9 @@ function App() {
                     onClick={() => {
                       const targetTab = islandAlert.tab;
                       clearIslandAlert();
-                      if (targetTab) setActiveTab(targetTab);
+                      if (targetTab) {
+                        setActiveTab(resolveActiveTab(targetTab, enabledFeatures, "home"));
+                      }
                       if (islandCollapsed) {
                         void handleToggleIslandCollapsed(false);
                       }
@@ -1108,7 +1157,7 @@ function App() {
                   <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-white/5">
                     {liveActivityChip}
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {extras?.audio.now_playing && (
+                      {enabledFeatures.volume && extras?.audio.now_playing && (
                         <button
                           type="button"
                           onClick={() => void handleMediaControl("play_pause")}
@@ -1122,36 +1171,42 @@ function App() {
                           )}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleMicMute()}
-                        className={`pp-btn p-1 ${extras?.audio.input_muted ? "pp-btn--danger" : ""}`}
-                        title={`${extras?.audio.input_muted ? "Unmute Mic" : "Mute Mic"}${micShortcutLabel ? ` (${micShortcutLabel})` : ""}`}
-                      >
-                        {extras?.audio.input_muted ? (
-                          <MicOff className="w-2.5 h-2.5" />
-                        ) : (
-                          <Mic className="w-2.5 h-2.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleCyclePolicy}
-                        className="pp-btn capitalize"
-                        title="Cycle Thermal Policy"
-                      >
-                        {POLICY_MODES.find((m) => m.id === thermalPolicy.mode)?.short}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void (dustBlastSecs > 0 ? handleCancelDustBlast() : handleStartDustBlast())
-                        }
-                        className={`pp-btn ${dustBlastSecs > 0 ? "pp-btn--danger" : "pp-btn--acc"}`}
-                        disabled={fanActuationStatus !== "ready" || fans.length === 0}
-                      >
-                        {dustBlastSecs > 0 ? `${dustBlastSecs}s` : "Blast"}
-                      </button>
+                      {enabledFeatures.volume && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleMicMute()}
+                          className={`pp-btn p-1 ${extras?.audio.input_muted ? "pp-btn--danger" : ""}`}
+                          title={`${extras?.audio.input_muted ? "Unmute Mic" : "Mute Mic"}${micShortcutLabel ? ` (${micShortcutLabel})` : ""}`}
+                        >
+                          {extras?.audio.input_muted ? (
+                            <MicOff className="w-2.5 h-2.5" />
+                          ) : (
+                            <Mic className="w-2.5 h-2.5" />
+                          )}
+                        </button>
+                      )}
+                      {enabledFeatures.fans && (
+                        <button
+                          type="button"
+                          onClick={handleCyclePolicy}
+                          className="pp-btn capitalize"
+                          title="Cycle Thermal Policy"
+                        >
+                          {POLICY_MODES.find((m) => m.id === thermalPolicy.mode)?.short}
+                        </button>
+                      )}
+                      {enabledFeatures.fans && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void (dustBlastSecs > 0 ? handleCancelDustBlast() : handleStartDustBlast())
+                          }
+                          className={`pp-btn ${dustBlastSecs > 0 ? "pp-btn--danger" : "pp-btn--acc"}`}
+                          disabled={fanActuationStatus !== "ready" || fans.length === 0}
+                        >
+                          {dustBlastSecs > 0 ? `${dustBlastSecs}s` : "Blast"}
+                        </button>
+                      )}
                       <span className="font-mono text-[9.5px] text-[var(--sec)] truncate">
                         {extras ? `${extras.silicon_power.package_watts.toFixed(1)}W · ` : ""}
                         {battery?.charge_percent !== null && battery?.charge_percent !== undefined
@@ -1161,7 +1216,7 @@ function App() {
                     </div>
                   </div>
                   <div className="di-nav">
-                    {TABS.map((tab) => {
+                    {visibleTabs.map((tab) => {
                       const badge = getTabBadge(tab.id, {
                         fans: fans.length,
                         apps: processes.length,
@@ -1196,6 +1251,7 @@ function App() {
           ) : (
           <Header
             activeTab={activeTab}
+            enabledFeatures={enabledFeatures}
             hasAccess={hasSmcAccess}
             policyMode={thermalPolicy.mode}
             keepAwakeActive={awakeStatus.keep_awake_active}
@@ -1236,6 +1292,7 @@ function App() {
               processes={processes}
               unit={unit}
               alerts={preferences.alerts}
+              enabledFeatures={enabledFeatures}
               thermalPolicy={thermalPolicy}
               fanActuationStatus={fanActuationStatus}
               historyWindow={historyWindow}
@@ -1535,6 +1592,7 @@ function App() {
       <CommandPalette
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
+        enabledFeatures={enabledFeatures}
         ports={ports}
         processes={processes}
         audio={extras?.audio ?? null}

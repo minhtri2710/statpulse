@@ -10,6 +10,7 @@ import type { AppTab } from "../../navigation";
 import type {
   ApplicationPreferences,
   BatteryReading,
+  EnabledFeatures,
   FanActuationStatus,
   FanReading,
   HardwareTelemetrySnapshot,
@@ -33,6 +34,7 @@ interface HomeViewProps {
   processes: ProcessReading[];
   unit: "C" | "F";
   alerts: ApplicationPreferences["alerts"];
+  enabledFeatures: EnabledFeatures;
   thermalPolicy: ThermalPolicySettings;
   fanActuationStatus: FanActuationStatus;
   historyWindow: HistoryWindow;
@@ -65,6 +67,7 @@ export const HomeView = ({
   processes,
   unit,
   alerts,
+  enabledFeatures,
   thermalPolicy,
   fanActuationStatus,
   historyWindow,
@@ -94,13 +97,20 @@ export const HomeView = ({
     if (sensors.length === 0) return null;
     return sensors.reduce((sum, s) => sum + s.celsius, 0) / sensors.length;
   }, [sensors]);
-  const exposedPorts = useMemo(() => ports.filter((p) => p.is_exposed), [ports]);
-  const orphanedServers = extras?.orphaned_servers ?? [];
+  const exposedPorts = useMemo(
+    () => (enabledFeatures.ports ? ports.filter((p) => p.is_exposed) : []),
+    [enabledFeatures.ports, ports],
+  );
+  const orphanedServers = enabledFeatures.apps ? (extras?.orphaned_servers ?? []) : [];
   const hotCulprit = useMemo(
-    () => processes.find((p) => p.cpu_percent >= 50 && p.primary_pid > 1) ?? null,
-    [processes],
+    () =>
+      enabledFeatures.apps
+        ? (processes.find((p) => p.cpu_percent >= 50 && p.primary_pid > 1) ?? null)
+        : null,
+    [enabledFeatures.apps, processes],
   );
   const highThermalWarning =
+    enabledFeatures.fans &&
     cpuCelsius !== null &&
     cpuCelsius >= alerts.high_cpu_celsius &&
     thermalPolicy.mode !== "performance";
@@ -108,12 +118,19 @@ export const HomeView = ({
     extras?.thermal_pressure && extras.thermal_pressure !== "nominal",
   );
   const lowDiskWarning = Boolean(
-    extras && extras.disk.free_gb > 0 && extras.disk.free_gb < alerts.low_disk_gb,
+    enabledFeatures.system &&
+    extras &&
+    extras.disk.free_gb > 0 &&
+    extras.disk.free_gb < alerts.low_disk_gb,
   );
-  const micBusyWarning = Boolean(extras?.audio.mic_in_use_by && hotCulprit);
-  const cameraActive = Boolean(extras?.audio.camera_in_use);
+  const micBusyWarning = Boolean(
+    enabledFeatures.volume && extras?.audio.mic_in_use_by && hotCulprit,
+  );
+  const cameraActive = Boolean(enabledFeatures.volume && extras?.audio.camera_in_use);
   const batteryHeatGuard = Boolean(
-    battery?.is_charging && (battery.temperature_celsius ?? 0) >= alerts.battery_heat_celsius,
+    enabledFeatures.devices &&
+    battery?.is_charging &&
+    (battery.temperature_celsius ?? 0) >= alerts.battery_heat_celsius,
   );
   const attentionCount =
     (hotCulprit ? 1 : 0) +
@@ -321,8 +338,8 @@ export const HomeView = ({
               <div className="pp-tiles">
                 <button
                   type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("system")}
+                  className={enabledFeatures.system ? "pp-tile" : "pp-tile cursor-default"}
+                  onClick={enabledFeatures.system ? () => setActiveTab("system") : undefined}
                 >
                   <div className="pp-tile__top">
                     <span>CPU</span>
@@ -336,8 +353,8 @@ export const HomeView = ({
 
                 <button
                   type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("system")}
+                  className={enabledFeatures.system ? "pp-tile" : "pp-tile cursor-default"}
+                  onClick={enabledFeatures.system ? () => setActiveTab("system") : undefined}
                 >
                   <div className="pp-tile__top">
                     <span>GPU</span>
@@ -356,8 +373,8 @@ export const HomeView = ({
 
                 <button
                   type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("system")}
+                  className={enabledFeatures.system ? "pp-tile" : "pp-tile cursor-default"}
+                  onClick={enabledFeatures.system ? () => setActiveTab("system") : undefined}
                 >
                   <div className="pp-tile__top">
                     <span>MEM</span>
@@ -371,72 +388,78 @@ export const HomeView = ({
                   </svg>
                 </button>
 
-                <button
-                  type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("fans")}
-                >
-                  <div className="pp-tile__top">
-                    <span>FANS</span>
-                    <span>{fan1 ? `${Math.round(fanSpeedPercent(fan1) ?? 0)}%` : "None"}</span>
-                  </div>
-                  <span className="pp-tile__val">
-                    {!fan1 ? "--" : fan1.speed_rpm === 0 ? "Silent" : `${fan1.speed_rpm} rpm`}
-                  </span>
-                  <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline
-                      points={sparkPoints(
-                        windowedHistory.flatMap((h) => (h.fan1Rpm === null ? [] : [h.fan1Rpm])),
-                        0,
-                      )}
-                    />
-                  </svg>
-                </button>
-
-                <button
-                  type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("network")}
-                >
-                  <div className="pp-tile__top">
-                    <span>NET</span>
-                    <span>{extras ? `↑${formatRate(extras.network.tx_bytes_per_sec)}` : "Link"}</span>
-                  </div>
-                  <span className="pp-tile__val">
-                    {extras ? `↓${formatRate(extras.network.rx_bytes_per_sec)}` : "--"}
-                  </span>
-                  <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline points={sparkPoints(netHistory.map((n) => n.rx), 0)} />
-                  </svg>
-                </button>
-
-                <button
-                  type="button"
-                  className="pp-tile"
-                  onClick={() => setActiveTab("devices")}
-                >
-                  <div className="pp-tile__top">
-                    <span>BAT</span>
-                    <span>
-                      {battery?.power_watts !== null && battery?.power_watts !== undefined
-                        ? `${battery.power_watts.toFixed(1)}W`
-                        : "Power"}
+                {enabledFeatures.fans && (
+                  <button
+                    type="button"
+                    className="pp-tile"
+                    onClick={() => setActiveTab("fans")}
+                  >
+                    <div className="pp-tile__top">
+                      <span>FANS</span>
+                      <span>{fan1 ? `${Math.round(fanSpeedPercent(fan1) ?? 0)}%` : "None"}</span>
+                    </div>
+                    <span className="pp-tile__val">
+                      {!fan1 ? "--" : fan1.speed_rpm === 0 ? "Silent" : `${fan1.speed_rpm} rpm`}
                     </span>
-                  </div>
-                  <span className="pp-tile__val">
-                    {battery?.charge_percent !== null && battery?.charge_percent !== undefined
-                      ? `${battery.charge_percent}%`
-                      : "--"}
-                  </span>
-                  <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline
-                      points={sparkPoints(
-                        windowedHistory.flatMap((h) => (h.batteryPct === null ? [] : [h.batteryPct])),
-                        0,
-                      )}
-                    />
-                  </svg>
-                </button>
+                    <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
+                      <polyline
+                        points={sparkPoints(
+                          windowedHistory.flatMap((h) => (h.fan1Rpm === null ? [] : [h.fan1Rpm])),
+                          0,
+                        )}
+                      />
+                    </svg>
+                  </button>
+                )}
+
+                {enabledFeatures.network && (
+                  <button
+                    type="button"
+                    className="pp-tile"
+                    onClick={() => setActiveTab("network")}
+                  >
+                    <div className="pp-tile__top">
+                      <span>NET</span>
+                      <span>{extras ? `↑${formatRate(extras.network.tx_bytes_per_sec)}` : "Link"}</span>
+                    </div>
+                    <span className="pp-tile__val">
+                      {extras ? `↓${formatRate(extras.network.rx_bytes_per_sec)}` : "--"}
+                    </span>
+                    <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
+                      <polyline points={sparkPoints(netHistory.map((n) => n.rx), 0)} />
+                    </svg>
+                  </button>
+                )}
+
+                {enabledFeatures.devices && (
+                  <button
+                    type="button"
+                    className="pp-tile"
+                    onClick={() => setActiveTab("devices")}
+                  >
+                    <div className="pp-tile__top">
+                      <span>BAT</span>
+                      <span>
+                        {battery?.power_watts !== null && battery?.power_watts !== undefined
+                          ? `${battery.power_watts.toFixed(1)}W`
+                          : "Power"}
+                      </span>
+                    </div>
+                    <span className="pp-tile__val">
+                      {battery?.charge_percent !== null && battery?.charge_percent !== undefined
+                        ? `${battery.charge_percent}%`
+                        : "--"}
+                    </span>
+                    <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
+                      <polyline
+                        points={sparkPoints(
+                          windowedHistory.flatMap((h) => (h.batteryPct === null ? [] : [h.batteryPct])),
+                          0,
+                        )}
+                      />
+                    </svg>
+                  </button>
+                )}
               </div>
               {attentionCount > 0 && (
                 <div className="pp-card pp-card--attn">
@@ -521,13 +544,15 @@ export const HomeView = ({
                       <span className="flex-1 min-w-0 truncate text-[var(--ter)]">
                         <b className="text-[var(--ink)]">Thermal pressure: {extras.thermal_pressure}</b> · clocks limited
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab("fans")}
-                        className="pp-btn pp-btn--acc shrink-0"
-                      >
-                        Cool
-                      </button>
+                      {enabledFeatures.fans && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("fans")}
+                          className="pp-btn pp-btn--acc shrink-0"
+                        >
+                          Cool
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -598,98 +623,108 @@ export const HomeView = ({
                   )}
                 </div>
               )}
-              <div className="pp-card">
-                <div className="pp-card__head">
-                  <span>Thermal policy</span>
-                  <em>
-                    {fans.length} {fans.length === 1 ? "fan" : "fans"} ·{" "}
-                    {fanActuationStatus === "ready" ? "Helper ready" : "Read-only"}
-                  </em>
-                </div>
-
-                <div className="grid grid-cols-4 gap-1">
-                  {POLICY_MODES.map(({ id, short }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => void handleSelectPolicyMode(id)}
-                      className={`pp-btn py-1 ${thermalPolicy.mode === id ? "pp-btn--active" : ""}`}
-                    >
-                      {short}
-                    </button>
-                  ))}
-                </div>
-
-                {fans.map((f) => {
-                  const pct = fanSpeedPercent(f);
-                  return (
-                    <div key={f.id} className="pp-kv text-[var(--ter)]">
-                      <span className="truncate">{f.label}</span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <b className="font-mono text-[var(--ink)]">
-                          {f.speed_rpm} RPM{pct !== null ? ` · ${Math.round(pct)}%` : ""}
-                        </b>
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab("fans")}
-                          className="pp-btn"
-                        >
-                          Tune
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="pp-card">
-                <div className="pp-card__head">
-                  <span>Top apps</span>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("apps")}
-                    className="text-[10px] text-[var(--sec)] hover:text-[var(--ink)] cursor-pointer"
-                  >
-                    CPU · MEM ▸
-                  </button>
-                </div>
-
-                {processes.length === 0 ? (
-                  <div className="text-[10px] text-[var(--sec)]">
-                    {telemetry?.top_processes.status === "unavailable"
-                      ? telemetry.top_processes.reason
-                      : "All background processes idle (< 0.1% CPU)"}
+              {enabledFeatures.fans && (
+                <div className="pp-card">
+                  <div className="pp-card__head">
+                    <span>Thermal policy</span>
+                    <em>
+                      {fans.length} {fans.length === 1 ? "fan" : "fans"} ·{" "}
+                      {fanActuationStatus === "ready" ? "Helper ready" : "Read-only"}
+                    </em>
                   </div>
-                ) : (
-                  processes.slice(0, 4).map((proc) => (
-                    <div key={proc.name} className="pp-row3">
-                      <span className="truncate text-[var(--ink)]">
-                        {proc.name}
-                        {proc.process_count > 1 && (
-                          <span className="text-[var(--sec)] ml-1 text-[10px]">
-                            ×{proc.process_count}
-                          </span>
-                        )}
-                      </span>
-                      <b className="text-right font-mono text-[var(--ink)]">
-                        {proc.cpu_percent.toFixed(1)}%
-                      </b>
-                      <span className="text-right font-mono text-[var(--sec)]">
-                        {formatMemory(proc.memory_mb)}
-                      </span>
+
+                  <div className="grid grid-cols-4 gap-1">
+                    {POLICY_MODES.map(({ id, short }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => void handleSelectPolicyMode(id)}
+                        className={`pp-btn py-1 ${thermalPolicy.mode === id ? "pp-btn--active" : ""}`}
+                      >
+                        {short}
+                      </button>
+                    ))}
+                  </div>
+
+                  {fans.map((f) => {
+                    const pct = fanSpeedPercent(f);
+                    return (
+                      <div key={f.id} className="pp-kv text-[var(--ter)]">
+                        <span className="truncate">{f.label}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <b className="font-mono text-[var(--ink)]">
+                            {f.speed_rpm} RPM{pct !== null ? ` · ${Math.round(pct)}%` : ""}
+                          </b>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab("fans")}
+                            className="pp-btn"
+                          >
+                            Tune
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {enabledFeatures.apps && (
+                <div className="pp-card">
+                  <div className="pp-card__head">
+                    <span>Top apps</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("apps")}
+                      className="text-[10px] text-[var(--sec)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      CPU · MEM ▸
+                    </button>
+                  </div>
+
+                  {processes.length === 0 ? (
+                    <div className="text-[10px] text-[var(--sec)]">
+                      {telemetry?.top_processes.status === "unavailable"
+                        ? telemetry.top_processes.reason
+                        : "All background processes idle (< 0.1% CPU)"}
                     </div>
-                  ))
-                )}
-              </div>
+                  ) : (
+                    processes.slice(0, 4).map((proc) => (
+                      <div key={proc.name} className="pp-row3">
+                        <span className="truncate text-[var(--ink)]">
+                          {proc.name}
+                          {proc.process_count > 1 && (
+                            <span className="text-[var(--sec)] ml-1 text-[10px]">
+                              ×{proc.process_count}
+                            </span>
+                          )}
+                        </span>
+                        <b className="text-right font-mono text-[var(--ink)]">
+                          {proc.cpu_percent.toFixed(1)}%
+                        </b>
+                        <span className="text-right font-mono text-[var(--sec)]">
+                          {formatMemory(proc.memory_mb)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
               <div className="pp-card">
                 <div className="pp-card__head">
                   <span>CPU cores &amp; sensors</span>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("system")}
-                    className="text-[10px] text-[var(--sec)] hover:text-[var(--ink)] cursor-pointer"
-                  >
-                    {sensors.length} cores · Avg {formatTempShort(avgSensorTemp, unit)} ▸
-                  </button>
+                  {enabledFeatures.system ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("system")}
+                      className="text-[10px] text-[var(--sec)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      {sensors.length} cores · Avg {formatTempShort(avgSensorTemp, unit)} ▸
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-[var(--sec)]">
+                      {sensors.length} cores · Avg {formatTempShort(avgSensorTemp, unit)}
+                    </span>
+                  )}
                 </div>
 
                 {sensors.length > 0 && (

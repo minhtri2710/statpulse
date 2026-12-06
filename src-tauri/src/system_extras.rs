@@ -7,6 +7,7 @@ mod devices;
 mod network;
 mod storage;
 
+use crate::application_preferences::contract::EnabledFeatures;
 use crate::ports;
 use crate::proc_info::{cmd_stdout, round1};
 use developer_tools::{AiTokenUsageSummary, GitWorktreeItem, OrphanedProcessItem};
@@ -341,6 +342,25 @@ impl ExtrasCache {
 
 pub(super) static EXTRAS_CACHE: ExtrasCache = ExtrasCache::new();
 
+static ENABLED_FEATURES: OnceLock<RwLock<EnabledFeatures>> = OnceLock::new();
+
+pub fn set_enabled_features(features: EnabledFeatures) {
+    let lock = ENABLED_FEATURES.get_or_init(|| RwLock::new(EnabledFeatures::default()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = features;
+    }
+    EXTRAS_CACHE.invalidate();
+    PILL_PROC_CACHE.invalidate();
+}
+
+pub fn current_enabled_features() -> EnabledFeatures {
+    ENABLED_FEATURES
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|guard| *guard)
+        .unwrap_or_default()
+}
+
 // Process-table derived pill data (self cost + agent sessions). The pill path
 // refreshes it in the background instead of spawning `ps` on every poll.
 static PILL_PROC_CACHE: SwrCache<(SelfCostMetrics, Vec<AgentSessionItem>)> = SwrCache::new();
@@ -350,11 +370,13 @@ fn sample_pill_processes() -> (SelfCostMetrics, Vec<AgentSessionItem>) {
         .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
         .or_else(crate::proc_info::shared_ps_snapshot)
         .unwrap_or_default();
-    let cached_ports = ports::cached_listening_ports_snapshot();
-    (
-        parse_self_cost(&ps, std::process::id()),
-        detect_ai_agents_fast(&ps, &cached_ports),
-    )
+    let agents = if current_enabled_features().agents {
+        let cached_ports = ports::cached_listening_ports_snapshot();
+        detect_ai_agents_fast(&ps, &cached_ports)
+    } else {
+        Vec::new()
+    };
+    (parse_self_cost(&ps, std::process::id()), agents)
 }
 
 pub(super) struct SwrCache<T> {
@@ -591,6 +613,7 @@ fn collect_pill_extras_uncached(
     base_snapshot: Option<&SystemExtrasSnapshot>,
 ) -> SystemExtrasSnapshot {
     let memsize_bytes = physical_memory_bytes();
+    let features = current_enabled_features();
 
     let mut snap = base_snapshot
         .cloned()
@@ -602,22 +625,38 @@ fn collect_pill_extras_uncached(
             let swap = cmd_stdout("/usr/sbin/sysctl", &["-n", "vm.swapusage"]).unwrap_or_default();
             sample_memory(&vm, &swap)
         });
-        if !network::sample_network_traffic_native(&mut snap.network) {
-            let net = cmd_stdout("/usr/sbin/netstat", &["-ibn"]).unwrap_or_default();
-            network::sample_network_traffic(&net, &mut snap.network);
+        if features.network {
+            if !network::sample_network_traffic_native(&mut snap.network) {
+                let net = cmd_stdout("/usr/sbin/netstat", &["-ibn"]).unwrap_or_default();
+                network::sample_network_traffic(&net, &mut snap.network);
+            }
+        } else {
+            snap.network.rx_bytes_per_sec = 0.0;
+            snap.network.tx_bytes_per_sec = 0.0;
         }
     } else {
         let vm_stat_raw = cmd_stdout("/usr/bin/vm_stat", &[]).unwrap_or_default();
         let swap_raw = cmd_stdout("/usr/sbin/sysctl", &["-n", "vm.swapusage"]).unwrap_or_default();
-        let net_raw = cmd_stdout("/usr/sbin/netstat", &["-ibn"]).unwrap_or_default();
         snap.memory = sample_memory(&vm_stat_raw, &swap_raw);
-        network::sample_network_traffic(&net_raw, &mut snap.network);
+        if features.network {
+            let net_raw = cmd_stdout("/usr/sbin/netstat", &["-ibn"]).unwrap_or_default();
+            network::sample_network_traffic(&net_raw, &mut snap.network);
+        } else {
+            snap.network.rx_bytes_per_sec = 0.0;
+            snap.network.tx_bytes_per_sec = 0.0;
+        }
     }
 
     let (self_cost, agents) =
         PILL_PROC_CACHE.get_or_refresh(Duration::from_secs(6), sample_pill_processes);
     snap.self_cost = self_cost;
-    snap.agents = agents;
+    snap.agents = if features.agents { agents } else { Vec::new() };
+    if !features.volume {
+        snap.audio.camera_in_use = false;
+        snap.audio.mic_in_use_by = None;
+        snap.audio.input_muted = false;
+        snap.audio.now_playing = None;
+    }
 
     if let Some(pkg_w) = crate::smc::get_system_power_watts() {
         snap.silicon_power.package_watts = round1(pkg_w);
@@ -704,11 +743,17 @@ pub fn collect_ai_usage_snapshot() -> (
 
 fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
     let memsize_bytes = physical_memory_bytes();
+    let features = current_enabled_features();
+    let need_ports = features.ports || features.agents || features.apps;
     let (native_mem, mut disk, ps_raw, listening_ports) = std::thread::scope(|s| {
         let disk_handle = s.spawn(sample_root_disk_metrics);
         let ps_handle = s.spawn(|| crate::proc_info::shared_ps_snapshot().unwrap_or_default());
         let mem = native_sample_memory(memsize_bytes);
-        let ports = ports::list_listening_ports_fast().unwrap_or_default();
+        let ports = if need_ports {
+            ports::list_listening_ports_fast().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         (
             mem,
             disk_handle
@@ -739,32 +784,75 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
     ) = if is_swr_blocking_mode() {
         std::thread::scope(|s| {
             let storage_h = s.spawn(|| {
-                (
-                    storage::scan_rebuildable_caches(),
-                    storage::collect_ssd_health(),
-                    count_apfs_snapshots(),
-                    storage::collect_homebrew_outdated(),
-                )
+                if features.system {
+                    (
+                        storage::scan_rebuildable_caches(),
+                        storage::collect_ssd_health(),
+                        count_apfs_snapshots(),
+                        storage::collect_homebrew_outdated(),
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        SsdHealthMetrics::default(),
+                        0,
+                        HomebrewOutdatedInfo::default(),
+                    )
+                }
             });
             let procs_h = s.spawn(|| {
                 (
-                    developer_tools::detect_ai_agents(&ps_raw, &listening_ports),
-                    developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports),
-                    audio::collect_audio_snapshot(&ps_raw),
+                    if features.agents {
+                        developer_tools::detect_ai_agents(&ps_raw, &listening_ports)
+                    } else {
+                        Vec::new()
+                    },
+                    if features.apps {
+                        developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports)
+                    } else {
+                        Vec::new()
+                    },
+                    if features.volume {
+                        audio::collect_audio_snapshot(&ps_raw)
+                    } else {
+                        AudioSnapshot::default()
+                    },
                 )
             });
-            let network_h = s.spawn(network::collect_network_snapshot);
+            let network_h = s.spawn(|| {
+                if features.network {
+                    network::collect_network_snapshot()
+                } else {
+                    NetworkSnapshot::default()
+                }
+            });
             let runtimes_h = s.spawn(|| {
-                (
-                    developer_tools::collect_ollama_models(),
-                    developer_tools::collect_containers(),
-                )
+                if features.agents {
+                    (
+                        developer_tools::collect_ollama_models(),
+                        developer_tools::collect_containers(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                }
             });
             let host_h = s.spawn(|| {
                 (
-                    developer_tools::collect_launch_agents(),
-                    developer_tools::read_quick_switch_state(),
-                    developer_tools::collect_ai_token_usage(),
+                    if features.system {
+                        developer_tools::collect_launch_agents()
+                    } else {
+                        Vec::new()
+                    },
+                    if features.system {
+                        developer_tools::read_quick_switch_state()
+                    } else {
+                        QuickSwitchState::default()
+                    },
+                    if features.agents {
+                        developer_tools::collect_ai_token_usage()
+                    } else {
+                        AiTokenUsageSummary::default()
+                    },
                 )
             });
             let power = devices::collect_silicon_power_and_pressure();
@@ -778,27 +866,68 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
             )
         })
     } else {
-        let storage_res = (
-            storage::scan_rebuildable_caches(),
-            storage::collect_ssd_health(),
-            count_apfs_snapshots(),
-            storage::collect_homebrew_outdated(),
-        );
+        let storage_res = if features.system {
+            (
+                storage::scan_rebuildable_caches(),
+                storage::collect_ssd_health(),
+                count_apfs_snapshots(),
+                storage::collect_homebrew_outdated(),
+            )
+        } else {
+            (
+                Vec::new(),
+                SsdHealthMetrics::default(),
+                0,
+                HomebrewOutdatedInfo::default(),
+            )
+        };
         let procs_res = (
-            developer_tools::detect_ai_agents(&ps_raw, &listening_ports),
-            developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports),
-            audio::collect_audio_snapshot(&ps_raw),
+            if features.agents {
+                developer_tools::detect_ai_agents(&ps_raw, &listening_ports)
+            } else {
+                Vec::new()
+            },
+            if features.apps {
+                developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports)
+            } else {
+                Vec::new()
+            },
+            if features.volume {
+                audio::collect_audio_snapshot(&ps_raw)
+            } else {
+                AudioSnapshot::default()
+            },
         );
-        let network_res = network::collect_network_snapshot();
+        let network_res = if features.network {
+            network::collect_network_snapshot()
+        } else {
+            NetworkSnapshot::default()
+        };
         let power_res = devices::collect_silicon_power_and_pressure();
-        let runtimes_res = (
-            developer_tools::collect_ollama_models(),
-            developer_tools::collect_containers(),
-        );
+        let runtimes_res = if features.agents {
+            (
+                developer_tools::collect_ollama_models(),
+                developer_tools::collect_containers(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let host_res = (
-            developer_tools::collect_launch_agents(),
-            developer_tools::read_quick_switch_state(),
-            developer_tools::collect_ai_token_usage(),
+            if features.system {
+                developer_tools::collect_launch_agents()
+            } else {
+                Vec::new()
+            },
+            if features.system {
+                developer_tools::read_quick_switch_state()
+            } else {
+                QuickSwitchState::default()
+            },
+            if features.agents {
+                developer_tools::collect_ai_token_usage()
+            } else {
+                AiTokenUsageSummary::default()
+            },
         );
         (
             storage_res,
@@ -810,7 +939,11 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         )
     };
     disk.apfs_snapshots_count = apfs_snapshots_count;
-    let worktrees = developer_tools::collect_git_worktrees(&agents);
+    let worktrees = if features.agents {
+        developer_tools::collect_git_worktrees(&agents)
+    } else {
+        Vec::new()
+    };
     PILL_PROC_CACHE.store((self_cost.clone(), agents.clone()));
 
     SystemExtrasSnapshot {
@@ -1207,6 +1340,20 @@ Pages occupied by compressor:                 131072.
             "collect_pill_extras() took {elapsed_ms}ms, exceeding 150ms budget"
         );
         assert!(snap.memory.total_gb > 0.0);
+    }
+
+    #[test]
+    fn enabled_features_round_trip_updates_state() {
+        let original = current_enabled_features();
+        let custom = EnabledFeatures {
+            agents: false,
+            network: false,
+            ..EnabledFeatures::default()
+        };
+        set_enabled_features(custom);
+        assert_eq!(current_enabled_features(), custom);
+        set_enabled_features(original);
+        assert_eq!(current_enabled_features(), original);
     }
 
     #[cfg(target_os = "macos")]

@@ -143,6 +143,9 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
                 updated.prometheus_exporter_enabled = enabled;
                 updated.prometheus_exporter_port = port;
             }
+            ApplicationPreferenceChange::SetEnabledFeatures { value } => {
+                updated.enabled_features = value;
+            }
         }
         validate(&updated)?;
         self.store.save(&updated)?;
@@ -582,5 +585,61 @@ mod tests {
             .unwrap();
         assert!(prom.prometheus_exporter_enabled);
         assert_eq!(prom.prometheus_exporter_port, 9108);
+    }
+
+    #[test]
+    fn enabled_features_persist_and_deserialize_with_defaults() {
+        use crate::application_preferences::contract::EnabledFeatures;
+
+        let store = MemoryStore::default();
+        let shared = store.clone();
+        let mut preferences = module(store);
+
+        assert_eq!(preferences.current().enabled_features, EnabledFeatures::default());
+
+        let next = EnabledFeatures {
+            agents: false,
+            design: false,
+            ..EnabledFeatures::default()
+        };
+        let updated = preferences
+            .update(ApplicationPreferenceChange::SetEnabledFeatures { value: next })
+            .unwrap();
+        assert!(!updated.enabled_features.agents);
+        assert!(!updated.enabled_features.design);
+        assert!(updated.enabled_features.fans);
+
+        let reloaded = module(shared).current();
+        assert_eq!(reloaded.enabled_features, next);
+        assert!(!reloaded.enabled_features.is_tab_enabled("agents"));
+        assert!(!reloaded.enabled_features.is_tab_enabled("design"));
+        assert!(reloaded.enabled_features.is_tab_enabled("home"));
+        assert!(reloaded.enabled_features.is_tab_enabled("settings"));
+
+        // Legacy JSON without enabled_features defaults all flags to true
+        let legacy: ApplicationPreferences = serde_json::from_str(
+            r#"{
+                "temperature_unit": "celsius",
+                "telemetry_interval_ms": 1500,
+                "launch_at_login": false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.enabled_features, EnabledFeatures::default());
+
+        // Partial enabled_features JSON defaults omitted flags to true
+        let partial: ApplicationPreferences = serde_json::from_str(
+            r#"{
+                "temperature_unit": "celsius",
+                "telemetry_interval_ms": 1500,
+                "launch_at_login": false,
+                "enabled_features": {"agents": false}
+            }"#,
+        )
+        .unwrap();
+        assert!(!partial.enabled_features.agents);
+        assert!(partial.enabled_features.fans);
+        assert!(partial.enabled_features.system);
+        assert!(partial.enabled_features.design);
     }
 }

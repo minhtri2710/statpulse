@@ -272,6 +272,66 @@ impl QuickSwitchId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct EnabledFeatures {
+    #[serde(default = "default_true")]
+    pub fans: bool,
+    #[serde(default = "default_true")]
+    pub system: bool,
+    #[serde(default = "default_true")]
+    pub apps: bool,
+    #[serde(default = "default_true")]
+    pub network: bool,
+    #[serde(default = "default_true")]
+    pub devices: bool,
+    #[serde(default = "default_true")]
+    pub volume: bool,
+    #[serde(default = "default_true")]
+    pub ports: bool,
+    #[serde(default = "default_true")]
+    pub agents: bool,
+    #[serde(default = "default_true")]
+    pub awake: bool,
+    #[serde(default = "default_true")]
+    pub design: bool,
+}
+
+impl Default for EnabledFeatures {
+    fn default() -> Self {
+        Self {
+            fans: true,
+            system: true,
+            apps: true,
+            network: true,
+            devices: true,
+            volume: true,
+            ports: true,
+            agents: true,
+            awake: true,
+            design: true,
+        }
+    }
+}
+
+impl EnabledFeatures {
+    pub fn is_tab_enabled(&self, tab: &str) -> bool {
+        match tab {
+            "fans" => self.fans,
+            "system" => self.system,
+            "apps" => self.apps,
+            "network" => self.network,
+            "devices" => self.devices,
+            "volume" => self.volume,
+            "ports" => self.ports,
+            "agents" => self.agents,
+            "awake" => self.awake,
+            "design" => self.design,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct ApplicationPreferences {
@@ -314,6 +374,8 @@ pub struct ApplicationPreferences {
     pub prometheus_exporter_enabled: bool,
     #[serde(default = "default_prometheus_port")]
     pub prometheus_exporter_port: u16,
+    #[serde(default)]
+    pub enabled_features: EnabledFeatures,
 }
 
 impl Default for ApplicationPreferences {
@@ -340,6 +402,7 @@ impl Default for ApplicationPreferences {
             auto_duck_media_on_call: false,
             prometheus_exporter_enabled: false,
             prometheus_exporter_port: 9108,
+            enabled_features: EnabledFeatures::default(),
         }
     }
 }
@@ -435,5 +498,8 @@ pub enum ApplicationPreferenceChange {
     SetPrometheusExporter {
         enabled: bool,
         port: u16,
+    },
+    SetEnabledFeatures {
+        value: EnabledFeatures,
     },
 }
