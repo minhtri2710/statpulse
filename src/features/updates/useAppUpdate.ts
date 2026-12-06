@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { UpdateOffer } from "../../types";
 import {
@@ -10,13 +10,15 @@ import {
 // Owns the update badge/modal lifecycle: background check, serialized
 // prepare/discard bookkeeping, and stale-request suppression. `release`
 // non-null is the availability badge; `visible` gates the modal.
-export function useAppUpdate() {
+export function useAppUpdate(options?: { canAutoReveal?: () => boolean }) {
   const [release, setRelease] = useState<UpdateOffer | null>(null);
   const [visible, setVisible] = useState(false);
   const [ready, setReady] = useState(false);
   const [preparationError, setPreparationError] = useState<string | null>(null);
   const preparedVersionRef = useRef<string | null>(null);
   const pendingVersionRef = useRef<string | null>(null);
+  const canAutoRevealRef = useRef(options?.canAutoReveal);
+  canAutoRevealRef.current = options?.canAutoReveal;
   // Prepare and discard serialize on one chain so an in-flight preparation
   // always settles before its discard, and a discard precedes a reopened
   // preparation. The request id makes every stale completion a no-op,
@@ -56,7 +58,9 @@ export function useAppUpdate() {
         pendingVersionRef.current = null;
         preparedVersionRef.current = offer.version;
         setReady(true);
-        setVisible(true);
+        if (!canAutoRevealRef.current || canAutoRevealRef.current()) {
+          setVisible(true);
+        }
       } catch (error) {
         if (requestIdRef.current !== requestId) return;
         pendingVersionRef.current = null;
@@ -70,6 +74,11 @@ export function useAppUpdate() {
     setVisible(true);
     prepare(offer);
   };
+
+  // Passive/collapse hide keeps the prepared DMG intact so reopening does not re-download.
+  const hide = useCallback(() => {
+    setVisible(false);
+  }, []);
 
   // "Later"/X frees the verified download while the app stays open; the
   // update-available badge is kept so the user can reopen and re-prepare.
@@ -104,5 +113,5 @@ export function useAppUpdate() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  return { release, visible, ready, preparationError, open, dismiss };
+  return { release, visible, ready, preparationError, open, hide, dismiss };
 }

@@ -11,6 +11,12 @@ import { formatDuration } from "./services/format";
 import { effectiveMicShortcutLabel } from "./services/shortcutKeymap";
 import { unwrapTelemetry } from "./features/thermals/display";
 import { computeIslandDotTone } from "./features/island/dotTone";
+import {
+  canRenderIslandOverlay,
+  resolveEscapeAction,
+  resolveIslandHideRequest,
+  shouldAutoRevealUpdateModal,
+} from "./features/island/overlayPolicy";
 import { useFocusTimer } from "./features/useFocusTimer";
 import { type ActionFeedback, useTransientValue } from "./features/useTransient";
 import { useTelemetryHistory } from "./features/thermals/useTelemetryHistory";
@@ -151,7 +157,18 @@ function App() {
   const [shellFeedback, flashShellFeedback] = useTransientValue<ActionFeedback>(4000);
   const prefsGenerationRef = useRef(0);
 
-  const update = useAppUpdate();
+  const update = useAppUpdate({
+    canAutoReveal: () =>
+      shouldAutoRevealUpdateModal({
+        isDynamicIsland: isDynamicIslandRef.current,
+        islandCollapsed: islandCollapsedRef.current,
+        islandCollapsing: islandCollapsingRef.current,
+      }),
+  });
+  const updateHide = update.hide;
+  const handleUpdateInstallingChange = useCallback((installing: boolean) => {
+    updateInstallingRef.current = installing;
+  }, []);
 
   const isDynamicIsland = preferences.layout_density === "dynamic_island";
   const isCollapsedPill = isDynamicIsland && islandCollapsed;
@@ -176,7 +193,10 @@ function App() {
   // pill reply must never overwrite expanded full-history state.
   const expandedExtrasRef = useRef(true);
   const islandCollapsedRef = useRef(false);
+  const islandCollapsingRef = useRef(false);
   const isDynamicIslandRef = useRef(false);
+  const updateVisibleRef = useRef(false);
+  const updateInstallingRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   const keepAwakeActiveRef = useRef(awakeStatus.keep_awake_active);
   const enabledFeatures = preferences.enabled_features;
@@ -326,15 +346,22 @@ function App() {
         collapseAnimRef.current = null;
       }
       clearIslandAlert();
+      setCmdOpen(false);
+      if (!updateInstallingRef.current) {
+        updateHide();
+      }
       justCollapsedAtRef.current = Date.now();
+      islandCollapsingRef.current = true;
       setIslandCollapsing(true);
       collapseAnimRef.current = window.setTimeout(() => {
+        islandCollapsingRef.current = false;
+        islandCollapsedRef.current = true;
         setIslandCollapsing(false);
         setIslandCollapsed(true);
         nativeOp();
       }, 110);
     },
-    [clearIslandAlert],
+    [clearIslandAlert, updateHide],
   );
 
   const handleDismissIslandIntoNotch = useCallback(() => {
@@ -398,8 +425,16 @@ function App() {
     });
     const unlistenIslandSync = listen<boolean>("island-collapsed-sync", (event) => {
       if (cancelled) return;
+      islandCollapsingRef.current = false;
+      islandCollapsedRef.current = event.payload;
       setIslandCollapsing(false);
       setIslandCollapsed(event.payload);
+      if (event.payload) {
+        setCmdOpen(false);
+        if (!updateInstallingRef.current) {
+          updateHide();
+        }
+      }
     });
     const unlistenDisplayCtx = listen<{ has_notch: boolean; display_index: number }>(
       "island-display-context",
@@ -408,7 +443,19 @@ function App() {
       },
     );
     const unlistenIslandHideReq = listen<boolean>("island-request-hide", () => {
-      if (!cancelled && !cmdOpenRef.current) {
+      if (cancelled) return;
+      const outcome = resolveIslandHideRequest({
+        cmdOpen: cmdOpenRef.current,
+        updateVisible: updateVisibleRef.current,
+        updateInstalling: updateInstallingRef.current,
+      });
+      if (outcome.closeCommandPalette) {
+        setCmdOpen(false);
+      }
+      if (outcome.hideUpdateModal) {
+        updateHide();
+      }
+      if (outcome.dismissIsland) {
         dismissIslandRef.current();
       }
     });
@@ -497,7 +544,7 @@ function App() {
       window.clearInterval(extrasInterval);
       window.clearInterval(devicesInterval);
     };
-  }, [refreshPorts, refreshAwake, refreshExtras, refreshPillExtras, refreshDevices, clearIslandAlert]);
+  }, [refreshPorts, refreshAwake, refreshExtras, refreshPillExtras, refreshDevices, clearIslandAlert, updateHide]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -507,17 +554,22 @@ function App() {
         return;
       }
       if (e.key === "Escape") {
-        if (cmdOpenRef.current) {
+        const action = resolveEscapeAction({
+          cmdOpen: cmdOpenRef.current,
+          updateVisible: updateVisibleRef.current,
+          updateInstalling: updateInstallingRef.current,
+          isDynamicIsland: isDynamicIslandRef.current,
+          islandCollapsed: islandCollapsedRef.current,
+        });
+        if (action === "close_command_palette") {
           setCmdOpen(false);
-          return;
+        } else if (action === "hide_update_modal") {
+          updateHide();
+        } else if (action === "dismiss_island") {
+          dismissIslandRef.current();
+        } else if (action === "toggle_popover") {
+          invoke("toggle_popover").catch(() => {});
         }
-        if (isDynamicIslandRef.current) {
-          if (!islandCollapsedRef.current) {
-            dismissIslandRef.current();
-          }
-          return;
-        }
-        invoke("toggle_popover").catch(() => {});
         return;
       }
       if (e.metaKey && !e.shiftKey && !e.altKey) {
@@ -531,7 +583,7 @@ function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [updateHide]);
 
   const handleEnableHelper = async () => {
     try {
@@ -833,6 +885,8 @@ function App() {
         collapseAnimRef.current = null;
       }
       if (!target) {
+        islandCollapsingRef.current = false;
+        islandCollapsedRef.current = false;
         setIslandCollapsing(false);
         setIslandCollapsed(false);
         await invoke("set_island_collapsed", { collapsed: false }).catch(() => {});
@@ -895,6 +949,14 @@ function App() {
   }, [cmdOpen]);
 
   useEffect(() => {
+    updateVisibleRef.current = update.visible;
+  }, [update.visible]);
+
+  useEffect(() => {
+    islandCollapsingRef.current = islandCollapsing;
+  }, [islandCollapsing]);
+
+  useEffect(() => {
     enabledFeaturesRef.current = enabledFeatures;
     visibleTabsRef.current = visibleTabs;
     setActiveTab((prev) => resolveActiveTab(prev, enabledFeatures, "home"));
@@ -939,11 +1001,19 @@ function App() {
 
   useEffect(() => {
     if (preferences.layout_density !== "dynamic_island") {
+      islandCollapsedRef.current = false;
+      islandCollapsingRef.current = false;
       setIslandCollapsed(false);
       setIslandCollapsing(false);
       clearIslandAlert();
     }
   }, [preferences.layout_density, clearIslandAlert]);
+
+  const canShowOverlays = canRenderIslandOverlay({
+    isDynamicIsland,
+    islandCollapsed,
+    islandCollapsing,
+  });
 
   const handleIslandMouseEnter = () => {
     if (!isDynamicIsland) return;
@@ -1571,96 +1641,97 @@ function App() {
             </div>
           </>
         )}
+
+          {canShowOverlays && update.visible && update.release && (
+            <Suspense fallback={null}>
+              <UpdateModal
+                currentVersion={CURRENT_VERSION}
+                release={update.release}
+                updateReady={update.ready}
+                preparationError={update.preparationError}
+                onHide={update.hide}
+                onUpdatingChange={handleUpdateInstallingChange}
+                onClose={update.dismiss}
+              />
+            </Suspense>
+          )}
+
+          {canShowOverlays && cmdOpen && (
+            <Suspense fallback={null}>
+              <CommandPalette
+                open={cmdOpen}
+                onClose={() => setCmdOpen(false)}
+                enabledFeatures={enabledFeatures}
+                ports={ports}
+                processes={processes}
+                audio={extras?.audio ?? null}
+                containers={extras?.containers ?? []}
+                ollamaModels={extras?.ollama_models ?? []}
+                recordedCount={recordedCount}
+                keepAwakeActive={awakeStatus.keep_awake_active}
+                focusRemainingSecs={focusRemainingSecs}
+                dustBlastSecs={dustBlastSecs}
+                layoutDensity={preferences.layout_density}
+                islandCollapsed={islandCollapsed}
+                onUpdatePreferences={handleUpdatePreferences}
+                onSelectPolicyMode={handleSelectPolicyMode}
+                onSelectTab={setActiveTab}
+                onOpenHealthReport={() => setShowHealthReport((v) => !v)}
+                onTerminateProcess={terminateProcess}
+                onTogglePauseProcess={togglePauseProcess}
+                onOpenInEditor={handleOpenInEditor}
+                onSetAudioDevice={handleSetAudioDevice}
+                onToggleMicMute={handleToggleMicMute}
+                onUnloadOllama={async (name) => {
+                  try {
+                    const remaining = await invoke<SystemExtrasSnapshot["ollama_models"]>(
+                      "unload_ollama_model",
+                      { name },
+                    );
+                    setExtras((prev) => (prev ? { ...prev, ollama_models: remaining } : prev));
+                  } catch (err) {
+                    flashShellFeedback({ kind: "err", text: String(err) });
+                  }
+                }}
+                onControlContainer={async (id, action) => {
+                  try {
+                    const updated = await invoke<SystemExtrasSnapshot["containers"]>("control_container", {
+                      id,
+                      action,
+                    });
+                    setExtras((prev) => (prev ? { ...prev, containers: updated } : prev));
+                  } catch (err) {
+                    flashShellFeedback({ kind: "err", text: String(err) });
+                  }
+                }}
+                onRunUserScript={async (scriptId) => {
+                  try {
+                    await invoke("run_user_script", { scriptId });
+                  } catch (err) {
+                    flashShellFeedback({ kind: "err", text: String(err) });
+                  }
+                }}
+                onToggleRecording={toggleRecording}
+                onRunMaintenance={systemTools.runMaintenance}
+                onCleanupOrphans={cleanupOrphans}
+                onSetKeepAwake={handleSetKeepAwake}
+                onStartFocusTimer={handleStartFocusTimer}
+                onMediaControl={handleMediaControl}
+                onRunQuickSwitch={systemTools.runQuickSwitch}
+                onStartDustBlast={handleStartDustBlast}
+                onCancelDustBlast={handleCancelDustBlast}
+                onRunDiskBenchmark={systemTools.runDiskBenchmark}
+                onToggleIslandCollapsed={handleToggleIslandCollapsed}
+                onTriggerChargeTopUp={() => handleTriggerChargeTopUp(true)}
+                onThinSnapshots={systemTools.thinSnapshots}
+                onSetPowerMode={handleSetPowerMode}
+                onInstallClaudeHooks={() => handleInstallClaudeHooks(true)}
+                onExportTelemetryMd={() => exportHistory("md")}
+              />
+            </Suspense>
+          )}
         </div>
       </div>
-
-
-      {update.visible && update.release && (
-        <Suspense fallback={null}>
-          <UpdateModal
-            currentVersion={CURRENT_VERSION}
-            release={update.release}
-            updateReady={update.ready}
-            preparationError={update.preparationError}
-            onClose={update.dismiss}
-          />
-        </Suspense>
-      )}
-
-      {cmdOpen && (
-      <Suspense fallback={null}>
-      <CommandPalette
-        open={cmdOpen}
-        onClose={() => setCmdOpen(false)}
-        enabledFeatures={enabledFeatures}
-        ports={ports}
-        processes={processes}
-        audio={extras?.audio ?? null}
-        containers={extras?.containers ?? []}
-        ollamaModels={extras?.ollama_models ?? []}
-        recordedCount={recordedCount}
-        keepAwakeActive={awakeStatus.keep_awake_active}
-        focusRemainingSecs={focusRemainingSecs}
-        dustBlastSecs={dustBlastSecs}
-        layoutDensity={preferences.layout_density}
-        islandCollapsed={islandCollapsed}
-        onUpdatePreferences={handleUpdatePreferences}
-        onSelectPolicyMode={handleSelectPolicyMode}
-        onSelectTab={setActiveTab}
-        onOpenHealthReport={() => setShowHealthReport((v) => !v)}
-        onTerminateProcess={terminateProcess}
-        onTogglePauseProcess={togglePauseProcess}
-        onOpenInEditor={handleOpenInEditor}
-        onSetAudioDevice={handleSetAudioDevice}
-        onToggleMicMute={handleToggleMicMute}
-        onUnloadOllama={async (name) => {
-          try {
-            const remaining = await invoke<SystemExtrasSnapshot["ollama_models"]>(
-              "unload_ollama_model",
-              { name },
-            );
-            setExtras((prev) => (prev ? { ...prev, ollama_models: remaining } : prev));
-          } catch (err) {
-            flashShellFeedback({ kind: "err", text: String(err) });
-          }
-        }}
-        onControlContainer={async (id, action) => {
-          try {
-            const updated = await invoke<SystemExtrasSnapshot["containers"]>("control_container", {
-              id,
-              action,
-            });
-            setExtras((prev) => (prev ? { ...prev, containers: updated } : prev));
-          } catch (err) {
-            flashShellFeedback({ kind: "err", text: String(err) });
-          }
-        }}
-        onRunUserScript={async (scriptId) => {
-          try {
-            await invoke("run_user_script", { scriptId });
-          } catch (err) {
-            flashShellFeedback({ kind: "err", text: String(err) });
-          }
-        }}
-        onToggleRecording={toggleRecording}
-        onRunMaintenance={systemTools.runMaintenance}
-        onCleanupOrphans={cleanupOrphans}
-        onSetKeepAwake={handleSetKeepAwake}
-        onStartFocusTimer={handleStartFocusTimer}
-        onMediaControl={handleMediaControl}
-        onRunQuickSwitch={systemTools.runQuickSwitch}
-        onStartDustBlast={handleStartDustBlast}
-        onCancelDustBlast={handleCancelDustBlast}
-        onRunDiskBenchmark={systemTools.runDiskBenchmark}
-        onToggleIslandCollapsed={handleToggleIslandCollapsed}
-        onTriggerChargeTopUp={() => handleTriggerChargeTopUp(true)}
-        onThinSnapshots={systemTools.thinSnapshots}
-        onSetPowerMode={handleSetPowerMode}
-        onInstallClaudeHooks={() => handleInstallClaudeHooks(true)}
-        onExportTelemetryMd={() => exportHistory("md")}
-      />
-      </Suspense>
-      )}
     </div>
   );
 }

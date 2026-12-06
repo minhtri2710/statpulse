@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { UpdateOffer } from "../../types";
 import { installPreparedUpdate, openReleasePage } from "./updater";
 import { Sparkles, ExternalLink, Download, X, Calendar, ArrowRight, RefreshCw } from "lucide-react";
@@ -8,6 +8,8 @@ interface UpdateModalProps {
   release: UpdateOffer;
   updateReady: boolean;
   preparationError: string | null;
+  onHide?: () => void;
+  onUpdatingChange?: (updating: boolean) => void;
   onClose: () => void;
 }
 
@@ -16,10 +18,22 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   release,
   updateReady,
   preparationError,
+  onHide,
+  onUpdatingChange,
   onClose,
 }) => {
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onUpdatingChange?.(updating);
+  }, [updating, onUpdatingChange]);
+
+  useEffect(() => {
+    return () => {
+      onUpdatingChange?.(false);
+    };
+  }, [onUpdatingChange]);
 
   const handleInstallAction = async () => {
     if (updateReady) {
@@ -37,8 +51,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md">
-      <div className="relative w-full max-w-sm glass-card border border-amber-500/30 shadow-2xl shadow-orange-500/20 rounded-2xl overflow-hidden flex flex-col max-h-[85vh] text-slate-200">
+    <div
+      className="absolute inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md"
+      onClick={() => {
+        if (!updating) (onHide ?? onClose)();
+      }}
+    >
+      <div
+        className="relative w-full max-w-sm glass-card border border-amber-500/30 shadow-2xl shadow-orange-500/20 rounded-2xl overflow-hidden flex flex-col max-h-[85vh] text-slate-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="bg-gradient-to-r from-amber-500/20 via-red-500/20 to-orange-500/20 p-4 border-b border-white/10 flex items-start justify-between">
           <div className="flex items-center gap-2.5">
             <div className="p-2 rounded-xl bg-gradient-to-tr from-amber-500 to-orange-500 text-white shadow-lg shadow-amber-500/30">

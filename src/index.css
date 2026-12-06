@@ -31,6 +31,7 @@ html, body, #root {
   --warn: #f0b35a;
   --bad: #e5484d;
 
+  position: relative;
   display: flex;
   overflow: hidden;
   border-radius: 12px;

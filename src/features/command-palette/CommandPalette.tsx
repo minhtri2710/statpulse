@@ -113,8 +113,17 @@ export function CommandPalette({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [userScripts, setUserScripts] = useState<UserScriptCommand[]>([]);
   const listRef = useRef<HTMLDivElement>(null);
+  const leaveTimeoutRef = useRef<number | null>(null);
+
+  const clearLeaveTimeout = () => {
+    if (leaveTimeoutRef.current !== null) {
+      window.clearTimeout(leaveTimeoutRef.current);
+      leaveTimeoutRef.current = null;
+    }
+  };
 
   useEffect(() => {
+    clearLeaveTimeout();
     if (open) {
       setQuery("");
       setSelectedIndex(0);
@@ -123,6 +132,10 @@ export function CommandPalette({
         .catch(() => setUserScripts([]));
     }
   }, [open]);
+
+  useEffect(() => {
+    return () => clearLeaveTimeout();
+  }, []);
 
   const commandItems = useMemo(() => {
     if (!open) return [];
@@ -473,8 +486,20 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-start justify-center pt-12 p-3"
+      className="absolute inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-start justify-center pt-12 p-3"
       onClick={onClose}
+      onMouseEnter={clearLeaveTimeout}
+      onMouseLeave={
+        layoutDensity !== "dynamic_island"
+          ? () => {
+              clearLeaveTimeout();
+              leaveTimeoutRef.current = window.setTimeout(() => {
+                leaveTimeoutRef.current = null;
+                onClose();
+              }, 220);
+            }
+          : undefined
+      }
     >
       <div
         className="w-full max-w-[360px] rounded-xl border border-[var(--border)] bg-[var(--bg)] shadow-2xl overflow-hidden flex flex-col"
