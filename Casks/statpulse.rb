@@ -1,6 +1,6 @@
 cask "statpulse" do
-  version "1.8.2"
-  sha256 "dcd7839c122eb96367b351a2871e9ed5574092a13ae58425ab53f764356d8982"
+  version "1.8.3"
+  sha256 "ccdf01579642ae1c4ad3bf3ce6af999c2d0a441c0775b97fd39a094f23eeada8"
 
   url "https://github.com/minhtri2710/statpulse/releases/download/v#{version}/StatPulse_#{version}_universal.dmg"
   name "StatPulse"
