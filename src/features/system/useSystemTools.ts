@@ -3,10 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   DiskBenchmarkResult,
   QuickSwitchId,
-  QuickSwitchState,
   SystemExtrasSnapshot,
 } from "../../types";
 import { useTransientValue } from "../useTransient";
+import {
+  runDiskBenchmarkAction,
+  runQuickSwitchAction,
+  runSystemMaintenanceAction,
+  thinApfsSnapshotsAction,
+} from "./systemActions";
 
 type ExtrasSetter = React.Dispatch<React.SetStateAction<SystemExtrasSnapshot | null>>;
 
@@ -38,7 +43,7 @@ export function useSystemTools(
 
   const runMaintenance = async (action: "flush_dns" | "purge_ram") => {
     try {
-      const msg = await invoke<string>("run_system_maintenance", { action });
+      const msg = await runSystemMaintenanceAction(action);
       flashMaintenanceMsg(msg);
       refreshExtras();
     } catch (err) {
@@ -48,9 +53,7 @@ export function useSystemTools(
 
   const runQuickSwitch = async (switchId: QuickSwitchId) => {
     try {
-      const [nextState, msg] = await invoke<[QuickSwitchState, string]>("run_quick_switch", {
-        switchId,
-      });
+      const [nextState, msg] = await runQuickSwitchAction(switchId);
       setExtras((prev) => (prev ? { ...prev, quick_switches: nextState } : prev));
       flashQuickSwitchMsg(msg);
       refreshExtras();
@@ -63,7 +66,7 @@ export function useSystemTools(
     setRunningDiskBench(true);
     setDiskBenchErr(null);
     try {
-      const res = await invoke<DiskBenchmarkResult>("run_disk_benchmark");
+      const res = await runDiskBenchmarkAction();
       setDiskBench(res);
     } catch (err) {
       setDiskBenchErr(String(err));
@@ -117,7 +120,7 @@ export function useSystemTools(
     setThinningSnapshots(true);
     setCacheMsg(null);
     try {
-      const freed = await invoke<number>("thin_apfs_snapshots");
+      const freed = await thinApfsSnapshotsAction();
       setCacheMsg(
         freed > 0
           ? `Thinned ${freed} local APFS snapshot${freed === 1 ? "" : "s"}.`

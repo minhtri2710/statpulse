@@ -1,23 +1,17 @@
 import { useMemo } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Box, Check, Code2, Copy, ExternalLink, FolderOpen, Globe, RefreshCw, Search, Square } from "lucide-react";
-import type { ListeningPort, PortHttpProbe, SshTunnelItem } from "../../types";
+import type { ListeningPort, SshTunnelItem } from "../../types";
 import { ActiveTunnelsCard } from "../network/ActiveTunnelsCard";
+import { usePortsViewState } from "./usePortList";
 
 interface PortsViewProps {
   ports: ListeningPort[];
   tunnels?: SshTunnelItem[];
-  portSearch: string;
-  setPortSearch: (q: string) => void;
-  httpProbes: Record<number, PortHttpProbe>;
-  probingPorts: boolean;
-  handleProbeHttpPorts: (ports: number[]) => Promise<void>;
-  copiedPort: number | null;
-  handleCopyPortUrl: (port: number) => Promise<void>;
   portsError: string | null;
-  stackFeedback: { kind: "ok" | "err"; text: string } | null;
+  setPortsError: (err: string | null) => void;
   refreshPorts: () => Promise<void>;
-  handleStopProjectStack: (projectPath: string, pids: number[]) => Promise<void>;
+  refreshExtras: () => void;
   handleRevealInFinder: (path: string) => Promise<void>;
   handleOpenInEditor: (path: string) => Promise<void>;
   handleTerminateProcess: (pid: number, label: string) => Promise<unknown>;
@@ -26,21 +20,25 @@ interface PortsViewProps {
 export const PortsView = ({
   ports,
   tunnels = [],
-  portSearch,
-  setPortSearch,
-  httpProbes,
-  probingPorts,
-  handleProbeHttpPorts,
-  copiedPort,
-  handleCopyPortUrl,
   portsError,
-  stackFeedback,
+  setPortsError,
   refreshPorts,
-  handleStopProjectStack,
+  refreshExtras,
   handleRevealInFinder,
   handleOpenInEditor,
   handleTerminateProcess,
 }: PortsViewProps) => {
+  const {
+    portSearch,
+    setPortSearch,
+    copiedPort,
+    stackFeedback,
+    httpProbes,
+    probingPorts,
+    probeHttpPorts: handleProbeHttpPorts,
+    copyPortUrl: handleCopyPortUrl,
+    stopProjectStack: handleStopProjectStack,
+  } = usePortsViewState(refreshExtras, refreshPorts, setPortsError);
   const filteredPorts = useMemo(() => {
     const q = portSearch.trim().toLowerCase();
     if (!q) return ports;

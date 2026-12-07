@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import type {
   HardwareTelemetrySnapshot,
   TelemetryHistoryPayload,
@@ -32,19 +31,42 @@ function loadLongHistory(): HistorySample[] {
   }
 }
 
-export function useTelemetryHistory(collapsed: boolean) {
-  const [telemetry, setTelemetry] = useState<HardwareTelemetrySnapshot | null>(null);
-  const [history, setHistory] = useState<HistorySample[]>([]);
-  const [longHistory, setLongHistory] = useState<HistorySample[]>([]);
-  const [historyWindow, setHistoryWindow] = useState<HistoryWindow>("2m");
+import { extractHistorySample } from "./extractSample";
+
+interface UseTelemetryHistoryOptions {
+  initialTelemetry: HardwareTelemetrySnapshot | null;
+  pendingSamplesRef: MutableRefObject<HistorySample[]>;
+  initialWindow?: HistoryWindow;
+  onWindowChange?: (window: HistoryWindow) => void;
+}
+
+export function useTelemetryHistory({
+  initialTelemetry,
+  pendingSamplesRef,
+  initialWindow = "2m",
+  onWindowChange,
+}: UseTelemetryHistoryOptions) {
+  const [telemetry, setTelemetry] = useState<HardwareTelemetrySnapshot | null>(initialTelemetry);
+  const [history, setHistory] = useState<HistorySample[]>(() => {
+    const pending = pendingSamplesRef.current;
+    if (pending.length === 0) return [];
+    pendingSamplesRef.current = [];
+    return mergeLiveSamples([], pending);
+  });
+  const [longHistory, setLongHistory] = useState<HistorySample[]>(() => loadLongHistory());
+  const [historyWindow, setHistoryWindowState] = useState<HistoryWindow>(initialWindow);
   const [backendPayload, setBackendPayload] = useState<TelemetryHistoryPayload | null>(null);
   const lastLongSampleRef = useRef<number>(0);
-  const lastCaptureMs = useRef<number | null>(null);
-  const longHistoryLoadedRef = useRef(false);
-  const collapsedRef = useRef(collapsed);
-  collapsedRef.current = collapsed;
-  const pendingCollapsedSamplesRef = useRef<HistorySample[]>([]);
+  const lastCaptureMs = useRef<number | null>(initialTelemetry?.captured_at_unix_ms ?? null);
   const [sessionExportMsg, flashSessionExportMsg] = useTransientValue<string>(4000);
+
+  const setHistoryWindow = useCallback(
+    (next: HistoryWindow) => {
+      setHistoryWindowState(next);
+      onWindowChange?.(next);
+    },
+    [onWindowChange],
+  );
 
   const recordSnapshot = useCallback((snapshot: HardwareTelemetrySnapshot) => {
     const capturedAt = snapshot.captured_at_unix_ms;
@@ -54,30 +76,9 @@ export function useTelemetryHistory(collapsed: boolean) {
     }
     lastCaptureMs.current = capturedAt;
     setTelemetry(snapshot);
-    const temps = snapshot.temperatures.status === "available" ? snapshot.temperatures.value : null;
-    const cpu = temps?.cpu_celsius ?? null;
-    if (cpu === null) return;
 
-    const fanList = snapshot.fans.status === "available" ? snapshot.fans.value : [];
-    const bat = snapshot.battery.status === "available" ? snapshot.battery.value : null;
-
-    const sample: HistorySample = {
-      time: snapshot.captured_at_unix_ms,
-      cpu,
-      gpu: temps?.gpu_celsius ?? null,
-      fan1Rpm: fanList[0]?.speed_rpm ?? null,
-      fan2Rpm: fanList[1]?.speed_rpm ?? null,
-      powerWatts: bat?.power_watts ?? null,
-      batteryPct: bat?.charge_percent ?? null,
-    };
-
-    if (collapsedRef.current) {
-      pendingCollapsedSamplesRef.current.push(sample);
-      if (pendingCollapsedSamplesRef.current.length > 120) {
-        pendingCollapsedSamplesRef.current = pendingCollapsedSamplesRef.current.slice(-120);
-      }
-      return;
-    }
+    const sample = extractHistorySample(snapshot);
+    if (!sample) return;
 
     setHistory((previous) => appendLiveSample(previous, sample));
 
@@ -95,38 +96,6 @@ export function useTelemetryHistory(collapsed: boolean) {
 
   useEffect(() => {
     let cancelled = false;
-    invoke<HardwareTelemetrySnapshot>("fetch_telemetry")
-      .then((snapshot) => {
-        if (!cancelled) recordSnapshot(snapshot);
-      })
-      .catch((error) => console.error("Hardware telemetry snapshot fetch failed:", error));
-    const unlistenTelemetry = listen<HardwareTelemetrySnapshot>("telemetry-update", (event) => {
-      if (!cancelled) recordSnapshot(event.payload);
-    });
-    return () => {
-      cancelled = true;
-      unlistenTelemetry.then((unlisten) => unlisten()).catch(() => {});
-    };
-  }, [recordSnapshot]);
-
-  useEffect(() => {
-    if (collapsed) return;
-    if (!longHistoryLoadedRef.current) {
-      longHistoryLoadedRef.current = true;
-      const loaded = loadLongHistory();
-      if (loaded.length > 0) {
-        setLongHistory(loaded);
-      }
-    }
-    if (pendingCollapsedSamplesRef.current.length === 0) return;
-    const pending = pendingCollapsedSamplesRef.current;
-    pendingCollapsedSamplesRef.current = [];
-    setHistory((previous) => mergeLiveSamples(previous, pending));
-  }, [collapsed]);
-
-  useEffect(() => {
-    if (collapsed) return;
-    let cancelled = false;
     const syncBackend = () => {
       invoke<TelemetryHistoryPayload>("fetch_telemetry_history", { window: historyWindow })
         .then((payload) => {
@@ -142,7 +111,7 @@ export function useTelemetryHistory(collapsed: boolean) {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [collapsed, historyWindow]);
+  }, [historyWindow]);
 
   useEffect(() => {
     if (lastLongSampleRef.current === 0) return;
@@ -155,7 +124,7 @@ export function useTelemetryHistory(collapsed: boolean) {
   const recordingActive = backendPayload?.recording_active ?? false;
   const recordedCount = recordingActive ? (backendPayload?.active_recording_samples ?? 0) : null;
 
-  const toggleRecording = async () => {
+  const toggleRecording = useCallback(async () => {
     try {
       const next = await invoke<TelemetryHistoryPayload>("toggle_telemetry_recording", {
         start: !recordingActive,
@@ -179,9 +148,9 @@ export function useTelemetryHistory(collapsed: boolean) {
     } catch (err) {
       flashSessionExportMsg(String(err));
     }
-  };
+  }, [recordingActive, flashSessionExportMsg]);
 
-  const exportHistory = async (format: "csv" | "md") => {
+  const exportHistory = useCallback(async (format: "csv" | "md") => {
     try {
       const text = await invoke<string>("export_telemetry_history", {
         window: historyWindow,
@@ -192,10 +161,9 @@ export function useTelemetryHistory(collapsed: boolean) {
     } catch (err) {
       flashSessionExportMsg(String(err));
     }
-  };
+  }, [historyWindow, flashSessionExportMsg]);
 
   const backendWindowedHistory = useMemo(() => {
-    if (collapsed) return null;
     const backendSamples = backendPayload?.samples ?? [];
     if (backendSamples.length >= 2 && backendPayload?.window === historyWindow) {
       return backendSamples.map((s) => ({
@@ -209,17 +177,17 @@ export function useTelemetryHistory(collapsed: boolean) {
       }));
     }
     return null;
-  }, [collapsed, backendPayload, historyWindow]);
+  }, [backendPayload, historyWindow]);
 
   const localWindowedHistory = useMemo(() => {
-    if (collapsed || backendWindowedHistory !== null) return [];
+    if (backendWindowedHistory !== null) return [];
     return selectHistory(
       history,
       longHistory,
       historyWindow,
       history[history.length - 1]?.time ?? Date.now(),
     );
-  }, [collapsed, backendWindowedHistory, history, longHistory, historyWindow]);
+  }, [backendWindowedHistory, history, longHistory, historyWindow]);
 
   const windowedHistory = backendWindowedHistory ?? localWindowedHistory;
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -9,11 +9,19 @@ import type {
   SystemExtrasSnapshot,
 } from "../../types";
 import { DEFAULT_PREFERENCES } from "../preferences/defaults";
-import { unwrapTelemetry } from "../thermals/display";
 import { computeIslandDotTone } from "./dotTone";
 import { IslandAlertStrip } from "./IslandAlertStrip";
 import { IslandApprovalStrip } from "./IslandApprovalStrip";
 import { IslandNotchRow } from "./IslandNotchRow";
+import {
+  extractPillExtrasSummary,
+  extractPillTelemetrySummary,
+  pillExtrasEqual,
+  pillTelemetryEqual,
+  sameAwakeStatus,
+  type PillExtrasSummary,
+  type PillTelemetrySummary,
+} from "./pillSummary";
 import type { IslandDisplayContext } from "./types";
 import { useIslandAlert } from "./useIslandAlert";
 
@@ -23,19 +31,43 @@ export function IslandMirrorPill() {
   const initialHasNotch = params.get("notch") === "1";
 
   const [hasNotch, setHasNotch] = useState(initialHasNotch);
-  const [telemetry, setTelemetry] = useState<HardwareTelemetrySnapshot | null>(null);
-  const [extras, setExtras] = useState<SystemExtrasSnapshot | null>(null);
+  const [pillTelemetry, setPillTelemetry] = useState<PillTelemetrySummary>(() =>
+    extractPillTelemetrySummary(null, "C"),
+  );
+  const [pillExtras, setPillExtras] = useState<PillExtrasSummary>(() =>
+    extractPillExtrasSummary(null),
+  );
   const [awakeStatus, setAwakeStatus] = useState<AwakeStatus | null>(null);
   const [dustBlastSecs, setDustBlastSecs] = useState<number>(0);
   const [preferences, setPreferences] = useState<ApplicationPreferences>(DEFAULT_PREFERENCES);
   const [agentHookStatus, setAgentHookStatus] = useState<AgentHookStatus | null>(null);
   const { islandAlert, clearAlert } = useIslandAlert();
 
+  const latestTelemetryRef = useRef<HardwareTelemetrySnapshot | null>(null);
+  const unitRef = useRef<"C" | "F">("C");
+  const unit: "C" | "F" = preferences.temperature_unit === "celsius" ? "C" : "F";
+  unitRef.current = unit;
+
+  useEffect(() => {
+    const next = extractPillTelemetrySummary(latestTelemetryRef.current, unit);
+    setPillTelemetry((prev) => (pillTelemetryEqual(prev, next) ? prev : next));
+  }, [unit]);
+
   useEffect(() => {
     let cancelled = false;
+    const applyTelemetry = (snap: HardwareTelemetrySnapshot) => {
+      latestTelemetryRef.current = snap;
+      const next = extractPillTelemetrySummary(snap, unitRef.current);
+      setPillTelemetry((prev) => (pillTelemetryEqual(prev, next) ? prev : next));
+    };
+    const applyExtras = (snap: SystemExtrasSnapshot) => {
+      const next = extractPillExtrasSummary(snap);
+      setPillExtras((prev) => (pillExtrasEqual(prev, next) ? prev : next));
+    };
+
     invoke<HardwareTelemetrySnapshot>("fetch_telemetry")
       .then((snap) => {
-        if (!cancelled) setTelemetry(snap);
+        if (!cancelled) applyTelemetry(snap);
       })
       .catch(() => {});
     invoke<AgentHookStatus>("fetch_agent_hook_status")
@@ -45,7 +77,7 @@ export function IslandMirrorPill() {
       .catch(() => {});
     invoke<SystemExtrasSnapshot>("fetch_pill_extras")
       .then((snap) => {
-        if (!cancelled) setExtras(snap);
+        if (!cancelled) applyExtras(snap);
       })
       .catch(() => {});
     invoke<ApplicationPreferences>("application_preferences")
@@ -55,21 +87,25 @@ export function IslandMirrorPill() {
       .catch(() => {});
     invoke<AwakeStatus>("fetch_awake_status")
       .then((status) => {
-        if (!cancelled) setAwakeStatus(status);
+        if (!cancelled) {
+          setAwakeStatus((prev) => (prev && sameAwakeStatus(prev, status) ? prev : status));
+        }
       })
       .catch(() => {});
 
     const unlistenTel = listen<HardwareTelemetrySnapshot>("telemetry-update", (e) => {
-      if (!cancelled) setTelemetry(e.payload);
+      if (!cancelled) applyTelemetry(e.payload);
     });
     const unlistenExtras = listen<SystemExtrasSnapshot>("pill-extras-sync", (e) => {
-      if (!cancelled) setExtras(e.payload);
+      if (!cancelled) applyExtras(e.payload);
     });
     const unlistenPrefs = listen<ApplicationPreferences>("preferences-updated", (e) => {
       if (!cancelled) setPreferences(e.payload);
     });
     const unlistenAwake = listen<AwakeStatus>("awake-status-updated", (e) => {
-      if (!cancelled) setAwakeStatus(e.payload);
+      if (!cancelled) {
+        setAwakeStatus((prev) => (prev && sameAwakeStatus(prev, e.payload) ? prev : e.payload));
+      }
     });
     const unlistenBlast = listen<number>("dust-blast-tick", (e) => {
       if (!cancelled) setDustBlastSecs(e.payload);
@@ -94,24 +130,17 @@ export function IslandMirrorPill() {
     };
   }, [displayIndex]);
 
-  const temperatures = unwrapTelemetry(telemetry?.temperatures);
-  const fans = unwrapTelemetry(telemetry?.fans) ?? [];
-  const primaryFanRpm = fans.length > 0 ? (fans[0]?.speed_rpm ?? 0) : null;
-  const battery = unwrapTelemetry(telemetry?.battery);
-  const unit = preferences.temperature_unit === "celsius" ? "C" : "F";
-  const cpuCelsius = temperatures?.cpu_celsius ?? null;
-  const gpuCelsius = temperatures?.gpu_celsius ?? null;
   const enabledFeatures = preferences.enabled_features;
-  const agents = enabledFeatures.agents ? (extras?.agents ?? []) : [];
-  const cameraActive = enabledFeatures.volume && Boolean(extras?.audio.camera_in_use);
-  const micInUseBy = enabledFeatures.volume ? (extras?.audio.mic_in_use_by ?? null) : null;
-  const micMuted = enabledFeatures.volume && (extras?.audio.input_muted ?? false);
+  const agentsCount = enabledFeatures.agents ? pillExtras.agentCount : 0;
+  const cameraActive = enabledFeatures.volume && pillExtras.cameraActive;
+  const micInUseBy = enabledFeatures.volume ? pillExtras.micInUseBy : null;
+  const micMuted = enabledFeatures.volume && pillExtras.micMuted;
   const effectiveDustBlastSecs = enabledFeatures.fans ? dustBlastSecs : 0;
   const islandDotTone = computeIslandDotTone(
     effectiveDustBlastSecs,
     cameraActive,
-    cpuCelsius,
-    agents.length,
+    pillTelemetry.cpuCelsius,
+    agentsCount,
   );
 
   const handleOpenPanelHere = useCallback(() => {
@@ -149,20 +178,20 @@ export function IslandMirrorPill() {
         <div className="di-body">
           <IslandNotchRow
             islandDotTone={islandDotTone}
-            cpuCelsius={cpuCelsius}
-            gpuCelsius={gpuCelsius}
+            cpuCelsius={pillTelemetry.cpuCelsius}
+            gpuCelsius={pillTelemetry.gpuCelsius}
             unit={unit}
             dustBlastSecs={effectiveDustBlastSecs}
-            primaryFanRpm={primaryFanRpm}
+            primaryFanRpm={pillTelemetry.primaryFanRpm}
             showFan={enabledFeatures.fans}
             showNetwork={enabledFeatures.network}
             cameraActive={cameraActive}
             micInUseBy={micInUseBy}
             micMuted={micMuted}
-            watts={battery?.power_watts ?? extras?.silicon_power.package_watts ?? 0}
-            usedGb={extras?.memory.used_gb ?? null}
-            rxBytesPerSec={extras?.network.rx_bytes_per_sec ?? null}
-            agentCount={agents.length}
+            watts={pillTelemetry.batteryWatts ?? pillExtras.packageWatts}
+            usedGb={pillExtras.usedGb}
+            rxBytesPerSec={pillExtras.rxBytesPerSec}
+            agentCount={agentsCount}
             awakeStatus={enabledFeatures.awake ? awakeStatus : null}
             onClick={handleOpenPanelHere}
           />

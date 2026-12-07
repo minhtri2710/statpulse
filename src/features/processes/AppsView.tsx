@@ -2,9 +2,9 @@ import { useMemo } from "react";
 import { ChevronRight, FolderOpen, Search } from "lucide-react";
 import { formatMemory } from "../../services/format";
 import type { ActionFeedback } from "../useTransient";
+import { useAppsViewState } from "./useProcessList";
 import type {
   HardwareTelemetrySnapshot,
-  ProcessInspection,
   ProcessReading,
   SystemExtrasSnapshot,
 } from "../../types";
@@ -14,19 +14,10 @@ interface AppsViewProps {
   processes: ProcessReading[];
   extras: SystemExtrasSnapshot | null;
   packageWatts: number;
-  appSearch: string;
-  setAppSearch: (q: string) => void;
-  appSort: "cpu" | "mem" | "energy" | "disk";
-  setAppSort: (sort: "cpu" | "mem" | "energy" | "disk") => void;
-  expandedAppName: string | null;
-  setExpandedAppName: (name: string | null) => void;
-  processInspections: Record<number, ProcessInspection>;
-  inspectingPid: number | null;
   actionFeedback: ActionFeedback | null;
   setActionFeedback: (feedback: ActionFeedback | null) => void;
   handleTerminateProcess: (pid: number, label: string) => Promise<unknown>;
   handleTogglePauseProcess: (pid: number, label: string, paused: boolean) => Promise<unknown>;
-  handleInspectProcess: (pid: number) => Promise<void>;
   handleCleanupOrphans: () => Promise<void>;
   handleRevealInFinder: (path: string) => Promise<void>;
 }
@@ -36,22 +27,24 @@ export const AppsView = ({
   processes,
   extras,
   packageWatts,
-  appSearch,
-  setAppSearch,
-  appSort,
-  setAppSort,
-  expandedAppName,
-  setExpandedAppName,
-  processInspections,
-  inspectingPid,
   actionFeedback,
   setActionFeedback,
   handleTerminateProcess,
   handleTogglePauseProcess,
-  handleInspectProcess,
   handleCleanupOrphans,
   handleRevealInFinder,
 }: AppsViewProps) => {
+  const {
+    appSearch,
+    setAppSearch,
+    appSort,
+    setAppSort,
+    expandedAppName,
+    setExpandedAppName,
+    processInspections,
+    inspectingPid,
+    inspectProcess: handleInspectProcess,
+  } = useAppsViewState(setActionFeedback);
   const orphanedServers = extras?.orphaned_servers ?? [];
   const totalProcCpu = useMemo(
     () => Math.max(processes.reduce((s, p) => s + p.cpu_percent, 0), 1),

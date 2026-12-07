@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type Dispatch, type SetStateAction } from "react";
 import {
   ChevronRight,
   Gauge,
@@ -16,11 +16,10 @@ import { HistoryWindowBar } from "../thermals/HistoryWindowBar";
 import { BatteryCard } from "../devices/BatteryCard";
 import type { HistorySample, HistoryWindow } from "../../services/thermalHistory";
 import { formatMemory } from "../../services/format";
+import { useSystemTools } from "./useSystemTools";
 import type {
   BatteryReading,
-  DiskBenchmarkResult,
   HardwareTelemetrySnapshot,
-  QuickSwitchId,
   SystemExtrasSnapshot,
   TemperatureReading,
 } from "../../types";
@@ -28,6 +27,8 @@ import type {
 interface SystemViewProps {
   telemetry: HardwareTelemetrySnapshot | null;
   extras: SystemExtrasSnapshot | null;
+  setExtras: Dispatch<SetStateAction<SystemExtrasSnapshot | null>>;
+  refreshExtras: () => void;
   sensors: TemperatureReading[];
   cpuCelsius: number | null;
   gpuCelsius: number | null;
@@ -37,28 +38,6 @@ interface SystemViewProps {
   historyWindow: HistoryWindow;
   windowedHistory: HistorySample[];
   setHistoryWindow: (window: HistoryWindow) => void;
-  maintenanceMsg: string | null;
-  handleRunMaintenance: (action: "flush_dns" | "purge_ram") => Promise<void>;
-  cacheMsg: string | null;
-  confirmingCacheId: string | null;
-  cleaningCacheId: string | null;
-  setConfirmingCacheId: (id: string | null) => void;
-  handleCleanCache: (cacheId: string, label: string) => Promise<void>;
-  handleCleanStaleCaches: (minAgeDays?: number) => Promise<void>;
-  quickSwitchMsg: string | null;
-  handleRunQuickSwitch: (switchId: QuickSwitchId) => Promise<void>;
-  diskBench: DiskBenchmarkResult | null;
-  runningDiskBench: boolean;
-  diskBenchErr: string | null;
-  handleRunDiskBenchmark: () => Promise<void>;
-  showLaunchAgents: boolean;
-  setShowLaunchAgents: (next: boolean | ((v: boolean) => boolean)) => void;
-  thinningSnapshots?: boolean;
-  handleThinSnapshots?: () => Promise<void>;
-  togglingAgentPath?: string | null;
-  handleToggleLaunchAgent?: (plistPath: string, enable: boolean) => Promise<void>;
-  copiedBrewCmd?: boolean | null;
-  handleCopyBrewUpgrade?: () => Promise<void>;
   handleRevealInFinder: (path: string) => Promise<void>;
   batteryHealthPercent?: number | null;
 }
@@ -66,6 +45,8 @@ interface SystemViewProps {
 export const SystemView = ({
   telemetry,
   extras,
+  setExtras,
+  refreshExtras,
   sensors,
   cpuCelsius,
   gpuCelsius,
@@ -75,31 +56,33 @@ export const SystemView = ({
   historyWindow,
   windowedHistory,
   setHistoryWindow,
-  maintenanceMsg,
-  handleRunMaintenance,
-  cacheMsg,
-  confirmingCacheId,
-  cleaningCacheId,
-  setConfirmingCacheId,
-  handleCleanCache,
-  handleCleanStaleCaches,
-  quickSwitchMsg,
-  handleRunQuickSwitch,
-  diskBench,
-  runningDiskBench,
-  diskBenchErr,
-  handleRunDiskBenchmark,
-  showLaunchAgents,
-  setShowLaunchAgents,
-  thinningSnapshots = false,
-  handleThinSnapshots,
-  togglingAgentPath = null,
-  handleToggleLaunchAgent,
-  copiedBrewCmd = false,
-  handleCopyBrewUpgrade,
   handleRevealInFinder,
   batteryHealthPercent = null,
 }: SystemViewProps) => {
+  const {
+    cleaningCacheId,
+    confirmingCacheId,
+    setConfirmingCacheId,
+    cacheMsg,
+    diskBench,
+    runningDiskBench,
+    diskBenchErr,
+    maintenanceMsg,
+    quickSwitchMsg,
+    showLaunchAgents,
+    setShowLaunchAgents,
+    thinningSnapshots,
+    togglingAgentPath,
+    copiedBrewCmd,
+    runMaintenance: handleRunMaintenance,
+    runQuickSwitch: handleRunQuickSwitch,
+    runDiskBenchmark: handleRunDiskBenchmark,
+    cleanCache: handleCleanCache,
+    cleanStaleCaches: handleCleanStaleCaches,
+    thinSnapshots: handleThinSnapshots,
+    toggleLaunchAgent: handleToggleLaunchAgent,
+    copyBrewUpgrade: handleCopyBrewUpgrade,
+  } = useSystemTools(setExtras, refreshExtras, extras);
   const statusMeta =
     cpuCelsius === null
       ? { label: "Waiting", cls: "pp-pill--good" }

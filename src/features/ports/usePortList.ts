@@ -4,19 +4,12 @@ import { samePortsList } from "../island/pillSummary";
 import { useTransientValue } from "../useTransient";
 import type { ListeningPort, PortHttpProbe } from "../../types";
 
-// Listening-port list, HTTP probing, copy feedback and project-stack stop.
-// Stack-stop outcome is its own feedback state so a later successful list
-// refresh never erases a partial-failure message.
-export function usePortList(refreshExtras: () => void) {
+const MAX_CACHED_PROBES = 64;
+
+// Listening-port list polling, shared across shell badges and PortsView.
+export function usePortList() {
   const [ports, setPorts] = useState<ListeningPort[]>([]);
-  const [portSearch, setPortSearch] = useState("");
-  const [copiedPort, flashCopiedPort] = useTransientValue<number>(1500);
   const [portsError, setPortsError] = useState<string | null>(null);
-  const [stackFeedback, setStackFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
-    null,
-  );
-  const [httpProbes, setHttpProbes] = useState<Record<number, PortHttpProbe>>({});
-  const [probingPorts, setProbingPorts] = useState(false);
   const portsInFlightRef = useRef(false);
 
   const refreshPorts = useCallback(async () => {
@@ -33,16 +26,48 @@ export function usePortList(refreshExtras: () => void) {
     }
   }, []);
 
+  return {
+    ports,
+    portsError,
+    setPortsError,
+    refreshPorts,
+  };
+}
+
+// PortsView-local search, HTTP probing, copy feedback and project-stack stop.
+// Stack-stop outcome is its own feedback state so a later successful list
+// refresh never erases a partial-failure message.
+export function usePortsViewState(
+  refreshExtras: () => void,
+  refreshPorts: () => Promise<void>,
+  setPortsError: (err: string | null) => void,
+) {
+  const [portSearch, setPortSearch] = useState("");
+  const [copiedPort, flashCopiedPort] = useTransientValue<number>(1500);
+  const [stackFeedback, setStackFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
+    null,
+  );
+  const [httpProbes, setHttpProbes] = useState<Record<number, PortHttpProbe>>({});
+  const [probingPorts, setProbingPorts] = useState(false);
+
   const probeHttpPorts = async (targetPorts: number[]) => {
     if (targetPorts.length === 0) return;
     setProbingPorts(true);
     try {
       const results = await invoke<PortHttpProbe[]>("probe_http_ports", { ports: targetPorts });
-      const mapped: Record<number, PortHttpProbe> = {};
-      for (const item of results) {
-        mapped[item.port] = item;
-      }
-      setHttpProbes((prev) => ({ ...prev, ...mapped }));
+      setHttpProbes((prev) => {
+        const next: Record<number, PortHttpProbe> = { ...prev };
+        for (const item of results) {
+          next[item.port] = item;
+        }
+        const keys = Object.keys(next);
+        if (keys.length > MAX_CACHED_PROBES) {
+          for (let i = 0; i < keys.length - MAX_CACHED_PROBES; i++) {
+            delete next[Number(keys[i])];
+          }
+        }
+        return next;
+      });
     } catch (err) {
       setPortsError(String(err));
     } finally {
@@ -89,15 +114,12 @@ export function usePortList(refreshExtras: () => void) {
   };
 
   return {
-    ports,
     portSearch,
     setPortSearch,
     copiedPort,
-    portsError,
     stackFeedback,
     httpProbes,
     probingPorts,
-    refreshPorts,
     probeHttpPorts,
     copyPortUrl,
     stopProjectStack,

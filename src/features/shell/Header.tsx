@@ -1,11 +1,45 @@
-import React from "react";
-import { X, ShieldAlert, Activity, Command, Coffee, Timer } from "lucide-react";
+import React, { useMemo } from "react";
+import {
+  Activity,
+  ArrowLeftRight,
+  Coffee,
+  Command,
+  Cpu,
+  Fan,
+  Home,
+  List,
+  Palette,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Timer,
+  Usb,
+  Volume2,
+  Wifi,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ThermalPolicyMode, type EnabledFeatures } from "../../types";
 import { AppTab, getTabBadge, TABS } from "../../navigation";
 import { filterEnabledTabs } from "../preferences/featureFlags";
 import { POLICY_MODES } from "../thermals/policyModes";
 import { formatDuration } from "../../services/format";
+
+const TAB_ICONS: Record<AppTab, LucideIcon> = {
+  home: Home,
+  fans: Fan,
+  system: Cpu,
+  apps: List,
+  network: Wifi,
+  devices: Usb,
+  volume: Volume2,
+  ports: ArrowLeftRight,
+  agents: Sparkles,
+  awake: Coffee,
+  design: Palette,
+  settings: Settings,
+};
 
 interface NavigationRailProps {
   activeTab: AppTab;
@@ -34,18 +68,24 @@ export const NavigationRail: React.FC<NavigationRailProps> = React.memo(({
     ports: portCount,
     agents: agentCount,
   };
-  const visibleTabs = filterEnabledTabs(TABS, enabledFeatures);
+  const visibleTabs = useMemo(
+    () => filterEnabledTabs(TABS, enabledFeatures),
+    [enabledFeatures],
+  );
   const navItems = visibleTabs
     .filter((tab) => tab.id !== "settings")
-    .map((tab) => ({
-      id: tab.id,
-      label: tab.label,
-      icon: <tab.icon className="w-3.5 h-3.5" />,
-      badge: getTabBadge(tab.id, counts),
-      activeDot: tab.id === "awake" ? keepAwakeActive : undefined,
-    }));
+    .map((tab) => {
+      const Icon = TAB_ICONS[tab.id];
+      return {
+        id: tab.id,
+        label: tab.label,
+        icon: <Icon className="w-3.5 h-3.5" />,
+        badge: getTabBadge(tab.id, counts),
+        activeDot: tab.id === "awake" ? keepAwakeActive : undefined,
+      };
+    });
   const settingsTab = TABS.find((tab) => tab.id === "settings")!;
-  const SettingsIcon = settingsTab.icon;
+  const SettingsIcon = TAB_ICONS[settingsTab.id];
 
   return (
     <nav className="pp-rail" aria-label="Popover views">
