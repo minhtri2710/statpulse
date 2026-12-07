@@ -1473,7 +1473,7 @@ pub fn toggle_launch_agent(plist_path: &str, enable: bool) -> Result<Vec<LaunchA
 
 pub(super) fn collect_git_worktrees(agents: &[AgentSessionItem]) -> Vec<GitWorktreeItem> {
     let mut items =
-        WORKTREES_CACHE.get_or_refresh(Duration::from_secs(30), collect_git_worktrees_uncached);
+        WORKTREES_CACHE.get_or_refresh(Duration::from_secs(45), collect_git_worktrees_uncached);
     for wt in &mut items {
         wt.active_agent = agents
             .iter()

@@ -376,7 +376,7 @@ pub(super) fn collect_audio_snapshot_from_rows(rows: &[PsRow]) -> AudioSnapshot 
     let now_playing = collect_now_playing_from_rows(rows);
     let mixer_supported = crate::macos_bridge::audio_mixer_supported();
     let app_sessions = if mixer_supported {
-        AUDIO_MIXER_CACHE.get_or_refresh(Duration::from_secs(3), read_app_audio_sessions_uncached)
+        AUDIO_MIXER_CACHE.get_or_refresh(Duration::from_secs(5), read_app_audio_sessions_uncached)
     } else {
         Vec::new()
     };

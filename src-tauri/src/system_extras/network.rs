@@ -440,7 +440,7 @@ pub fn parse_nettop_csv(raw: &str) -> HashMap<String, (u64, u64)> {
 }
 
 fn collect_top_net_apps() -> Vec<AppNetworkUsage> {
-    TOP_NET_APPS_CACHE.get_or_refresh(Duration::from_secs(3), || {
+    TOP_NET_APPS_CACHE.get_or_refresh(Duration::from_secs(6), || {
         let Some(raw) = cmd_stdout(
             "/usr/bin/nettop",
             &["-P", "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"],
@@ -758,7 +758,7 @@ fn find_tailscale_bin() -> Option<&'static str> {
 }
 
 fn collect_tailscale_status() -> TailscaleStatus {
-    TAILSCALE_CACHE.get_or_refresh(Duration::from_secs(25), || {
+    TAILSCALE_CACHE.get_or_refresh(Duration::from_secs(45), || {
         find_tailscale_bin()
             .and_then(|bin| cmd_stdout(bin, &["status", "--json"]))
             .map(|raw| parse_tailscale_json(&raw))
