@@ -1047,19 +1047,108 @@ pub fn parse_docker_ps(raw: &str, runtime: &str) -> Vec<ContainerItem> {
     items
 }
 
-fn docker_socket_active() -> Option<&'static str> {
-    if let Ok(home) = super::cache_cleanup::account_home() {
-        if home.join(".orbstack/run/docker.sock").exists() {
-            return Some("OrbStack");
-        }
-        if home.join(".docker/run/docker.sock").exists() {
-            return Some("Docker");
+pub fn parse_docker_containers_json(raw: &str, runtime: &str) -> Option<Vec<ContainerItem>> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let id: String = entry["Id"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(12)
+            .collect();
+        let name = entry["Names"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| n.as_str())
+                    .map(|n| n.trim_start_matches('/'))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let image = entry["Image"].as_str().unwrap_or("").to_string();
+        let status = entry["Status"].as_str().unwrap_or("").to_string();
+        let ports = entry["Ports"]
+            .as_array()
+            .map(|plist| {
+                plist
+                    .iter()
+                    .filter_map(|p| {
+                        let priv_port = p["PrivatePort"].as_u64()?;
+                        let kind = p["Type"].as_str().unwrap_or("tcp");
+                        if let Some(pub_port) = p["PublicPort"].as_u64() {
+                            let ip = p["IP"].as_str().unwrap_or("0.0.0.0");
+                            Some(format!("{ip}:{pub_port}->{priv_port}/{kind}"))
+                        } else {
+                            Some(format!("{priv_port}/{kind}"))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if !id.is_empty() || !name.is_empty() {
+            items.push(ContainerItem {
+                id,
+                name,
+                image,
+                status,
+                ports,
+                runtime: runtime.to_string(),
+            });
         }
     }
-    if Path::new("/var/run/docker.sock").exists() {
-        return Some("Docker");
+    Some(items)
+}
+
+fn docker_socket_path() -> Option<(&'static str, PathBuf)> {
+    if let Ok(home) = super::cache_cleanup::account_home() {
+        let orb = home.join(".orbstack/run/docker.sock");
+        if orb.exists() {
+            return Some(("OrbStack", orb));
+        }
+        let docker = home.join(".docker/run/docker.sock");
+        if docker.exists() {
+            return Some(("Docker", docker));
+        }
+    }
+    let sys_sock = PathBuf::from("/var/run/docker.sock");
+    if sys_sock.exists() {
+        return Some(("Docker", sys_sock));
     }
     None
+}
+
+fn query_docker_containers_socket(sock_path: &Path, runtime: &str) -> Option<Vec<ContainerItem>> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream
+        .write_all(b"GET /containers/json HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .ok()?;
+    let mut raw = Vec::with_capacity(8192);
+    let mut chunk = [0_u8; 4096];
+    let max_bytes = 512 * 1024;
+    while raw.len() < max_bytes {
+        let to_read = (max_bytes - raw.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (headers, body) = text.split_once("\r\n\r\n")?;
+    let status_ok = headers.lines().next().is_some_and(|l| l.contains(" 200 "));
+    if !status_ok {
+        return None;
+    }
+    parse_docker_containers_json(body.trim(), runtime)
 }
 
 fn find_docker_bin() -> Option<&'static str> {
@@ -1067,7 +1156,13 @@ fn find_docker_bin() -> Option<&'static str> {
 }
 
 fn collect_containers_uncached() -> Vec<ContainerItem> {
-    if let (Some(runtime), Some(bin)) = (docker_socket_active(), find_docker_bin()) {
+    let Some((runtime, sock_path)) = docker_socket_path() else {
+        return Vec::new();
+    };
+    if let Some(items) = query_docker_containers_socket(&sock_path, runtime) {
+        return items;
+    }
+    if let Some(bin) = find_docker_bin() {
         cmd_stdout(
             bin,
             &[
@@ -2651,6 +2746,25 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
         assert_eq!(ctrs.len(), 1);
         assert_eq!(ctrs[0].name, "postgres-dev");
         assert_eq!(ctrs[0].runtime, "OrbStack");
+
+        let docker_json = r#"[{
+            "Id": "1a2b3c4d5e6f7890",
+            "Names": ["/postgres-dev"],
+            "Image": "postgres:16",
+            "Status": "Up 2 hours",
+            "Ports": [{ "IP": "0.0.0.0", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp" }]
+        }]"#;
+        let json_ctrs = parse_docker_containers_json(docker_json, "OrbStack").unwrap();
+        assert_eq!(json_ctrs.len(), 1);
+        assert_eq!(json_ctrs[0].id, "1a2b3c4d5e6f");
+        assert_eq!(json_ctrs[0].name, "postgres-dev");
+        assert_eq!(json_ctrs[0].ports, "0.0.0.0:5432->5432/tcp");
+        assert_eq!(
+            parse_container_port_map(&json_ctrs)
+                .get(&5432)
+                .map(String::as_str),
+            Some("postgres-dev")
+        );
     }
 
     #[test]
