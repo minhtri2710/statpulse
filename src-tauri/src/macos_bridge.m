@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/proc.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1823,4 +1824,104 @@ int sp_list_bluetooth_devices_native(NativeBluetoothDeviceC *out, int max_count)
         }
         return written;
     }
+}
+
+static int is_tunnel_proc_name(const char *name) {
+    return strcmp(name, "ssh") == 0
+        || strcmp(name, "cloudflared") == 0
+        || strcmp(name, "ngrok") == 0
+        || strcmp(name, "kubectl") == 0
+        || strcmp(name, "tailscale") == 0;
+}
+
+static int read_proc_args_line(pid_t pid, char *out, size_t out_sz) {
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len < sizeof(int) + 2) {
+        return 0;
+    }
+    if (len > 65536) len = 65536;
+    char *buf = (char *)malloc(len);
+    if (!buf) return 0;
+    if (sysctl(mib, 3, buf, &len, NULL, 0) != 0 || len < sizeof(int) + 2) {
+        free(buf);
+        return 0;
+    }
+
+    int argc = 0;
+    memcpy(&argc, buf, sizeof(int));
+    if (argc <= 0 || argc > 256) {
+        free(buf);
+        return 0;
+    }
+
+    const char *end = buf + len;
+    const char *p = buf + sizeof(int);
+    // Skip exec_path and trailing NUL padding before argv[0].
+    while (p < end && *p != '\0') p++;
+    while (p < end && *p == '\0') p++;
+    if (p >= end) {
+        free(buf);
+        return 0;
+    }
+
+    int pos = snprintf(out, out_sz, "%d", (int)pid);
+    if (pos < 0 || (size_t)pos >= out_sz) {
+        free(buf);
+        return 0;
+    }
+    int parsed = 0;
+    while (p < end && parsed < argc) {
+        size_t alen = strnlen(p, (size_t)(end - p));
+        if (alen > 0) {
+            int n = snprintf(out + pos, out_sz - (size_t)pos, " %.*s", (int)alen, p);
+            if (n < 0 || (size_t)(pos + n) >= out_sz) break;
+            pos += n;
+        }
+        p += alen;
+        if (p < end && *p == '\0') p++;
+        parsed++;
+    }
+    free(buf);
+    return parsed > 0 ? pos : 0;
+}
+
+int sp_list_tunnel_process_args_native(char *out, int max_bytes) {
+    if (!out || max_bytes <= 1) return -1;
+    out[0] = '\0';
+
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytes < 0) return -1;
+    if (bytes == 0) return 0;
+
+    size_t cap_bytes = (size_t)bytes + sizeof(pid_t) * 32;
+    pid_t *pids = (pid_t *)malloc(cap_bytes);
+    if (!pids) return -1;
+    int actual_bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)cap_bytes);
+    if (actual_bytes <= 0) {
+        free(pids);
+        return (actual_bytes < 0) ? -1 : 0;
+    }
+
+    int count = actual_bytes / (int)sizeof(pid_t);
+    int written = 0;
+    char name[64];
+    char line[2048];
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        name[0] = '\0';
+        if (proc_name((int)pid, name, sizeof(name)) <= 0) continue;
+        if (!is_tunnel_proc_name(name)) continue;
+
+        int n = read_proc_args_line(pid, line, sizeof(line));
+        if (n <= 0) continue;
+        if (written + n + 2 > max_bytes) break;
+        memcpy(out + written, line, (size_t)n);
+        written += n;
+        out[written++] = '\n';
+    }
+    out[written] = '\0';
+    free(pids);
+    return written;
 }

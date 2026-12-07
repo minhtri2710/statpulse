@@ -876,7 +876,8 @@ pub fn parse_ssh_tunnels(ps_args_raw: &str) -> Vec<SshTunnelItem> {
 
 fn collect_ssh_tunnels() -> Vec<SshTunnelItem> {
     SSH_TUNNELS_CACHE.get_or_refresh(Duration::from_secs(10), || {
-        cmd_stdout("/bin/ps", &["-axo", "pid=,args="])
+        crate::macos_bridge::list_tunnel_process_args_native()
+            .or_else(|| cmd_stdout("/bin/ps", &["-axo", "pid=,args="]))
             .map(|raw| parse_ssh_tunnels(&raw))
             .unwrap_or_default()
     })
@@ -1118,5 +1119,28 @@ IPNExtens 772 me 8u IPv4 0x3 0t0 UDP *:41641
         );
         assert_eq!(code, Some(200));
         assert_eq!(title.as_deref(), Some("Vite App"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn native_tunnel_process_scan_matches_ps() {
+        let t0 = Instant::now();
+        let native_raw =
+            crate::macos_bridge::list_tunnel_process_args_native().expect("native tunnel scan");
+        let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let ps_raw = cmd_stdout("/bin/ps", &["-axo", "pid=,args="]).unwrap_or_default();
+        let ps_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let native_tunnels = parse_ssh_tunnels(&native_raw);
+        let ps_tunnels = parse_ssh_tunnels(&ps_raw);
+        eprintln!(
+            "Tunnel scan: native={} ({native_ms:.2}ms) vs ps={} ({ps_ms:.2}ms)",
+            native_tunnels.len(),
+            ps_tunnels.len()
+        );
+        assert_eq!(native_tunnels, ps_tunnels);
     }
 }

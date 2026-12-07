@@ -263,6 +263,7 @@ mod native {
             out: *mut NativeBluetoothDeviceC,
             max_count: c_int,
         ) -> c_int;
+        fn sp_list_tunnel_process_args_native(out: *mut c_char, max_bytes: c_int) -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -590,6 +591,18 @@ mod native {
                 .collect(),
         )
     }
+
+    pub fn list_tunnel_process_args_native() -> Option<String> {
+        let mut buf = vec![0_u8; 32 * 1024];
+        let written = unsafe {
+            sp_list_tunnel_process_args_native(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int)
+        };
+        if written < 0 {
+            return None;
+        }
+        let len = (written as usize).min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -687,14 +700,19 @@ mod native {
     pub fn list_bluetooth_devices_native() -> Option<Vec<super::NativeBluetoothDevice>> {
         None
     }
+
+    pub fn list_tunnel_process_args_native() -> Option<String> {
+        None
+    }
 }
 
 pub use native::{
     audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
     is_any_camera_active_native, is_any_mic_active_native, list_audio_devices,
-    list_audio_processes, list_bluetooth_devices_native, list_uid_processes_native,
-    post_user_notification, read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
-    read_now_playing_mediaremote, read_proc_rusage, rebind_audio_taps_to_default_output,
-    register_global_hotkey, register_mic_mute_hotkey, sample_apple_silicon_metrics,
-    set_app_audio_volume, set_default_audio_device, set_input_mute_native, set_native_audio_volume,
+    list_audio_processes, list_bluetooth_devices_native, list_tunnel_process_args_native,
+    list_uid_processes_native, post_user_notification, read_native_apfs_space,
+    read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
+    rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
+    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
+    set_input_mute_native, set_native_audio_volume,
 };
