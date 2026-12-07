@@ -1,4 +1,4 @@
-use super::{parse_ps_rows, SwrCache};
+use super::{parse_ps_rows, PsRow, SwrCache};
 use crate::proc_info::{canonical_process_name, cmd_stdout};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -251,10 +251,10 @@ pub fn parse_now_playing_line(raw: &str, app_name: &str) -> Option<NowPlayingIte
     })
 }
 
-fn running_media_apps(ps_raw: &str) -> (bool, bool) {
+fn running_media_apps_from_rows(rows: &[PsRow]) -> (bool, bool) {
     let mut spotify = false;
     let mut music = false;
-    for row in parse_ps_rows(ps_raw) {
+    for row in rows {
         if row.comm.contains("Spotify.app/Contents/MacOS/Spotify") || row.comm == "Spotify" {
             spotify = true;
         } else if row.comm.contains("Music.app/Contents/MacOS/Music") || row.comm == "Music" {
@@ -262,6 +262,10 @@ fn running_media_apps(ps_raw: &str) -> (bool, bool) {
         }
     }
     (spotify, music)
+}
+
+fn running_media_apps(ps_raw: &str) -> (bool, bool) {
+    running_media_apps_from_rows(&parse_ps_rows(ps_raw))
 }
 
 fn query_now_playing_for_apps(spotify: bool, music: bool) -> Option<NowPlayingItem> {
@@ -287,8 +291,8 @@ fn query_now_playing_for_apps(spotify: bool, music: bool) -> Option<NowPlayingIt
     best
 }
 
-fn collect_now_playing(ps_raw: &str) -> Option<NowPlayingItem> {
-    let (spotify, music) = running_media_apps(ps_raw);
+fn collect_now_playing_from_rows(rows: &[PsRow]) -> Option<NowPlayingItem> {
+    let (spotify, music) = running_media_apps_from_rows(rows);
     NOW_PLAYING_CACHE.get_or_refresh(Duration::from_secs(4), move || {
         if let Some(native) = crate::macos_bridge::read_now_playing_mediaremote() {
             return Some(NowPlayingItem {
@@ -358,7 +362,7 @@ fn read_app_audio_sessions_uncached() -> Vec<AppAudioItem> {
         .collect()
 }
 
-pub(super) fn collect_audio_snapshot(ps_raw: &str) -> AudioSnapshot {
+pub(super) fn collect_audio_snapshot_from_rows(rows: &[PsRow]) -> AudioSnapshot {
     let (output_volume, input_volume, output_muted, input_muted) = AUDIO_VOLUME_CACHE
         .get_or_refresh(
             Duration::from_secs(3),
@@ -369,7 +373,7 @@ pub(super) fn collect_audio_snapshot(ps_raw: &str) -> AudioSnapshot {
     let (output_devices, input_devices) =
         AUDIO_DEVICES_CACHE.get_or_refresh(Duration::from_secs(3), read_audio_devices_uncached);
     let (mic_in_use_by, camera_in_use) = collect_av_privacy();
-    let now_playing = collect_now_playing(ps_raw);
+    let now_playing = collect_now_playing_from_rows(rows);
     let mixer_supported = crate::macos_bridge::audio_mixer_supported();
     let app_sessions = if mixer_supported {
         AUDIO_MIXER_CACHE.get_or_refresh(Duration::from_secs(3), read_app_audio_sessions_uncached)

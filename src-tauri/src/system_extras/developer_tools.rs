@@ -297,19 +297,36 @@ fn collect_session_roots(rows: &[PsRow]) -> SessionRoots<'_> {
     (children_by_ppid, roots)
 }
 
-pub fn detect_ai_agents(ps_raw: &str, ports: &[ListeningPort]) -> Vec<AgentSessionItem> {
-    let rows = parse_ps_rows(ps_raw);
-    let (children_by_ppid, roots) = collect_session_roots(&rows);
+pub(super) fn detect_ai_agents_from_rows(
+    rows: &[PsRow],
+    ports: &[ListeningPort],
+) -> Vec<AgentSessionItem> {
+    let (children_by_ppid, roots) = collect_session_roots(rows);
     let root_pids: Vec<u32> = roots.iter().map(|(r, _)| r.pid).collect();
     let cwds = ports::resolve_pid_cwds(&root_pids);
-    detect_ai_agents_inner(&rows, &children_by_ppid, &roots, ports, &cwds)
+    detect_ai_agents_inner(rows, &children_by_ppid, &roots, ports, &cwds)
+}
+
+pub fn detect_ai_agents(ps_raw: &str, ports: &[ListeningPort]) -> Vec<AgentSessionItem> {
+    let rows = parse_ps_rows(ps_raw);
+    detect_ai_agents_from_rows(&rows, ports)
+}
+
+pub(super) fn detect_ai_agents_fast_from_rows(
+    rows: &[PsRow],
+    ports: &[ListeningPort],
+) -> Vec<AgentSessionItem> {
+    let cwds = ports::cached_pid_cwds();
+    let (children_by_ppid, roots) = collect_session_roots(rows);
+    detect_ai_agents_inner(rows, &children_by_ppid, &roots, ports, &cwds)
 }
 
 pub fn detect_ai_agents_fast(ps_raw: &str, ports: &[ListeningPort]) -> Vec<AgentSessionItem> {
-    let cwds = ports::cached_pid_cwds();
-    detect_ai_agents_with_cwds(ps_raw, ports, &cwds)
+    let rows = parse_ps_rows(ps_raw);
+    detect_ai_agents_fast_from_rows(&rows, ports)
 }
 
+#[cfg(test)]
 pub fn detect_ai_agents_with_cwds(
     ps_raw: &str,
     ports: &[ListeningPort],
@@ -448,8 +465,8 @@ fn detect_ai_agents_inner(
     sessions
 }
 
-pub fn detect_orphaned_dev_servers(
-    ps_raw: &str,
+pub(super) fn detect_orphaned_dev_servers_from_rows(
+    rows: &[PsRow],
     ports: &[ListeningPort],
 ) -> Vec<OrphanedProcessItem> {
     let mut port_by_pid = HashMap::new();
@@ -458,7 +475,7 @@ pub fn detect_orphaned_dev_servers(
     }
 
     let mut items = Vec::new();
-    for row in parse_ps_rows(ps_raw) {
+    for row in rows {
         if row.ppid != 1 || row.pid <= 1 {
             continue;
         }
@@ -469,7 +486,7 @@ pub fn detect_orphaned_dev_servers(
             items.push(OrphanedProcessItem {
                 pid: row.pid,
                 name: canonical_process_name(&row.comm),
-                command: row.comm,
+                command: row.comm.clone(),
                 cpu_percent: round1(row.pcpu),
                 memory_mb: round1(row.rss_kb as f64 / 1024.0),
                 port: port_by_pid.get(&row.pid).copied(),
@@ -478,6 +495,14 @@ pub fn detect_orphaned_dev_servers(
     }
     items.sort_by(|a, b| b.memory_mb.total_cmp(&a.memory_mb));
     items
+}
+
+pub fn detect_orphaned_dev_servers(
+    ps_raw: &str,
+    ports: &[ListeningPort],
+) -> Vec<OrphanedProcessItem> {
+    let rows = parse_ps_rows(ps_raw);
+    detect_orphaned_dev_servers_from_rows(&rows, ports)
 }
 
 fn verify_user_owned_target_pid(pid: u32) -> Result<(), String> {

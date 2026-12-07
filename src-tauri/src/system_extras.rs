@@ -370,13 +370,14 @@ fn sample_pill_processes() -> (SelfCostMetrics, Vec<AgentSessionItem>) {
         .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
         .or_else(crate::proc_info::shared_ps_snapshot)
         .unwrap_or_default();
+    let rows = parse_ps_rows(&ps);
     let agents = if current_enabled_features().agents {
         let cached_ports = ports::cached_listening_ports_snapshot();
-        detect_ai_agents_fast(&ps, &cached_ports)
+        developer_tools::detect_ai_agents_fast_from_rows(&rows, &cached_ports)
     } else {
         Vec::new()
     };
-    (parse_self_cost(&ps, std::process::id()), agents)
+    (parse_self_cost_rows(&rows, std::process::id()), agents)
 }
 
 pub(super) struct SwrCache<T> {
@@ -747,7 +748,12 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
     let need_ports = features.ports || features.agents || features.apps;
     let (native_mem, mut disk, ps_raw, listening_ports) = std::thread::scope(|s| {
         let disk_handle = s.spawn(sample_root_disk_metrics);
-        let ps_handle = s.spawn(|| crate::proc_info::shared_ps_snapshot().unwrap_or_default());
+        let ps_handle = s.spawn(|| {
+            crate::proc_info::fresh_shared_ps_snapshot()
+                .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
+                .or_else(crate::proc_info::shared_ps_snapshot)
+                .unwrap_or_default()
+        });
         let mem = native_sample_memory(memsize_bytes);
         let ports = if need_ports {
             ports::list_listening_ports_fast().unwrap_or_default()
@@ -770,7 +776,8 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         sample_memory(&vm, &swap)
     });
 
-    let self_cost = parse_self_cost(&ps_raw, std::process::id());
+    let ps_rows = parse_ps_rows(&ps_raw);
+    let self_cost = parse_self_cost_rows(&ps_rows, std::process::id());
     // In blocking CLI/MCP mode the SWR collectors run synchronously, so
     // fanning them out bounds the cold path by the slowest probe. In GUI mode
     // each SWR check returns immediately without blocking.
@@ -803,17 +810,20 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
             let procs_h = s.spawn(|| {
                 (
                     if features.agents {
-                        developer_tools::detect_ai_agents(&ps_raw, &listening_ports)
+                        developer_tools::detect_ai_agents_from_rows(&ps_rows, &listening_ports)
                     } else {
                         Vec::new()
                     },
                     if features.apps {
-                        developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports)
+                        developer_tools::detect_orphaned_dev_servers_from_rows(
+                            &ps_rows,
+                            &listening_ports,
+                        )
                     } else {
                         Vec::new()
                     },
                     if features.volume {
-                        audio::collect_audio_snapshot(&ps_raw)
+                        audio::collect_audio_snapshot_from_rows(&ps_rows)
                     } else {
                         AudioSnapshot::default()
                     },
@@ -883,17 +893,17 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         };
         let procs_res = (
             if features.agents {
-                developer_tools::detect_ai_agents(&ps_raw, &listening_ports)
+                developer_tools::detect_ai_agents_from_rows(&ps_rows, &listening_ports)
             } else {
                 Vec::new()
             },
             if features.apps {
-                developer_tools::detect_orphaned_dev_servers(&ps_raw, &listening_ports)
+                developer_tools::detect_orphaned_dev_servers_from_rows(&ps_rows, &listening_ports)
             } else {
                 Vec::new()
             },
             if features.volume {
-                audio::collect_audio_snapshot(&ps_raw)
+                audio::collect_audio_snapshot_from_rows(&ps_rows)
             } else {
                 AudioSnapshot::default()
             },
@@ -1127,8 +1137,8 @@ pub(super) fn split_token(input: &str) -> Option<(&str, &str)> {
     Some((&s[..idx], s[idx..].trim_start()))
 }
 
-fn parse_self_cost(ps_raw: &str, self_pid: u32) -> SelfCostMetrics {
-    for row in parse_ps_rows(ps_raw) {
+fn parse_self_cost_rows(rows: &[PsRow], self_pid: u32) -> SelfCostMetrics {
+    for row in rows {
         if row.pid == self_pid {
             return SelfCostMetrics {
                 cpu_percent: round1(row.pcpu),
@@ -1366,5 +1376,22 @@ Pages occupied by compressor:                 131072.
         assert!(mem.total_gb > 0.0);
         assert!(mem.used_gb > 0.0);
         assert!(mem.used_gb <= mem.total_gb);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn bench_uid_ps_native_vs_ps_cmd() {
+        let _ = crate::proc_info::user_ps_snapshot_native();
+        let t0 = Instant::now();
+        let native = crate::proc_info::user_ps_snapshot_native().expect("native uid ps");
+        let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let rows = parse_ps_rows(&native);
+        let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "UID ps native: lines={} ({native_ms:.2}ms), parse_ps_rows={parse_ms:.2}ms",
+            rows.len()
+        );
     }
 }
