@@ -1459,6 +1459,13 @@ pub fn read_quick_switch_state() -> QuickSwitchState {
 }
 
 fn read_quick_switch_state_uncached() -> QuickSwitchState {
+    if let Some(native) = crate::macos_bridge::read_quick_switch_state_native() {
+        return QuickSwitchState {
+            dark_mode: native.dark_mode,
+            show_hidden_files: native.show_hidden_files,
+            show_desktop_icons: native.show_desktop_icons,
+        };
+    }
     let dark_mode = cmd_stdout("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"])
         .map(|s| s.trim().eq_ignore_ascii_case("Dark"))
         .unwrap_or(false);
@@ -2528,5 +2535,31 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
         assert_eq!(summary.output_tokens_24h, 300);
         assert_eq!(summary.cache_read_tokens_24h, 64);
         assert!(summary.estimated_cost_usd_24h >= 0.04);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn native_quick_switch_matches_defaults_cli() {
+        let native = crate::macos_bridge::read_quick_switch_state_native()
+            .expect("native CFPreferences quick switch state");
+        let dark_mode = cmd_stdout("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"])
+            .map(|s| s.trim().eq_ignore_ascii_case("Dark"))
+            .unwrap_or(false);
+        let show_hidden_files = cmd_stdout(
+            "/usr/bin/defaults",
+            &["read", "com.apple.finder", "AppleShowAllFiles"],
+        )
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+        let show_desktop_icons = cmd_stdout(
+            "/usr/bin/defaults",
+            &["read", "com.apple.finder", "CreateDesktop"],
+        )
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+        assert_eq!(native.dark_mode, dark_mode);
+        assert_eq!(native.show_hidden_files, show_hidden_files);
+        assert_eq!(native.show_desktop_icons, show_desktop_icons);
     }
 }

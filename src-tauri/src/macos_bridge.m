@@ -1925,3 +1925,70 @@ int sp_list_tunnel_process_args_native(char *out, int max_bytes) {
     free(pids);
     return written;
 }
+
+typedef struct {
+    uint8_t dark_mode;
+    uint8_t show_hidden_files;
+    uint8_t show_desktop_icons;
+    uint8_t valid;
+} NativeQuickSwitchC;
+
+static int cf_pref_bool(CFPropertyListRef val, int default_val) {
+    if (!val) return default_val;
+    CFTypeID tid = CFGetTypeID(val);
+    if (tid == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)val) ? 1 : 0;
+    }
+    if (tid == CFNumberGetTypeID()) {
+        int n = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n)) {
+            return n != 0 ? 1 : 0;
+        }
+    }
+    if (tid == CFStringGetTypeID()) {
+        NSString *s = [(__bridge NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([s caseInsensitiveCompare:@"1"] == NSOrderedSame ||
+            [s caseInsensitiveCompare:@"true"] == NSOrderedSame ||
+            [s caseInsensitiveCompare:@"yes"] == NSOrderedSame) {
+            return 1;
+        }
+        if ([s caseInsensitiveCompare:@"0"] == NSOrderedSame ||
+            [s caseInsensitiveCompare:@"false"] == NSOrderedSame ||
+            [s caseInsensitiveCompare:@"no"] == NSOrderedSame) {
+            return 0;
+        }
+    }
+    return default_val;
+}
+
+int sp_read_quick_switch_state_native(NativeQuickSwitchC *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    @autoreleasepool {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        CFPropertyListRef style = CFPreferencesCopyAppValue(CFSTR("AppleInterfaceStyle"), kCFPreferencesAnyApplication);
+        if (style) {
+            if (CFGetTypeID(style) == CFStringGetTypeID()) {
+                NSString *s = [(__bridge NSString *)style stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([s caseInsensitiveCompare:@"Dark"] == NSOrderedSame) {
+                    out->dark_mode = 1;
+                }
+            }
+            CFRelease(style);
+        }
+
+        CFStringRef finderDomain = CFSTR("com.apple.finder");
+        CFPreferencesAppSynchronize(finderDomain);
+
+        CFPropertyListRef hidden = CFPreferencesCopyAppValue(CFSTR("AppleShowAllFiles"), finderDomain);
+        out->show_hidden_files = (uint8_t)cf_pref_bool(hidden, 0);
+        if (hidden) CFRelease(hidden);
+
+        CFPropertyListRef desktop = CFPreferencesCopyAppValue(CFSTR("CreateDesktop"), finderDomain);
+        out->show_desktop_icons = (uint8_t)cf_pref_bool(desktop, 1);
+        if (desktop) CFRelease(desktop);
+
+        out->valid = 1;
+        return 1;
+    }
+}

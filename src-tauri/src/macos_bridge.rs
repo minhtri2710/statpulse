@@ -94,6 +94,13 @@ pub struct NativeBluetoothDevice {
     pub rssi: Option<i32>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeQuickSwitchState {
+    pub dark_mode: bool,
+    pub show_hidden_files: bool,
+    pub show_desktop_icons: bool,
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::{AppleSiliconMetrics, NativeAudioDevice, NativeWifiReading};
@@ -219,6 +226,15 @@ mod native {
         }
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct NativeQuickSwitchC {
+        dark_mode: u8,
+        show_hidden_files: u8,
+        show_desktop_icons: u8,
+        valid: u8,
+    }
+
     extern "C" {
         fn sp_sample_apple_silicon_metrics(out: *mut AppleSiliconMetricsC) -> c_int;
         fn sp_read_thermal_pressure_level() -> c_int;
@@ -264,6 +280,7 @@ mod native {
             max_count: c_int,
         ) -> c_int;
         fn sp_list_tunnel_process_args_native(out: *mut c_char, max_bytes: c_int) -> c_int;
+        fn sp_read_quick_switch_state_native(out: *mut NativeQuickSwitchC) -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -603,6 +620,19 @@ mod native {
         let len = (written as usize).min(buf.len());
         Some(String::from_utf8_lossy(&buf[..len]).into_owned())
     }
+
+    pub fn read_quick_switch_state_native() -> Option<super::NativeQuickSwitchState> {
+        let mut raw = NativeQuickSwitchC::default();
+        if unsafe { sp_read_quick_switch_state_native(&mut raw) } == 1 && raw.valid != 0 {
+            Some(super::NativeQuickSwitchState {
+                dark_mode: raw.dark_mode != 0,
+                show_hidden_files: raw.show_hidden_files != 0,
+                show_desktop_icons: raw.show_desktop_icons != 0,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -704,6 +734,10 @@ mod native {
     pub fn list_tunnel_process_args_native() -> Option<String> {
         None
     }
+
+    pub fn read_quick_switch_state_native() -> Option<super::NativeQuickSwitchState> {
+        None
+    }
 }
 
 pub use native::{
@@ -712,7 +746,7 @@ pub use native::{
     list_audio_processes, list_bluetooth_devices_native, list_tunnel_process_args_native,
     list_uid_processes_native, post_user_notification, read_native_apfs_space,
     read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
-    rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
-    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
-    set_input_mute_native, set_native_audio_volume,
+    read_quick_switch_state_native, rebind_audio_taps_to_default_output, register_global_hotkey,
+    register_mic_mute_hotkey, sample_apple_silicon_metrics, set_app_audio_volume,
+    set_default_audio_device, set_input_mute_native, set_native_audio_volume,
 };
