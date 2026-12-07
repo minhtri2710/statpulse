@@ -1,5 +1,5 @@
 use crate::hardware_telemetry::contract::{Availability, ProcessReading};
-use crate::proc_info::{canonical_process_name, round1};
+use crate::proc_info::{canonical_process_name_str, round1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,9 +9,13 @@ const MAX_TOP_PROCESSES: usize = 24;
 
 type ProcessCacheEntry = Option<(Instant, Availability<Vec<ProcessReading>>)>;
 type RusagePrevMap = HashMap<u32, (Instant, u64, u64)>;
+#[cfg(any(test, target_os = "macos"))]
+type CpuPrevMap = HashMap<u32, (Instant, u64)>;
 
 static PROCESS_CACHE: OnceLock<Mutex<ProcessCacheEntry>> = OnceLock::new();
 static RUSAGE_PREV: OnceLock<Mutex<RusagePrevMap>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static CPU_PREV: OnceLock<Mutex<CpuPrevMap>> = OnceLock::new();
 
 pub struct ProcessAdapter;
 
@@ -26,7 +30,7 @@ impl ProcessAdapter {
             }
         }
 
-        let fresh = read_ps_top_processes();
+        let fresh = read_top_processes();
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((Instant::now(), fresh.clone()));
         }
@@ -47,12 +51,80 @@ impl ProcessAdapter {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn compute_cpu_percent_delta(
+    prev_map: &CpuPrevMap,
+    next_prev: &mut CpuPrevMap,
+    pid: u32,
+    total_cpu_ns: u64,
+    now: Instant,
+) -> f64 {
+    let pcpu = match prev_map.get(&pid) {
+        Some(&(prev_at, prev_ns)) => {
+            let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
+            if wall_ns > 0.0 && total_cpu_ns >= prev_ns {
+                ((total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+    next_prev.insert(pid, (now, total_cpu_ns));
+    pcpu
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_top_processes() -> Availability<Vec<ProcessReading>> {
+    let Some(samples) = crate::proc_info::list_uid_process_samples() else {
+        return Availability::Unavailable {
+            reason: "Failed to inspect processes with libproc".into(),
+        };
+    };
+
+    let now = Instant::now();
+    let prev_lock = CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_prev = HashMap::with_capacity(samples.len());
+
+    let grouped = collect_grouped_apps(samples.iter().map(|s| {
+        let pcpu =
+            compute_cpu_percent_delta(&prev_guard, &mut next_prev, s.pid, s.total_cpu_ns, now);
+        ProcessSample {
+            pid: s.pid,
+            is_paused: s.is_stopped,
+            pcpu,
+            rss_kb: s.rss_kb,
+            comm: &s.comm,
+        }
+    }));
+    *prev_guard = next_prev;
+    drop(prev_guard);
+
+    let mut readings = select_top_multi(&grouped, MAX_TOP_PROCESSES);
+    enrich_processes_with_rusage(&grouped, &mut readings);
+    Availability::Available { value: readings }
+}
+
+fn read_top_processes() -> Availability<Vec<ProcessReading>> {
+    #[cfg(target_os = "macos")]
+    {
+        read_native_top_processes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_ps_top_processes()
+    }
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 fn read_ps_top_processes() -> Availability<Vec<ProcessReading>> {
     match crate::proc_info::shared_ps_snapshot() {
         Some(raw) => {
             let norm = normalize_shared_ps(&raw);
-            let mut readings = aggregate_ps_output_multi(&norm, MAX_TOP_PROCESSES);
-            enrich_processes_with_rusage(&norm, &mut readings);
+            let grouped = collect_grouped_apps(norm.lines().filter_map(parse_ps_line));
+            let mut readings = select_top_multi(&grouped, MAX_TOP_PROCESSES);
+            enrich_processes_with_rusage(&grouped, &mut readings);
             Availability::Available { value: readings }
         }
         None => Availability::Unavailable {
@@ -63,6 +135,7 @@ fn read_ps_top_processes() -> Availability<Vec<ProcessReading>> {
 
 /// Rewrites the shared `pid ppid state etime pcpu rss comm` table into the
 /// `pid state pcpu rss comm` rows `aggregate_ps_output` consumes.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn normalize_shared_ps(raw: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(raw.len() / 2);
@@ -94,7 +167,15 @@ fn normalize_shared_ps(raw: &str) -> String {
     out
 }
 
-fn parse_ps_line(line: &str) -> Option<(u32, bool, f64, u64, &str)> {
+struct ProcessSample<'a> {
+    pid: u32,
+    is_paused: bool,
+    pcpu: f64,
+    rss_kb: u64,
+    comm: &'a str,
+}
+
+fn parse_ps_line(line: &str) -> Option<ProcessSample<'_>> {
     let s = line.trim();
     if s.is_empty() {
         return None;
@@ -122,7 +203,13 @@ fn parse_ps_line(line: &str) -> Option<(u32, bool, f64, u64, &str)> {
     if comm.is_empty() {
         return None;
     }
-    Some((pid, is_paused, pcpu, rss_kb, comm))
+    Some(ProcessSample {
+        pid,
+        is_paused,
+        pcpu,
+        rss_kb,
+        comm,
+    })
 }
 
 #[derive(Default)]
@@ -133,36 +220,47 @@ struct AppAccumulator {
     paused_count: u32,
     best_cpu_for_pid: f64,
     primary_pid: u32,
-    pids: Vec<u32>,
+    pids: Vec<(u32, f64, u64)>,
 }
 
-fn collect_grouped_apps(raw: &str) -> BTreeMap<String, AppAccumulator> {
+fn collect_grouped_apps<'a>(
+    samples: impl Iterator<Item = ProcessSample<'a>>,
+) -> BTreeMap<String, AppAccumulator> {
     let mut grouped: BTreeMap<String, AppAccumulator> = BTreeMap::new();
 
-    for line in raw.lines() {
-        let Some((pid, is_paused, pcpu, rss_kb, comm)) = parse_ps_line(line) else {
-            continue;
-        };
-        let name = canonical_process_name(comm);
+    for sample in samples {
+        let name = canonical_process_name_str(sample.comm);
         if name.is_empty() || name == "ps" {
             continue;
         }
-        let entry = grouped.entry(name).or_insert_with(|| AppAccumulator {
-            best_cpu_for_pid: -1.0,
-            ..Default::default()
-        });
-        entry.cpu_sum += pcpu;
-        entry.rss_kb_sum = entry.rss_kb_sum.saturating_add(rss_kb);
+        let entry = grouped
+            .entry(name.to_string())
+            .or_insert_with(|| AppAccumulator {
+                best_cpu_for_pid: -1.0,
+                ..Default::default()
+            });
+        entry.cpu_sum += sample.pcpu;
+        entry.rss_kb_sum = entry.rss_kb_sum.saturating_add(sample.rss_kb);
         entry.process_count = entry.process_count.saturating_add(1);
-        if is_paused {
+        if sample.is_paused {
             entry.paused_count = entry.paused_count.saturating_add(1);
         }
-        if pid > 0 {
-            entry.pids.push(pid);
-            if pcpu >= entry.best_cpu_for_pid {
-                entry.best_cpu_for_pid = pcpu;
-                entry.primary_pid = pid;
+        if sample.pid > 0 {
+            entry.pids.push((sample.pid, sample.pcpu, sample.rss_kb));
+            if sample.pcpu >= entry.best_cpu_for_pid {
+                entry.best_cpu_for_pid = sample.pcpu;
+                entry.primary_pid = sample.pid;
             }
+        }
+    }
+
+    for acc in grouped.values_mut() {
+        if acc.pids.len() > 12 {
+            acc.pids.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         }
     }
 
@@ -171,7 +269,7 @@ fn collect_grouped_apps(raw: &str) -> BTreeMap<String, AppAccumulator> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
-    let grouped = collect_grouped_apps(raw);
+    let grouped = collect_grouped_apps(raw.lines().filter_map(parse_ps_line));
 
     let mut readings: Vec<ProcessReading> = grouped
         .into_iter()
@@ -209,11 +307,12 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
 
 /// Keeps the deduplicated union of top CPU and top RAM consumers (so memory-heavy
 /// idle processes like Docker/Ollama/Chrome never disappear under MEM sorting).
-pub fn aggregate_ps_output_multi(raw: &str, max_items: usize) -> Vec<ProcessReading> {
-    let grouped = collect_grouped_apps(raw);
-
+fn select_top_multi(
+    grouped: &BTreeMap<String, AppAccumulator>,
+    max_items: usize,
+) -> Vec<ProcessReading> {
     let mut all: Vec<ProcessReading> = grouped
-        .into_iter()
+        .iter()
         .filter_map(|(name, acc)| {
             let cpu_percent = round1(acc.cpu_sum);
             let memory_mb = round1(acc.rss_kb_sum as f64 / 1024.0);
@@ -222,7 +321,7 @@ pub fn aggregate_ps_output_multi(raw: &str, max_items: usize) -> Vec<ProcessRead
                 return None;
             }
             Some(ProcessReading {
-                name,
+                name: name.clone(),
                 cpu_percent,
                 memory_mb,
                 process_count: acc.process_count,
@@ -280,6 +379,12 @@ pub fn aggregate_ps_output_multi(raw: &str, max_items: usize) -> Vec<ProcessRead
     picked
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn aggregate_ps_output_multi(raw: &str, max_items: usize) -> Vec<ProcessReading> {
+    let grouped = collect_grouped_apps(raw.lines().filter_map(parse_ps_line));
+    select_top_multi(&grouped, max_items)
+}
+
 pub(crate) fn compute_rusage_deltas(
     prev_map: &mut RusagePrevMap,
     samples: &[(u32, u64, u64)],
@@ -302,17 +407,19 @@ pub(crate) fn compute_rusage_deltas(
     out
 }
 
-fn enrich_processes_with_rusage(norm_ps: &str, readings: &mut [ProcessReading]) {
+fn enrich_processes_with_rusage(
+    grouped: &BTreeMap<String, AppAccumulator>,
+    readings: &mut [ProcessReading],
+) {
     if readings.is_empty() {
         return;
     }
-    let grouped = collect_grouped_apps(norm_ps);
     let mut rusage_samples: Vec<(u32, u64, u64)> = Vec::new();
     let mut rusage_by_pid: HashMap<u32, crate::macos_bridge::NativeProcRusage> = HashMap::new();
 
     for reading in readings.iter() {
         if let Some(acc) = grouped.get(&reading.name) {
-            for &pid in acc.pids.iter().take(12) {
+            for &(pid, _, _) in acc.pids.iter().take(12) {
                 if let Some(ru) = crate::macos_bridge::read_proc_rusage(pid) {
                     rusage_samples.push((
                         pid,
@@ -341,7 +448,7 @@ fn enrich_processes_with_rusage(norm_ps: &str, readings: &mut [ProcessReading]) 
         let mut has_energy = false;
         let mut disk_sum = 0.0_f64;
 
-        for &pid in acc.pids.iter().take(12) {
+        for &(pid, _, _) in acc.pids.iter().take(12) {
             if let Some(ru) = rusage_by_pid.get(&pid) {
                 if ru.phys_footprint_bytes > 0 {
                     footprint_bytes = footprint_bytes.saturating_add(ru.phys_footprint_bytes);
@@ -372,6 +479,7 @@ fn enrich_processes_with_rusage(norm_ps: &str, readings: &mut [ProcessReading]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc_info::canonical_process_name;
 
     #[test]
     fn canonical_name_rolls_up_app_bundles_and_strips_paths() {
@@ -482,5 +590,63 @@ mod tests {
         let (mw, disk) = deltas.get(&999).copied().unwrap();
         assert_eq!(mw, Some(1000.0)); // 2000 mJ over 2s = 1000 mW
         assert_eq!(disk, 10240.0); // 20480 bytes over 2s = 10240 B/s
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn computes_cpu_percent_deltas_and_handles_counter_reset() {
+        let mut prev = CpuPrevMap::new();
+        let mut next = CpuPrevMap::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            compute_cpu_percent_delta(&prev, &mut next, 42, 1_000_000_000, t0),
+            0.0
+        );
+        prev = next;
+        let mut next2 = CpuPrevMap::new();
+        let t1 = t0 + Duration::from_secs(2);
+        let pct = compute_cpu_percent_delta(&prev, &mut next2, 42, 2_000_000_000, t1);
+        assert!((pct - 50.0).abs() < 0.001, "expected ~50%, got {pct}");
+        // Counter rollback / PID reuse with lower CPU ns must clamp to 0.0.
+        assert_eq!(
+            compute_cpu_percent_delta(&prev, &mut next2, 42, 500_000_000, t1),
+            0.0
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_process_sampler_returns_available_readings() {
+        match read_native_top_processes() {
+            Availability::Available { value } => {
+                assert!(!value.is_empty(), "expected non-empty process list");
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "live host process timing diagnostic"]
+    fn live_host_native_processes_timing() {
+        let mut native_ms = Vec::new();
+        for _ in 0..10 {
+            let t = Instant::now();
+            let _ = read_native_top_processes();
+            native_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut ps_ms = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let _ = read_ps_top_processes();
+            ps_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        native_ms.sort_by(f64::total_cmp);
+        ps_ms.sort_by(f64::total_cmp);
+        println!(
+            "native_procs p50={:.2}ms (n=10) vs ps p50={:.2}ms (n=5)",
+            native_ms[native_ms.len() / 2],
+            ps_ms[ps_ms.len() / 2]
+        );
     }
 }

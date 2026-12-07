@@ -137,17 +137,21 @@ pub(crate) fn http_get_localhost(
     }
 }
 
-pub(crate) fn canonical_process_name(comm: &str) -> String {
+pub(crate) fn canonical_process_name_str(comm: &str) -> &str {
     let trimmed = comm.trim();
     if let Some(app_idx) = trimmed.find(".app/") {
         let app_prefix = &trimmed[..app_idx];
         let app_name = app_prefix.rsplit('/').next().unwrap_or(app_prefix);
         if !app_name.is_empty() {
-            return app_name.to_string();
+            return app_name;
         }
     }
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    base.strip_prefix('-').unwrap_or(base).to_string()
+    base.strip_prefix('-').unwrap_or(base)
+}
+
+pub(crate) fn canonical_process_name(comm: &str) -> String {
+    canonical_process_name_str(comm).to_string()
 }
 
 pub(crate) fn classify_coding_agent(comm: &str) -> Option<&'static str> {
@@ -232,10 +236,31 @@ fn cstr_from_bytes(bytes: &[u8]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 const PROC_ALL_PIDS: u32 = 1;
+#[cfg(target_os = "macos")]
+const PROC_UID_ONLY: u32 = 4;
+#[cfg(target_os = "macos")]
+const SSTOP_STATUS: u32 = 4;
 
 #[cfg(target_os = "macos")]
-pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
-    let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+static MACH_TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn mach_timebase() -> (u64, u64) {
+    *MACH_TIMEBASE.get_or_init(|| {
+        let mut tb = libc::mach_timebase_info { numer: 1, denom: 1 };
+        let rc = unsafe { libc::mach_timebase_info(&raw mut tb) };
+        if rc == 0 && tb.denom != 0 {
+            (u64::from(tb.numer), u64::from(tb.denom))
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn list_pids_by(flavor: u32, typeinfo: u32) -> Option<Vec<libc::pid_t>> {
+    let needed = unsafe { libc::proc_listpids(flavor, typeinfo, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return None;
     }
@@ -245,8 +270,8 @@ pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
         let cap_bytes = cap.saturating_mul(std::mem::size_of::<libc::pid_t>());
         let actual = unsafe {
             libc::proc_listpids(
-                PROC_ALL_PIDS,
-                0,
+                flavor,
+                typeinfo,
                 pids.as_mut_ptr().cast(),
                 cap_bytes as libc::c_int,
             )
@@ -264,6 +289,84 @@ pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
         cap = cap.saturating_mul(2);
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
+    list_pids_by(PROC_ALL_PIDS, 0)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct NativeUidProcessSample {
+    pub pid: u32,
+    pub is_stopped: bool,
+    pub total_cpu_ns: u64,
+    pub rss_kb: u64,
+    pub comm: String,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> {
+    let uid = unsafe { libc::getuid() };
+    let pids = list_pids_by(PROC_UID_ONLY, uid)?;
+    let (numer, denom) = mach_timebase();
+    let expected = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    let mut path_buf = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let mut out = Vec::with_capacity(pids.len());
+
+    for pid in pids {
+        let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKALLINFO,
+                0,
+                (&raw mut info).cast(),
+                expected,
+            )
+        };
+        if got != expected {
+            continue;
+        }
+        let raw_ticks = info
+            .ptinfo
+            .pti_total_user
+            .saturating_add(info.ptinfo.pti_total_system);
+        let total_cpu_ns = (raw_ticks / denom)
+            .saturating_mul(numer)
+            .saturating_add(((raw_ticks % denom).saturating_mul(numer)) / denom);
+
+        let plen =
+            unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+        let comm = if plen > 0 {
+            let end = (plen as usize).min(path_buf.len());
+            cstr_from_bytes(&path_buf[..end])
+        } else {
+            None
+        }
+        .or_else(|| {
+            let raw_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    info.pbsd.pbi_comm.as_ptr().cast::<u8>(),
+                    info.pbsd.pbi_comm.len(),
+                )
+            };
+            cstr_from_bytes(raw_bytes)
+        });
+        let Some(comm) = comm else {
+            continue;
+        };
+
+        out.push(NativeUidProcessSample {
+            pid: pid as u32,
+            is_stopped: info.pbsd.pbi_status == SSTOP_STATUS,
+            total_cpu_ns,
+            rss_kb: info.ptinfo.pti_resident_size / 1024,
+            comm,
+        });
+    }
+
+    Some(out)
 }
 
 #[cfg(target_os = "macos")]
