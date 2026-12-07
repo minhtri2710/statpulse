@@ -2064,11 +2064,11 @@ pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
     parse_agent_jsonl_usage_line_with_cost(line).map(|(usage, _)| usage)
 }
 
-fn collect_recent_jsonl_files(
+fn collect_recent_jsonl_files_with_len(
     root: &Path,
     depth: u8,
     cutoff_ms: u64,
-    out: &mut Vec<(u64, PathBuf)>,
+    out: &mut Vec<(u64, u64, PathBuf)>,
 ) {
     if depth == 0 {
         return;
@@ -2077,9 +2077,12 @@ fn collect_recent_jsonl_files(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_dir() {
-            collect_recent_jsonl_files(&p, depth - 1, cutoff_ms, out);
+        if ft.is_dir() {
+            collect_recent_jsonl_files_with_len(&p, depth - 1, cutoff_ms, out);
         } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             if p.file_name().and_then(|s| s.to_str()) == Some("transcript_full.jsonl") {
                 continue;
@@ -2091,7 +2094,7 @@ fn collect_recent_jsonl_files(
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     if mtime_ms >= cutoff_ms {
-                        out.push((mtime_ms, p));
+                        out.push((mtime_ms, meta.len(), p));
                     }
                 }
             }
@@ -2099,10 +2102,22 @@ fn collect_recent_jsonl_files(
     }
 }
 
-fn collect_antigravity_transcripts(
-    brain_root: &Path,
+#[cfg(test)]
+fn collect_recent_jsonl_files(
+    root: &Path,
+    depth: u8,
     cutoff_ms: u64,
     out: &mut Vec<(u64, PathBuf)>,
+) {
+    let mut with_len = Vec::new();
+    collect_recent_jsonl_files_with_len(root, depth, cutoff_ms, &mut with_len);
+    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
+}
+
+fn collect_antigravity_transcripts_with_len(
+    brain_root: &Path,
+    cutoff_ms: u64,
+    out: &mut Vec<(u64, u64, PathBuf)>,
 ) {
     let Ok(entries) = std::fs::read_dir(brain_root) else {
         return;
@@ -2124,10 +2139,21 @@ fn collect_antigravity_transcripts(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             if mtime_ms >= cutoff_ms {
-                out.push((mtime_ms, transcript));
+                out.push((mtime_ms, meta.len(), transcript));
             }
         }
     }
+}
+
+#[cfg(test)]
+fn collect_antigravity_transcripts(
+    brain_root: &Path,
+    cutoff_ms: u64,
+    out: &mut Vec<(u64, PathBuf)>,
+) {
+    let mut with_len = Vec::new();
+    collect_antigravity_transcripts_with_len(brain_root, cutoff_ms, &mut with_len);
+    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
 }
 
 #[derive(Clone)]
@@ -2226,9 +2252,9 @@ fn extract_project_label(path: &Path) -> String {
     }
 }
 
-fn aggregate_ai_token_usage(
+fn aggregate_ai_token_usage_with_lens(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>,
-    files: &[(u64, PathBuf)],
+    files: &[(u64, u64, PathBuf)],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
     let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
@@ -2236,7 +2262,7 @@ fn aggregate_ai_token_usage(
     let cutoff_5h = now_ms.saturating_sub(5 * 3_600 * 1_000);
     let cutoff_1h = now_ms.saturating_sub(3_600 * 1_000);
 
-    let active_sessions_24h = files.iter().filter(|(mt, _)| *mt >= cutoff_24h).count() as u32;
+    let active_sessions_24h = files.iter().filter(|(mt, _, _)| *mt >= cutoff_24h).count() as u32;
     let mut summary = AiTokenUsageSummary {
         active_sessions_24h,
         ..Default::default()
@@ -2245,96 +2271,109 @@ fn aggregate_ai_token_usage(
     let mut cost_24h = 0.0_f64;
     let mut cost_7d = 0.0_f64;
     let mut latest_model_ts = 0_u64;
+    let mut latest_model: Option<String> = None;
     let mut earliest_5h_ts: Option<u64> = None;
     let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
     let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
 
-    let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, p)| p).collect();
-    if let Ok(mut guard) = cache.lock() {
+    let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, _, p)| p).collect();
+    let misses: Vec<(u64, &PathBuf)> = if let Ok(mut guard) = cache.lock() {
         guard.retain(|path, _| active_paths.contains(path));
-    }
+        files
+            .iter()
+            .filter(|(mtime_ms, len_now, path)| {
+                !guard
+                    .get(path)
+                    .is_some_and(|entry| entry.mtime_ms == *mtime_ms && entry.len == *len_now)
+            })
+            .map(|(mtime_ms, _, path)| (*mtime_ms, path))
+            .collect()
+    } else {
+        files.iter().map(|(mt, _, p)| (*mt, p)).collect()
+    };
 
-    for (mtime_ms, path) in files {
-        let len_now = match std::fs::metadata(path) {
-            Ok(meta) => meta.len(),
-            Err(_) => continue,
-        };
-        let cached = cache.lock().ok().and_then(|guard| {
-            guard
-                .get(path)
-                .filter(|entry| entry.mtime_ms == *mtime_ms && entry.len == len_now)
-                .map(|entry| entry.lines.clone())
-        });
-        let lines = match cached {
-            Some(lines) => lines,
-            None => {
-                let Some((actual_len, parsed_lines)) = parse_jsonl_file_usage(path, *mtime_ms)
-                else {
-                    continue;
-                };
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(
-                        path.clone(),
-                        CachedJsonlFileUsage {
-                            mtime_ms: *mtime_ms,
-                            len: actual_len,
-                            lines: parsed_lines.clone(),
-                        },
-                    );
-                }
-                parsed_lines
-            }
-        };
+    let parsed_misses: Vec<(PathBuf, CachedJsonlFileUsage)> = misses
+        .into_iter()
+        .filter_map(|(mtime_ms, path)| {
+            let (actual_len, lines) = parse_jsonl_file_usage(path, mtime_ms)?;
+            Some((
+                path.clone(),
+                CachedJsonlFileUsage {
+                    mtime_ms,
+                    len: actual_len,
+                    lines,
+                },
+            ))
+        })
+        .collect();
 
-        let project_label = extract_project_label(path);
+    if let Ok(mut guard) = cache.lock() {
+        for (path, entry) in parsed_misses {
+            guard.insert(path, entry);
+        }
 
-        for entry in lines {
-            if entry.ts_ms < cutoff_7d {
+        for (_, _, path) in files {
+            let Some(cached_file) = guard.get(path) else {
                 continue;
-            }
-            let total = entry
-                .inp
-                .saturating_add(entry.out)
-                .saturating_add(entry.cache_read)
-                .saturating_add(entry.cache_write);
-            summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
-            cost_7d += entry.line_cost;
+            };
+            let project_label = extract_project_label(path);
 
-            if entry.ts_ms >= cutoff_24h {
-                summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
-                summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
-                summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
-                summary.cache_read_tokens_24h = summary
-                    .cache_read_tokens_24h
-                    .saturating_add(entry.cache_read);
-                summary.cache_write_tokens_24h = summary
-                    .cache_write_tokens_24h
+            for entry in &cached_file.lines {
+                if entry.ts_ms < cutoff_7d {
+                    continue;
+                }
+                let total = entry
+                    .inp
+                    .saturating_add(entry.out)
+                    .saturating_add(entry.cache_read)
                     .saturating_add(entry.cache_write);
-                cost_24h += entry.line_cost;
+                summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
+                cost_7d += entry.line_cost;
 
-                let model_key = entry.model.clone().unwrap_or_else(|| "unknown".to_string());
-                let m_slot = model_map.entry(model_key).or_insert((0, 0.0));
-                m_slot.0 = m_slot.0.saturating_add(total);
-                m_slot.1 += entry.line_cost;
+                if entry.ts_ms >= cutoff_24h {
+                    summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
+                    summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
+                    summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
+                    summary.cache_read_tokens_24h = summary
+                        .cache_read_tokens_24h
+                        .saturating_add(entry.cache_read);
+                    summary.cache_write_tokens_24h = summary
+                        .cache_write_tokens_24h
+                        .saturating_add(entry.cache_write);
+                    cost_24h += entry.line_cost;
 
-                let p_slot = project_map.entry(project_label.clone()).or_insert((0, 0.0));
-                p_slot.0 = p_slot.0.saturating_add(total);
-                p_slot.1 += entry.line_cost;
-            }
-            if entry.ts_ms >= cutoff_5h {
-                summary.window_5h_tokens = summary.window_5h_tokens.saturating_add(total);
-                earliest_5h_ts = Some(earliest_5h_ts.map_or(entry.ts_ms, |e| e.min(entry.ts_ms)));
-            }
-            if entry.ts_ms >= cutoff_1h {
-                summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
-                cost_1h += entry.line_cost;
-            }
-            if entry.ts_ms >= latest_model_ts && entry.model.is_some() {
-                latest_model_ts = entry.ts_ms;
-                summary.latest_model = entry.model.clone();
+                    let model_key = entry.model.as_deref().unwrap_or("unknown");
+                    if let Some(m_slot) = model_map.get_mut(model_key) {
+                        m_slot.0 = m_slot.0.saturating_add(total);
+                        m_slot.1 += entry.line_cost;
+                    } else {
+                        model_map.insert(model_key.to_string(), (total, entry.line_cost));
+                    }
+
+                    if let Some(p_slot) = project_map.get_mut(project_label.as_str()) {
+                        p_slot.0 = p_slot.0.saturating_add(total);
+                        p_slot.1 += entry.line_cost;
+                    } else {
+                        project_map.insert(project_label.clone(), (total, entry.line_cost));
+                    }
+                }
+                if entry.ts_ms >= cutoff_5h {
+                    summary.window_5h_tokens = summary.window_5h_tokens.saturating_add(total);
+                    earliest_5h_ts =
+                        Some(earliest_5h_ts.map_or(entry.ts_ms, |e| e.min(entry.ts_ms)));
+                }
+                if entry.ts_ms >= cutoff_1h {
+                    summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
+                    cost_1h += entry.line_cost;
+                }
+                if entry.ts_ms >= latest_model_ts && entry.model.is_some() {
+                    latest_model_ts = entry.ts_ms;
+                    latest_model = entry.model.clone();
+                }
             }
         }
     }
+    summary.latest_model = latest_model;
 
     summary.estimated_cost_usd_1h = round2(cost_1h);
     summary.estimated_cost_usd_24h = round2(cost_24h);
@@ -2370,6 +2409,22 @@ fn aggregate_ai_token_usage(
     summary
 }
 
+#[cfg(test)]
+fn aggregate_ai_token_usage(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>,
+    files: &[(u64, PathBuf)],
+    now_ms: u64,
+) -> AiTokenUsageSummary {
+    let with_lens: Vec<(u64, u64, PathBuf)> = files
+        .iter()
+        .filter_map(|(mt, path)| {
+            let len = std::fs::metadata(path).ok()?.len();
+            Some((*mt, len, path.clone()))
+        })
+        .collect();
+    aggregate_ai_token_usage_with_lens(cache, &with_lens, now_ms)
+}
+
 fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return AiTokenUsageSummary::default();
@@ -2378,10 +2433,10 @@ fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
     let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
 
     let mut files = Vec::new();
-    collect_recent_jsonl_files(&home.join(".claude/projects"), 3, cutoff_7d, &mut files);
-    collect_recent_jsonl_files(&home.join(".codex/sessions"), 5, cutoff_7d, &mut files);
-    collect_recent_jsonl_files(&home.join(".pi/agent/sessions"), 3, cutoff_7d, &mut files);
-    collect_antigravity_transcripts(
+    collect_recent_jsonl_files_with_len(&home.join(".claude/projects"), 3, cutoff_7d, &mut files);
+    collect_recent_jsonl_files_with_len(&home.join(".codex/sessions"), 5, cutoff_7d, &mut files);
+    collect_recent_jsonl_files_with_len(&home.join(".pi/agent/sessions"), 3, cutoff_7d, &mut files);
+    collect_antigravity_transcripts_with_len(
         &home.join(".gemini/antigravity-cli/brain"),
         cutoff_7d,
         &mut files,
@@ -2389,7 +2444,7 @@ fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.truncate(96);
 
-    aggregate_ai_token_usage(ai_file_usage_cache(), &files, now_ms)
+    aggregate_ai_token_usage_with_lens(ai_file_usage_cache(), &files, now_ms)
 }
 
 pub(super) fn collect_ai_token_usage() -> AiTokenUsageSummary {
