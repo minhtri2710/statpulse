@@ -219,9 +219,180 @@ pub(crate) fn is_dev_server_binary(comm: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn cstr_from_bytes(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let s = std::str::from_utf8(&bytes[..end]).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+const PROC_ALL_PIDS: u32 = 1;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
+    let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut cap = (needed as usize / std::mem::size_of::<libc::pid_t>()).saturating_add(64);
+    for _ in 0..3 {
+        let mut pids = vec![0 as libc::pid_t; cap];
+        let cap_bytes = cap.saturating_mul(std::mem::size_of::<libc::pid_t>());
+        let actual = unsafe {
+            libc::proc_listpids(
+                PROC_ALL_PIDS,
+                0,
+                pids.as_mut_ptr().cast(),
+                cap_bytes as libc::c_int,
+            )
+        };
+        if actual <= 0 {
+            return None;
+        }
+        let actual_usize = actual as usize;
+        if actual_usize < cap_bytes || cap >= 65_536 {
+            let count = actual_usize / std::mem::size_of::<libc::pid_t>();
+            pids.truncate(count);
+            pids.retain(|&p| p > 0);
+            return Some(pids);
+        }
+        cap = cap.saturating_mul(2);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_cwd(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            expected,
+        )
+    };
+    if got != expected {
+        return None;
+    }
+    let raw_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&info.pvi_cdir.vip_path),
+        )
+    };
+    cstr_from_bytes(raw_bytes).filter(|p| p != "/")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let end = (len as usize).min(buf.len());
+    cstr_from_bytes(&buf[..end])
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_short_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = [0_u8; 64];
+    let len = unsafe {
+        libc::proc_name(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if len > 0 {
+        let end = (len as usize).min(buf.len());
+        if let Some(name) = cstr_from_bytes(&buf[..end]) {
+            return Some(name);
+        }
+    }
+    let mut short: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut short).cast(),
+            expected,
+        )
+    };
+    if got == expected {
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(short.pbsi_comm.as_ptr().cast::<u8>(), short.pbsi_comm.len())
+        };
+        if let Some(name) = cstr_from_bytes(raw_bytes) {
+            return Some(name);
+        }
+    }
+    pid_path(pid).and_then(|p| {
+        Path::new(&p)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_ppid_and_comm(pid: u32) -> Option<(u32, String)> {
+    if pid == 0 {
+        return None;
+    }
+    let mut short: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut short).cast(),
+            expected,
+        )
+    };
+    if got != expected {
+        return None;
+    }
+    let comm = pid_path(pid).or_else(|| {
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(short.pbsi_comm.as_ptr().cast::<u8>(), short.pbsi_comm.len())
+        };
+        cstr_from_bytes(raw_bytes)
+    })?;
+    Some((short.pbsi_ppid, comm))
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::user_ps_snapshot_native;
+    use super::{
+        list_all_pids, pid_cwd, pid_ppid_and_comm, pid_short_name, user_ps_snapshot_native,
+    };
 
     #[test]
     fn user_ps_snapshot_native_includes_current_process() {
@@ -237,5 +408,29 @@ mod tests {
         assert!(parts[3].contains(':'));
         assert!(parts[4].parse::<f64>().is_ok());
         assert!(parts[5].parse::<u64>().is_ok());
+    }
+
+    #[test]
+    fn libproc_helpers_inspect_current_process() {
+        let self_pid = std::process::id();
+        let pids = list_all_pids().expect("list_all_pids");
+        assert!(pids.contains(&(self_pid as libc::pid_t)));
+
+        let expected_cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let actual_cwd = pid_cwd(self_pid).and_then(|p| {
+            std::path::Path::new(&p)
+                .canonicalize()
+                .ok()
+                .map(|c| c.to_string_lossy().into_owned())
+        });
+        assert_eq!(actual_cwd, expected_cwd);
+
+        assert!(pid_short_name(self_pid).is_some());
+        let (ppid, comm) = pid_ppid_and_comm(self_pid).expect("pid_ppid_and_comm");
+        assert!(ppid > 0);
+        assert!(!comm.is_empty());
     }
 }

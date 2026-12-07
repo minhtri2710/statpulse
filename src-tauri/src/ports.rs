@@ -88,6 +88,205 @@ fn spawn_lsof_listening_ports() -> Result<Vec<ListeningPort>, String> {
     Ok(parse_lsof_listening_ports(&stdout))
 }
 
+#[cfg(target_os = "macos")]
+mod native_ports {
+    use super::{insert_listening_port, sort_listening_ports, ListeningPort};
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_TCP: libc::c_int = 2;
+    const TSI_S_LISTEN: libc::c_int = 1;
+    const INI_IPV4: u8 = 0x1;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct InSockInfo {
+        pub insi_fport: libc::c_int,
+        pub insi_lport: libc::c_int,
+        pub insi_gencnt: u64,
+        pub insi_flags: u32,
+        pub insi_flow: u32,
+        pub insi_vflag: u8,
+        pub insi_ip_ttl: u8,
+        pub _pad0: u16,
+        pub rfu_1: u32,
+        pub insi_faddr: [u8; 16],
+        pub insi_laddr: [u8; 16],
+        pub _tail: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct TcpSockInfo {
+        pub tcpsi_ini: InSockInfo,
+        pub tcpsi_state: libc::c_int,
+        pub tcpsi_timer: [libc::c_int; 4],
+        pub tcpsi_mss: libc::c_int,
+        pub tcpsi_flags: u32,
+        pub rfu_1: u32,
+        pub tcpsi_tp: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct SocketInfo {
+        pub _head: [u8; 160],
+        pub soi_family: libc::c_int,
+        pub _mid: [u8; 68],
+        pub soi_kind: libc::c_int,
+        pub rfu_1: u32,
+        pub pri_tcp: TcpSockInfo,
+        // `soi_proto` is a union whose largest member (`un_sockinfo`) is 528 bytes;
+        // `socket_info` is 768 bytes total (`240 + 528`).
+        pub _proto_tail: [u8; 528 - std::mem::size_of::<TcpSockInfo>()],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct SocketFdInfo {
+        pub _pfi: [u8; 24],
+        pub psi: SocketInfo,
+    }
+
+    pub(super) fn format_socket_bind_address(
+        family: libc::c_int,
+        vflag: u8,
+        laddr: [u8; 16],
+    ) -> Option<(String, bool)> {
+        if family == libc::AF_INET {
+            let ip4 = Ipv4Addr::new(laddr[12], laddr[13], laddr[14], laddr[15]);
+            if ip4.is_unspecified() {
+                Some(("*".to_string(), true))
+            } else {
+                Some((ip4.to_string(), false))
+            }
+        } else if family == libc::AF_INET6 {
+            let ip6 = Ipv6Addr::from(laddr);
+            if ip6.is_unspecified() {
+                let addr = if (vflag & INI_IPV4) != 0 { "*" } else { "[::]" };
+                Some((addr.to_string(), true))
+            } else if let Some(ip4) = ip6.to_ipv4_mapped() {
+                if ip4.is_unspecified() {
+                    Some(("*".to_string(), true))
+                } else {
+                    Some((ip4.to_string(), false))
+                }
+            } else {
+                Some((format!("[{ip6}]"), false))
+            }
+        } else {
+            None
+        }
+    }
+
+    fn list_pid_fds(pid: libc::pid_t, buf: &mut Vec<libc::proc_fdinfo>) -> usize {
+        if buf.len() < 512 {
+            buf.resize(512, unsafe { std::mem::zeroed() });
+        }
+        loop {
+            let cap_bytes = buf
+                .len()
+                .saturating_mul(std::mem::size_of::<libc::proc_fdinfo>());
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    cap_bytes as libc::c_int,
+                )
+            };
+            if got <= 0 {
+                return 0;
+            }
+            let got_usize = got as usize;
+            if got_usize < cap_bytes || buf.len() >= 65_536 {
+                return got_usize / std::mem::size_of::<libc::proc_fdinfo>();
+            }
+            let new_len = buf.len().saturating_mul(2);
+            buf.resize(new_len, unsafe { std::mem::zeroed() });
+        }
+    }
+
+    pub(super) fn list_listening_ports_native() -> Option<Vec<ListeningPort>> {
+        let pids = crate::proc_info::list_all_pids()?;
+        let mut ports: BTreeMap<(u16, u32), ListeningPort> = BTreeMap::new();
+        let mut fd_buf: Vec<libc::proc_fdinfo> = Vec::with_capacity(512);
+        let sfi_size = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
+
+        for pid in pids {
+            if pid <= 0 {
+                continue;
+            }
+            let nfds = list_pid_fds(pid, &mut fd_buf);
+            if nfds == 0 {
+                continue;
+            }
+            let mut proc_name: Option<String> = None;
+
+            for fd in &fd_buf[..nfds] {
+                if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let mut sfi: SocketFdInfo = unsafe { std::mem::zeroed() };
+                let got = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        fd.proc_fd,
+                        PROC_PIDFDSOCKETINFO,
+                        (&raw mut sfi).cast(),
+                        sfi_size,
+                    )
+                };
+                if got != sfi_size || sfi.psi.soi_kind != SOCKINFO_TCP {
+                    continue;
+                }
+                let tcp = sfi.psi.pri_tcp;
+                if tcp.tcpsi_state != TSI_S_LISTEN {
+                    continue;
+                }
+                let port = u16::from_be((tcp.tcpsi_ini.insi_lport & 0xffff) as u16);
+                if port == 0 {
+                    continue;
+                }
+                let Some((bind_address, is_exposed)) = format_socket_bind_address(
+                    sfi.psi.soi_family,
+                    tcp.tcpsi_ini.insi_vflag,
+                    tcp.tcpsi_ini.insi_laddr,
+                ) else {
+                    continue;
+                };
+                let name = proc_name.get_or_insert_with(|| {
+                    crate::proc_info::pid_short_name(pid as u32)
+                        .unwrap_or_else(|| format!("pid-{pid}"))
+                });
+                insert_listening_port(
+                    &mut ports,
+                    port,
+                    pid as u32,
+                    name.clone(),
+                    bind_address,
+                    is_exposed,
+                );
+            }
+        }
+
+        Some(sort_listening_ports(ports))
+    }
+}
+
+fn collect_raw_listening_ports() -> Result<Vec<ListeningPort>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(native) = native_ports::list_listening_ports_native() {
+            return Ok(native);
+        }
+    }
+    spawn_lsof_listening_ports()
+}
+
 fn apply_container_attribution(
     list: &mut [ListeningPort],
     containers: &[crate::system_extras::ContainerItem],
@@ -110,7 +309,7 @@ fn list_raw_listening_ports_cached() -> Result<Vec<ListeningPort>, String> {
             return Ok(cached.clone());
         }
     }
-    let list = spawn_lsof_listening_ports()?;
+    let list = collect_raw_listening_ports()?;
     *guard = Some((Instant::now(), list.clone()));
     Ok(list)
 }
@@ -209,17 +408,25 @@ pub fn resolve_pid_cwds(pids: &[u32]) -> HashMap<u32, Option<String>> {
         }
     }
     if !missing.is_empty() {
-        let pid_arg = missing
+        #[cfg(target_os = "macos")]
+        let parsed: HashMap<u32, String> = missing
             .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let parsed = Command::new("/usr/sbin/lsof")
-            .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_arg])
-            .output()
-            .ok()
-            .map(|o| parse_lsof_cwd_output(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
+            .filter_map(|&pid| crate::proc_info::pid_cwd(pid).map(|cwd| (pid, cwd)))
+            .collect();
+        #[cfg(not(target_os = "macos"))]
+        let parsed = {
+            let pid_arg = missing
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            Command::new("/usr/sbin/lsof")
+                .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_arg])
+                .output()
+                .ok()
+                .map(|o| parse_lsof_cwd_output(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default()
+        };
         if let Ok(mut guard) = cache.lock() {
             for pid in missing {
                 guard.insert(pid, parsed.get(&pid).cloned());
@@ -266,31 +473,63 @@ pub fn enrich_listening_ports(list: &mut [ListeningPort]) {
     missing_pids.dedup();
 
     if !missing_pids.is_empty() {
-        let pid_arg = missing_pids
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+        #[cfg(target_os = "macos")]
+        let (cwd_map, ppid_map) = {
+            let mut cwds = HashMap::with_capacity(missing_pids.len());
+            let mut ppids = HashMap::with_capacity(missing_pids.len() * 4);
+            for &pid in &missing_pids {
+                if let Some(cwd) = crate::proc_info::pid_cwd(pid) {
+                    cwds.insert(pid, cwd);
+                }
+                let mut curr = pid;
+                for _ in 0..10 {
+                    if let Some(&(ppid, _)) = ppids.get(&curr) {
+                        if ppid <= 1 || ppid == curr {
+                            break;
+                        }
+                        curr = ppid;
+                        continue;
+                    }
+                    let Some((ppid, comm)) = crate::proc_info::pid_ppid_and_comm(curr) else {
+                        break;
+                    };
+                    ppids.insert(curr, (ppid, comm));
+                    if ppid <= 1 || ppid == curr {
+                        break;
+                    }
+                    curr = ppid;
+                }
+            }
+            (cwds, ppids)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (cwd_map, ppid_map) = {
+            let pid_arg = missing_pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
 
-        let (cwd_map, ppid_map) = std::thread::scope(|s| {
-            let cwd_handle = s.spawn(|| {
-                Command::new("/usr/sbin/lsof")
-                    .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_arg])
-                    .output()
-                    .ok()
-                    .map(|o| parse_lsof_cwd_output(&String::from_utf8_lossy(&o.stdout)))
-                    .unwrap_or_default()
-            });
-            let ps_handle = s.spawn(|| {
-                crate::proc_info::shared_ps_snapshot()
-                    .map(|raw| parse_shared_ps_parent_map(&raw))
-                    .unwrap_or_default()
-            });
-            (
-                cwd_handle.join().unwrap_or_default(),
-                ps_handle.join().unwrap_or_default(),
-            )
-        });
+            std::thread::scope(|s| {
+                let cwd_handle = s.spawn(|| {
+                    Command::new("/usr/sbin/lsof")
+                        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_arg])
+                        .output()
+                        .ok()
+                        .map(|o| parse_lsof_cwd_output(&String::from_utf8_lossy(&o.stdout)))
+                        .unwrap_or_default()
+                });
+                let ps_handle = s.spawn(|| {
+                    crate::proc_info::shared_ps_snapshot()
+                        .map(|raw| parse_shared_ps_parent_map(&raw))
+                        .unwrap_or_default()
+                });
+                (
+                    cwd_handle.join().unwrap_or_default(),
+                    ps_handle.join().unwrap_or_default(),
+                )
+            })
+        };
 
         if let Ok(mut guard) = pid_cache.lock() {
             for &pid in &missing_pids {
@@ -343,12 +582,14 @@ pub fn parse_lsof_cwd_output(raw: &str) -> HashMap<u32, String> {
     map
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn next_ws_token(s: &str) -> Option<(&str, &str)> {
     let trimmed = s.trim_start();
     let idx = trimmed.find(char::is_whitespace)?;
     Some((&trimmed[..idx], trimmed[idx..].trim_start()))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_shared_ps_parent_map(raw: &str) -> HashMap<u32, (u32, String)> {
     let mut map = HashMap::new();
     for line in raw.lines() {
@@ -455,6 +696,46 @@ pub fn resolve_port_launcher(
     None
 }
 
+fn insert_listening_port(
+    ports: &mut BTreeMap<(u16, u32), ListeningPort>,
+    port: u16,
+    pid: u32,
+    process_name: String,
+    bind_address: String,
+    is_exposed: bool,
+) {
+    let key = (port, pid);
+    match ports.get_mut(&key) {
+        Some(existing) => {
+            if is_exposed && !existing.is_exposed {
+                existing.is_exposed = true;
+                existing.bind_address = bind_address;
+            }
+        }
+        None => {
+            ports.insert(
+                key,
+                ListeningPort {
+                    port,
+                    pid,
+                    process_name,
+                    bind_address,
+                    is_exposed,
+                    project_path: None,
+                    launcher: None,
+                    container_name: None,
+                },
+            );
+        }
+    }
+}
+
+fn sort_listening_ports(ports: BTreeMap<(u16, u32), ListeningPort>) -> Vec<ListeningPort> {
+    let mut list: Vec<ListeningPort> = ports.into_values().collect();
+    list.sort_by_key(|p| (!(1024..=49151).contains(&p.port), p.port, p.pid));
+    list
+}
+
 pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
     let mut ports: BTreeMap<(u16, u32), ListeningPort> = BTreeMap::new();
 
@@ -484,35 +765,17 @@ pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
         };
 
         let is_exposed = bind_address == "*" || bind_address == "0.0.0.0" || bind_address == "[::]";
-        let key = (port, pid);
-        match ports.get_mut(&key) {
-            Some(existing) => {
-                if is_exposed && !existing.is_exposed {
-                    existing.is_exposed = true;
-                    existing.bind_address = bind_address.to_string();
-                }
-            }
-            None => {
-                ports.insert(
-                    key,
-                    ListeningPort {
-                        port,
-                        pid,
-                        process_name: raw_cmd,
-                        bind_address: bind_address.to_string(),
-                        is_exposed,
-                        project_path: None,
-                        launcher: None,
-                        container_name: None,
-                    },
-                );
-            }
-        }
+        insert_listening_port(
+            &mut ports,
+            port,
+            pid,
+            raw_cmd,
+            bind_address.to_string(),
+            is_exposed,
+        );
     }
 
-    let mut list: Vec<ListeningPort> = ports.into_values().collect();
-    list.sort_by_key(|p| (!(1024..=49151).contains(&p.port), p.port, p.pid));
-    list
+    sort_listening_ports(ports)
 }
 
 #[cfg(test)]
@@ -597,6 +860,130 @@ n/
         assert_eq!(
             resolve_port_launcher(52000, "vite", &pi_map).as_deref(),
             Some("Pi")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_socket_fdinfo_layout_matches_macos_sdk() {
+        use super::native_ports::{InSockInfo, SocketFdInfo, SocketInfo, TcpSockInfo};
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<SocketFdInfo>(), 792);
+        assert_eq!(offset_of!(SocketFdInfo, psi), 24);
+        assert_eq!(offset_of!(SocketInfo, soi_family), 160);
+        assert_eq!(offset_of!(SocketInfo, soi_kind), 232);
+        assert_eq!(offset_of!(SocketInfo, pri_tcp), 240);
+        assert_eq!(offset_of!(TcpSockInfo, tcpsi_state), 80);
+        assert_eq!(offset_of!(InSockInfo, insi_lport), 4);
+        assert_eq!(offset_of!(InSockInfo, insi_vflag), 24);
+        assert_eq!(offset_of!(InSockInfo, insi_laddr), 48);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn formats_ipv4_and_ipv6_bind_addresses_consistently() {
+        use super::native_ports::format_socket_bind_address;
+
+        let mut v4_any = [0_u8; 16];
+        v4_any[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            format_socket_bind_address(libc::AF_INET, 0x1, v4_any),
+            Some(("*".into(), true))
+        );
+
+        let mut v4_local = [0_u8; 16];
+        v4_local[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(
+            format_socket_bind_address(libc::AF_INET, 0x1, v4_local),
+            Some(("127.0.0.1".into(), false))
+        );
+
+        let v6_any = [0_u8; 16];
+        assert_eq!(
+            format_socket_bind_address(libc::AF_INET6, 0x2, v6_any),
+            Some(("[::]".into(), true))
+        );
+        assert_eq!(
+            format_socket_bind_address(libc::AF_INET6, 0x3, v6_any),
+            Some(("*".into(), true))
+        );
+
+        let mut v6_local = [0_u8; 16];
+        v6_local[15] = 1;
+        assert_eq!(
+            format_socket_bind_address(libc::AF_INET6, 0x2, v6_local),
+            Some(("[::1]".into(), false))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_libproc_detects_bound_tcp_listeners_and_cwd() {
+        let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ipv4 loopback");
+        let v4_port = v4_listener.local_addr().unwrap().port();
+        let v6_listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_port = v6_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port());
+
+        let ports = super::native_ports::list_listening_ports_native()
+            .expect("native listening ports scan");
+        let self_pid = std::process::id();
+
+        let v4_entry = ports
+            .iter()
+            .find(|p| p.pid == self_pid && p.port == v4_port)
+            .expect("ipv4 listener present");
+        assert_eq!(v4_entry.bind_address, "127.0.0.1");
+        assert!(!v4_entry.is_exposed);
+
+        if let Some(port6) = v6_port {
+            let v6_entry = ports
+                .iter()
+                .find(|p| p.pid == self_pid && p.port == port6)
+                .expect("ipv6 listener present");
+            assert_eq!(v6_entry.bind_address, "[::1]");
+            assert!(!v6_entry.is_exposed);
+        }
+
+        let cwds = resolve_pid_cwds(&[self_pid]);
+        assert!(cwds.get(&self_pid).and_then(|o| o.as_ref()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "live host port parity and timing diagnostic"]
+    fn live_host_native_ports_parity_and_timing() {
+        let native = super::native_ports::list_listening_ports_native().expect("native");
+        let lsof = spawn_lsof_listening_ports().expect("lsof");
+        let native_keys: Vec<(u16, u32, bool)> = native
+            .iter()
+            .map(|p| (p.port, p.pid, p.is_exposed))
+            .collect();
+        let lsof_keys: Vec<(u16, u32, bool)> =
+            lsof.iter().map(|p| (p.port, p.pid, p.is_exposed)).collect();
+        assert_eq!(native_keys, lsof_keys, "port/pid/exposed parity");
+
+        let mut native_ms = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let _ = super::native_ports::list_listening_ports_native();
+            native_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut lsof_ms = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let _ = spawn_lsof_listening_ports();
+            lsof_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        native_ms.sort_by(f64::total_cmp);
+        lsof_ms.sort_by(f64::total_cmp);
+        println!(
+            "native p50={:.2}ms (n=20) vs lsof p50={:.2}ms (n=5)",
+            native_ms[native_ms.len() / 2],
+            lsof_ms[lsof_ms.len() / 2]
         );
     }
 }
