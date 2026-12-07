@@ -6,6 +6,8 @@
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
     <string>StatPulse uses Core Audio Process Taps to adjust per-app volume levels and automatically duck music during calls.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>StatPulse reads connected Bluetooth device status and battery levels for the Devices panel and Dynamic Island alerts.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

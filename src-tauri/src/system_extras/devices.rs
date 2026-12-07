@@ -606,6 +606,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn info_plist_declares_bluetooth_usage_description() {
+        let raw = include_str!("../../Info.plist");
+        let val = plist::Value::from_reader_xml(raw.as_bytes()).expect("valid Info.plist XML");
+        let dict = val.as_dictionary().expect("Info.plist root dictionary");
+        let desc = dict
+            .get("NSBluetoothAlwaysUsageDescription")
+            .and_then(|v| v.as_string())
+            .map(str::trim)
+            .unwrap_or("");
+        assert!(
+            !desc.is_empty(),
+            "Info.plist must declare a non-empty NSBluetoothAlwaysUsageDescription"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires live macOS host"]

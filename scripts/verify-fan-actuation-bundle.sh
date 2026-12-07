@@ -19,6 +19,10 @@ expected_id=$(plutil -extract identifier raw "$repo_root/src-tauri/tauri.conf.js
 expected_cli=$(plutil -extract name raw "$repo_root/package.json")
 [ "$(plutil -extract CFBundleIdentifier raw "$info")" = "$expected_id" ] || fail "unexpected application bundle identifier"
 [ "$(plutil -extract CFBundleExecutable raw "$info")" = "$expected_cli" ] || fail "unexpected application executable"
+bt_desc=$(plutil -extract NSBluetoothAlwaysUsageDescription raw "$info" 2>/dev/null || true)
+[ -n "$bt_desc" ] || fail "missing NSBluetoothAlwaysUsageDescription in Info.plist"
+audio_desc=$(plutil -extract NSAudioCaptureUsageDescription raw "$info" 2>/dev/null || true)
+[ -n "$audio_desc" ] || fail "missing NSAudioCaptureUsageDescription in Info.plist"
 cli="$app/Contents/MacOS/$expected_cli"
 [ -f "$cli" ] && [ ! -L "$cli" ] && [ -x "$cli" ] || fail "missing application executable: $expected_cli"
 

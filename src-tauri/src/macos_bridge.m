@@ -1725,6 +1725,15 @@ static long call_long_sel(id obj, SEL sel) {
 
 int sp_list_bluetooth_devices_native(NativeBluetoothDeviceC *out, int max_count) {
     if (!out || max_count <= 0) return -1;
+    @autoreleasepool {
+        NSBundle *mainBundle = [NSBundle mainBundle];
+        if (mainBundle && [mainBundle bundleIdentifier] != nil) {
+            id desc = [mainBundle objectForInfoDictionaryKey:@"NSBluetoothAlwaysUsageDescription"];
+            if (![desc isKindOfClass:[NSString class]] || [(NSString *)desc length] == 0) {
+                return -1;
+            }
+        }
+    }
     static void *bt_handle = NULL;
     static int bt_init = 0;
     if (!bt_init) {
