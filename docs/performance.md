@@ -157,6 +157,62 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 - **Field 15-min Collapsed Memory (`scripts/perf/field-run.sh <app> collapsed 900 --memgrowth`)**:
   - `statpulse` end footprint `<= 28.0 MB`, `WebContent` end footprint `<= 40.0 MB`, `WebContent` 2.5m->15m growth `<= 15.0 MB`.
 
+## v1.8.1 Optimization Pass (`1831ff3` -> `9411abb`)
+
+### Baselines (HEAD `1831ff3`)
+
+- **Lab CPU (`scripts/perf/probe.sh`, 3 × 60 s after 10 s warm-up)**:
+  - `island_collapsed`: self `0.196s [0.158–0.212]`, children `0.545s [0.536–0.546]`, total `0.742s [0.694–0.759]` (`1.240% [1.160–1.260]` 1-core); `tray_telemetry_snapshot_no_procs` (~40) p50 `10.00ms` / p95 `17.78ms`; `collect_pill_extras` (~17) p50 `0.71ms` / p95 `1.61ms`; `is_camera_or_mic_active` (~10) p50 `0.02ms` / p95 `0.12ms`; `poll_island_bluetooth` (~5) p50 `103.09ms` / p95 `151.12ms`.
+  - `island_expanded_home`: self `0.814s [0.795–0.820]`, children `4.343s [4.328–4.481]`, total `5.156s [5.123–5.301]` (`8.590% [8.540–8.830]` 1-core); `tray_telemetry_snapshot_procs` (~40) p50 `14.28ms` / p95 `82.97ms`; `collect_system_extras` (~17) p50 `111.65ms` / p95 `129.59ms`; `list_listening_ports` (~17, coalesced via `RAW_PORTS_CACHE`) p50 `0.01ms` / p95 `0.01ms`; `is_camera_or_mic_active` (~10) p50 `0.00ms` / p95 `0.00ms`; `poll_island_bluetooth` (~5) p50 `100.10ms` / p95 `150.28ms`.
+- **Collector Attribution (`perf_probe::collector_breakdown`, `PERF_PROBE_SECS=30` after 10 s warm-up)**:
+  - `collect_system_extras` (9 calls, 3500 ms): p50 `117.61ms` / p95 `142.40ms`, self `0.364s`, children `2.166s`, total `2.530s` (`8.43%` 1-core)
+  - `list_listening_ports` (9 calls, 3500 ms): p50 `109.07ms` / p95 `201.61ms`, self `0.018s`, children `1.036s`, total `1.054s` (`3.51%` 1-core)
+  - `tray_telemetry_snapshot_procs` (20 calls, 1500 ms): p50 `15.58ms` / p95 `84.45ms`, self `0.105s`, children `0.342s`, total `0.448s` (`1.49%` 1-core)
+  - `is_camera_or_mic_active` (5 calls, 6000 ms): p50 `0.04ms` / p95 `0.12ms`, self `0.010s`, children `0.187s`, total `0.196s` (`0.66%` 1-core)
+  - `poll_island_bluetooth` (3 calls, 12000 ms): p50 `148.91ms` / p95 `157.98ms`, self `0.008s`, children `0.152s`, total `0.160s` (`0.53%` 1-core)
+  - `tray_telemetry_snapshot_no_procs` (20 calls, 1500 ms): p50 `8.94ms` / p95 `17.42ms`, self `0.045s`, children `0.000s`, total `0.045s` (`0.15%` 1-core)
+  - `collect_pill_extras` (9 calls, 3500 ms): p50 `0.91ms` / p95 `3.92ms`, self `0.038s`, children `0.000s`, total `0.038s` (`0.13%` 1-core)
+- **Build & Bundle (`1831ff3`)**:
+  - `build-metrics.sh --runs 1 --skip-dev`: `--release --bins` rebuild `112.6s`, `statpulse` `10,524,432 bytes`, `fan-actuation-daemon` `472,816 bytes`.
+  - Frontend `npm run build`: `dist/assets` `572,706 bytes` (39 files) + `dist/index.html` `0.40 kB` (gzip `0.27 kB`); `index-*.js` `194.99 kB` (gzip `61.48 kB`), `index-*.css` `77.62 kB` (gzip `13.75 kB`), `App-*.js` `70,818 bytes` / `70.82 kB` (gzip `22.42 kB`).
+
+### Kept Optimizations (`3902498..9411abb`)
+
+| Commits | Area | Change | Isolated / Branch Evidence | Verdict |
+| --- | --- | --- | --- | --- |
+| `3902498`, `7181a71`, `267a7ed` | Frontend (`src/**`) | Remove infinite pulse/wave animations, blur filter, and layout transitions; move gauge bars to compositor `transform`; add `mergeLiveSamples`, `sparkPointsFrom`, `buildTemperatureChartGeometry`, structural equality (`pillSummary.ts`), and memoization; split tab-local state out of `App.tsx`, isolate collapsed pill state, and lazy-load `ExpandedShell.tsx` + 13 views/modals (`src/navigation.ts` decoupled from `lucide-react`) | `npm test`: `31/31` pass (up from 25); `npm run build`: `App-*.js` `70.82 kB` (`22.42 kB` gzip) -> `16.81 kB` (`6.19 kB` gzip, **`-76.3%` raw / `-72.4%` gzip**); `dist/assets` `572,706 B` (39 files) -> `580,701 B` (35 files) | Kept |
+| `bd8dd39`, `d0ad78b`, `863c31d` | Ports, Process Telemetry & SMC (`ports.rs`, `proc_info.rs`, `hardware_telemetry/**`, `smc/**`) | Replace `/usr/sbin/lsof` and `shared_ps_snapshot` parent scans with native `libproc` (`PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDT_SHORTBSDINFO`); replace `/bin/ps` in `ProcessAdapter` with `list_uid_process_samples` (`PROC_UID_ONLY` + `PROC_PIDTASKALLINFO`) + delta CPU%; batch FourCC reads (`SMCReadFloatBatch`), cache `kIOReturnNotFound` in `g_key_info_cache`, cache `AppleSmartBattery` `io_service_t`, and add `SmcTrayAdapter` with 4.5s chassis TTL (CPU/GPU/fans/battery live) | Branch `probe.sh` (3×60s): `island_expanded_home` `5.156s [5.123–5.301]` -> `4.062s [3.914–4.068]` (**`-21.2%`**, non-overlapping). 30s breakdown: `list_listening_ports` `1.054s` -> `0.056s` (`-94.7%`, `0.000s` children); `tray_telemetry_snapshot_procs` `0.448s` -> `0.121s` (`-73.0%`, `0.000s` children). Live parity tests `3/3` pass | Kept |
+| `aabd513`, `e5a7679`, `c588230`, `a676a1b`, `9915a52`, `2ef398f`, `04fc152`, `5d7cdf5`, `9411abb` | System Extras & Bluetooth (`macos_bridge.{m,rs}`, `system_extras.rs`, `system_extras/{audio,developer_tools,devices,network,storage}.rs`) | Native `IOBluetooth` + IOKit HID battery lookup (`system_profiler` fallback); native `proc_listpids` + `sysctl(KERN_PROCARGS2)` tunnel scan; `CFPreferencesCopyAppValue` quick-switch read; `libc::statfs("/")` + 30s SWR `PURGEABLE_BYTES_CACHE`; native UID `ps` fallback + single `parse_ps_rows` per tick; native `.git` worktree/ref reader + 4-worker `--no-optional-locks status`; in-place `ai_token_usage` aggregation without cloning lines; Docker/OrbStack Unix socket `/containers/json` (`HTTP/1.0`); wider SWR TTLs (`TOP_NET_APPS` 3->6s, `TAILSCALE` 25->45s, `WORKTREES` 30->45s, `AUDIO_MIXER` 3->5s) | Branch `probe.sh` (3×60s): `island_collapsed` `0.742s [0.694–0.759]` -> `0.529s [0.520–0.542]` (**`-28.7%`**, non-overlapping); `island_expanded_home` `5.156s` -> `3.562s [3.522–5.010]` (**`-30.9%`** median, non-overlapping). 30s breakdown: `poll_island_bluetooth` `0.160s` -> `0.004s` (`-97.5%`, `0.000s` children); `collect_system_extras` `2.530s` -> `1.257s` (`-50.3%`). Live parity tests `6/6` pass | Kept |
+
+### Combined Post-Merge Verification (`9411abb`)
+
+1. **Lab CPU (`scripts/perf/probe.sh`, 3 × 60 s after 10 s warm-up)**:
+   - `island_collapsed`: self `0.187s [0.177–0.191]`, children `0.323s [0.298–0.341]`, total **`0.500s [0.485–0.532]`** (`0.830% [0.810–0.890]` 1-core, vs `1831ff3` `0.742s [0.694–0.759]`, **`-32.6%`**, non-overlapping). Collectors: `tray_telemetry_snapshot_no_procs` p50 `9.14ms` / p95 `15.53ms`, `collect_pill_extras` p50 `0.59ms` / p95 `1.36ms`, `is_camera_or_mic_active` p50 `0.02ms` / p95 `0.08ms`, `poll_island_bluetooth` p50 `1.27ms` / p95 `2.07ms`.
+   - `island_expanded_home`: self `0.757s [0.744–0.779]`, children `1.004s [0.953–2.527]`, total **`1.784s [1.697–3.284]`** (`2.970% [2.830–5.470]` 1-core, vs `1831ff3` `5.156s [5.123–5.301]`, **`-65.4%`**, non-overlapping). Collectors: `tray_telemetry_snapshot_procs` p50 `14.03ms` / p95 `30.52ms`, `collect_system_extras` p50 `16.86ms` / p95 `28.89ms`, `list_listening_ports` p50 `0.01ms` / p95 `0.02ms`, `is_camera_or_mic_active` p50 `0.00ms` / p95 `0.00ms`, `poll_island_bluetooth` p50 `1.11ms` / p95 `7.08ms`.
+2. **Collector Attribution (`perf_probe::collector_breakdown`, `PERF_PROBE_SECS=30` after 10 s warm-up)**:
+   - `collect_system_extras` (9 calls): p50 `23.52ms` / p95 `28.37ms`, self `0.296s`, children `0.262s`, total `0.558s` (`1.86%`, vs `2.530s`, **`-77.9%`**)
+   - `is_camera_or_mic_active` (5 calls): p50 `0.03ms` / p95 `0.22ms`, self `0.011s`, children `0.189s`, total `0.200s` (`0.67%`, vs `0.196s`)
+   - `tray_telemetry_snapshot_procs` (20 calls): p50 `12.37ms` / p95 `19.24ms`, self `0.088s`, children `0.000s`, total `0.088s` (`0.29%`, vs `0.448s`, **`-80.4%`**)
+   - `tray_telemetry_snapshot_no_procs` (20 calls): p50 `8.96ms` / p95 `20.94ms`, self `0.052s`, children `0.000s`, total `0.052s` (`0.17%`, vs `0.045s`)
+   - `collect_pill_extras` (9 calls): p50 `0.68ms` / p95 `3.38ms`, self `0.046s`, children `0.000s`, total `0.046s` (`0.15%`, vs `0.038s`)
+   - `list_listening_ports` (9 calls): p50 `5.64ms` / p95 `14.73ms`, self `0.044s`, children `0.000s`, total `0.044s` (`0.15%`, vs `1.054s`, **`-95.8%`**)
+   - `poll_island_bluetooth` (3 calls): p50 `1.71ms` / p95 `4.07ms`, self `0.006s`, children `0.000s`, total `0.006s` (`0.02%`, vs `0.160s`, **`-96.2%`**)
+3. **Build, Binary Sizes & CI (`9411abb`)**:
+   - `build-metrics.sh --runs 1 --skip-dev --budget-bytes 11500000`: release rebuild `119.6s` (`<= 180s`), `statpulse` `10,574,896 bytes` (`<= 11,500,000 bytes`), `fan-actuation-daemon` `472,736 bytes` (`<= 550,000 bytes`).
+   - CI gates: `npm test` (`31/31`), `npm run build` (`tsc && vite build`, `0` errors), `rustfmt --edition 2021 --check` on all `.rs` files changed in `1831ff3..9411abb` (repo-wide `cargo fmt --check` has pre-existing diffs in untouched `alerts.rs`, `application_preferences/preferences.rs`, `lib.rs`, `tray_menu.rs` on `1831ff3`), `cargo clippy --all-targets -- -D warnings` (`0` warnings), `cargo check --features daemon-bin --bin fan-actuation-daemon`, `cargo test --locked` (`291` lib + `tests/smc_restore.rs` `1/1`), `npm run generate:types && git diff --exit-code src/generated` (`81/81`, clean).
+   - Field GUI (`scripts/perf/field-run.sh`): `Not-Assessed` on `9411abb` because `/Applications/StatPulse.app` was running on the host (`PID 66888`) and was left undisturbed.
+
+| Metric | `1831ff3` Baseline | `9411abb` Combined | Change |
+| --- | --- | --- | --- |
+| `island_collapsed` 60s CPU (`probe.sh`) | `0.742s [0.694–0.759]` (`1.24%`) | `0.500s [0.485–0.532]` (`0.83%`) | **`-32.6%`** |
+| `island_expanded_home` 60s CPU (`probe.sh`) | `5.156s [5.123–5.301]` (`8.59%`) | `1.784s [1.697–3.284]` (`2.97%`) | **`-65.4%`** |
+| `collect_system_extras` 30s (`collector_breakdown`) | `2.530s` (p50 `117.61ms`) | `0.558s` (p50 `23.52ms`) | **`-77.9%`** |
+| `list_listening_ports` 30s (`collector_breakdown`) | `1.054s` (p50 `109.07ms`) | `0.044s` (p50 `5.64ms`) | **`-95.8%`** |
+| `tray_telemetry_snapshot_procs` 30s (`collector_breakdown`) | `0.448s` (p95 `84.45ms`) | `0.088s` (p95 `19.24ms`) | **`-80.4%`** |
+| `poll_island_bluetooth` 30s (`collector_breakdown`) | `0.160s` (p50 `148.91ms`) | `0.006s` (p50 `1.71ms`) | **`-96.2%`** |
+| Collapsed `App-*.js` initial chunk (`npm run build`) | `70.82 kB` (gzip `22.42 kB`) | `16.81 kB` (gzip `6.19 kB`) | **`-76.3%` (`-72.4%` gzip)** |
+| `statpulse` / `fan-actuation-daemon` (`--release --bins`) | `10,524,432 B` / `472,816 B` | `10,574,896 B` / `472,736 B` | `+0.48%` / `-0.02%` (within budget) |
+
 ## How to Re-run
 
 ```bash
