@@ -1388,6 +1388,112 @@ pub(super) fn collect_git_worktrees(agents: &[AgentSessionItem]) -> Vec<GitWorkt
     items
 }
 
+fn resolve_git_ref_short(git_common_dir: &Path, ref_name: &str) -> Option<String> {
+    let loose = git_common_dir.join(ref_name);
+    if let Ok(raw) = std::fs::read_to_string(&loose) {
+        let sha = raw.trim();
+        if sha.len() >= 7 {
+            return Some(sha.chars().take(7).collect());
+        }
+    }
+    let packed = std::fs::read_to_string(git_common_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        if let Some((sha, name)) = trimmed.split_once(' ') {
+            if name.trim() == ref_name && sha.len() >= 7 {
+                return Some(sha.chars().take(7).collect());
+            }
+        }
+    }
+    None
+}
+
+fn read_git_head_branch_and_sha(
+    head_path: &Path,
+    git_common_dir: &Path,
+) -> Option<(String, String)> {
+    let head_raw = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = head_raw.trim();
+    if let Some(ref_path) = trimmed.strip_prefix("ref: ") {
+        let ref_path = ref_path.trim();
+        let branch = ref_path
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_path)
+            .to_string();
+        let head_short = resolve_git_ref_short(git_common_dir, ref_path).unwrap_or_default();
+        Some((branch, head_short))
+    } else if !trimmed.is_empty() {
+        Some(("detached".to_string(), trimmed.chars().take(7).collect()))
+    } else {
+        None
+    }
+}
+
+pub(super) fn list_git_worktrees_native(
+    repo: &Path,
+    repo_name: &str,
+) -> Option<Vec<GitWorktreeItem>> {
+    let dot_git = repo.join(".git");
+    if !dot_git.is_dir() {
+        return None;
+    }
+    // Reftable repos store refs outside loose files / packed-refs; let git handle them.
+    if dot_git.join("refs/heads").is_file() || dot_git.join("reftable").is_dir() {
+        return None;
+    }
+    let (main_branch, main_sha) = read_git_head_branch_and_sha(&dot_git.join("HEAD"), &dot_git)?;
+    let mut items = vec![GitWorktreeItem {
+        path: repo.to_string_lossy().into_owned(),
+        branch: main_branch,
+        repo_name: repo_name.to_string(),
+        head_short: main_sha,
+        dirty: false,
+        active_agent: None,
+    }];
+
+    let worktrees_dir = dot_git.join("worktrees");
+    if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
+        for entry in entries.flatten() {
+            let wt_admin = entry.path();
+            if !wt_admin.is_dir() {
+                continue;
+            }
+            let Ok(gitdir_raw) = std::fs::read_to_string(wt_admin.join("gitdir")) else {
+                continue;
+            };
+            let gitdir_path = PathBuf::from(gitdir_raw.trim());
+            let wt_path = if gitdir_path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                match gitdir_path.parent() {
+                    Some(p) => p.to_path_buf(),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            if !wt_path.is_dir() {
+                continue;
+            }
+            let Some((branch, head_short)) =
+                read_git_head_branch_and_sha(&wt_admin.join("HEAD"), &dot_git)
+            else {
+                continue;
+            };
+            items.push(GitWorktreeItem {
+                path: wt_path.to_string_lossy().into_owned(),
+                branch,
+                repo_name: repo_name.to_string(),
+                head_short,
+                dirty: false,
+                active_agent: None,
+            });
+        }
+    }
+    Some(items)
+}
+
 fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
     let Ok(home) = super::cache_cleanup::account_home() else {
         return Vec::new();
@@ -1412,6 +1518,15 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
 
     let mut out = Vec::new();
     for repo in repo_roots.into_iter().take(24) {
+        let repo_name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        if let Some(native_wts) = list_git_worktrees_native(&repo, &repo_name) {
+            out.extend(native_wts);
+            continue;
+        }
         let Some(raw) = cmd_stdout(
             "/usr/bin/git",
             &[
@@ -1424,24 +1539,36 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
         ) else {
             continue;
         };
-        let repo_name = repo
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo")
-            .to_string();
         for wt in parse_git_worktree_porcelain(&raw, &repo_name) {
             out.push(wt);
         }
     }
 
-    for wt in &mut out {
-        if let Some(status_raw) =
-            cmd_stdout("/usr/bin/git", &["-C", &wt.path, "status", "--porcelain"])
-        {
-            wt.dirty = !status_raw.trim().is_empty();
-        }
-    }
     out.truncate(40);
+    if !out.is_empty() {
+        let workers = out.len().min(4);
+        let chunk_size = out.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            for chunk in out.chunks_mut(chunk_size) {
+                s.spawn(move || {
+                    for wt in chunk {
+                        if let Some(status_raw) = cmd_stdout(
+                            "/usr/bin/git",
+                            &[
+                                "--no-optional-locks",
+                                "-C",
+                                &wt.path,
+                                "status",
+                                "--porcelain",
+                            ],
+                        ) {
+                            wt.dirty = !status_raw.trim().is_empty();
+                        }
+                    }
+                });
+            }
+        });
+    }
     out
 }
 
@@ -2586,5 +2713,87 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
         assert_eq!(native.dark_mode, dark_mode);
         assert_eq!(native.show_hidden_files, show_hidden_files);
         assert_eq!(native.show_desktop_icons, show_desktop_icons);
+    }
+
+    #[test]
+    fn lists_git_worktrees_natively_including_linked_and_packed_refs() {
+        let root = tempfile::tempdir().unwrap();
+        let main_repo = root.path().join("demo");
+        let linked_wt = root.path().join("demo-feat");
+        std::fs::create_dir_all(main_repo.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(main_repo.join(".git/worktrees/feat")).unwrap();
+        std::fs::create_dir_all(&linked_wt).unwrap();
+
+        std::fs::write(main_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            main_repo.join(".git/refs/heads/main"),
+            "1234567890abcdef1234567890abcdef12345678\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main_repo.join(".git/packed-refs"),
+            "# pack-refs\nabcdef1234567890abcdef1234567890abcdef12 refs/heads/feat/native\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main_repo.join(".git/worktrees/feat/gitdir"),
+            format!("{}\n", linked_wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            main_repo.join(".git/worktrees/feat/HEAD"),
+            "ref: refs/heads/feat/native\n",
+        )
+        .unwrap();
+
+        let items = list_git_worktrees_native(&main_repo, "demo").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].branch, "main");
+        assert_eq!(items[0].head_short, "1234567");
+        assert_eq!(items[1].branch, "feat/native");
+        assert_eq!(items[1].head_short, "abcdef1");
+        assert_eq!(items[1].path, linked_wt.to_string_lossy());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn native_git_worktrees_matches_git_cli() {
+        let home = super::super::cache_cleanup::account_home().unwrap();
+        let mut tested = 0;
+        for root_rel in super::super::storage::current_workspace_roots() {
+            let Ok(entries) = std::fs::read_dir(home.join(root_rel)) else {
+                continue;
+            };
+            for entry in entries.flatten().take(24) {
+                let repo = entry.path();
+                if !repo.is_dir() || !repo.join(".git").is_dir() {
+                    continue;
+                }
+                let name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+                let native = list_git_worktrees_native(&repo, name).expect("native wt");
+                let cli_raw = cmd_stdout(
+                    "/usr/bin/git",
+                    &[
+                        "-C",
+                        &repo.to_string_lossy(),
+                        "worktree",
+                        "list",
+                        "--porcelain",
+                    ],
+                )
+                .unwrap();
+                let cli = parse_git_worktree_porcelain(&cli_raw, name);
+                assert_eq!(native.len(), cli.len(), "repo {name} count mismatch");
+                for n in &native {
+                    let match_cli = cli
+                        .iter()
+                        .find(|c| c.branch == n.branch && c.head_short == n.head_short);
+                    assert!(match_cli.is_some(), "missing {n:?} in {cli:?}");
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested > 0);
     }
 }
