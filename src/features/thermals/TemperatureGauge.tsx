@@ -19,7 +19,7 @@ export const TemperatureGauge: React.FC<TemperatureGaugeProps> = ({ cpuTemp, gpu
       case "warm":
         return { bar: "from-amber-500 to-orange-400", text: "text-amber-400" };
       default:
-        return { bar: "from-rose-600 to-red-500", text: "text-rose-400 animate-pulse" };
+        return { bar: "from-rose-600 to-red-500", text: "text-rose-400" };
     }
   };
 
@@ -46,8 +46,8 @@ export const TemperatureGauge: React.FC<TemperatureGaugeProps> = ({ cpuTemp, gpu
         </div>
         <div className="w-full bg-slate-800/80 rounded-full h-1.5 overflow-hidden border border-white/5">
           <div
-            className={`h-full rounded-full bg-gradient-to-r ${cpuColors.bar} transition-all duration-500`}
-            style={{ width: `${getProgressWidth(cpuTemp)}%` }}
+            className={`h-full w-full origin-left rounded-full bg-gradient-to-r ${cpuColors.bar} transition-transform duration-500`}
+            style={{ transform: `scaleX(${getProgressWidth(cpuTemp) / 100})` }}
           />
         </div>
       </div>
@@ -68,8 +68,8 @@ export const TemperatureGauge: React.FC<TemperatureGaugeProps> = ({ cpuTemp, gpu
         </div>
         <div className="w-full bg-slate-800/80 rounded-full h-1.5 overflow-hidden border border-white/5">
           <div
-            className={`h-full rounded-full bg-gradient-to-r ${gpuColors.bar} transition-all duration-500`}
-            style={{ width: `${getProgressWidth(gpuTemp)}%` }}
+            className={`h-full w-full origin-left rounded-full bg-gradient-to-r ${gpuColors.bar} transition-transform duration-500`}
+            style={{ transform: `scaleX(${getProgressWidth(gpuTemp) / 100})` }}
           />
         </div>
       </div>

@@ -22,7 +22,7 @@ export const BatteryCard: React.FC<BatteryCardProps> = ({ battery, unit, healthP
       <div className="flex items-center gap-2">
         <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
           {battery.is_charging === true ? (
-            <BatteryCharging className="w-4 h-4 animate-pulse" />
+            <BatteryCharging className="w-4 h-4" />
           ) : (
             <Battery className="w-4 h-4" />
           )}

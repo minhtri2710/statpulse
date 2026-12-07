@@ -55,7 +55,7 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
       barGradient: "from-rose-600 to-red-500",
       textColor: "text-rose-400",
       statusText: "Hot",
-      dotColor: "bg-rose-400 animate-pulse",
+      dotColor: "bg-rose-400",
     };
   };
 
@@ -91,7 +91,7 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
 
 
   return (
-    <div className="glass-card p-2.5 rounded-xl flex flex-col gap-1.5 transition-all duration-300">
+    <div className="glass-card p-2.5 rounded-xl flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -143,8 +143,8 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
                 className="flex-1 h-full flex items-end justify-center group relative cursor-pointer"
               >
                 <div
-                  className={`w-full rounded-sm bg-gradient-to-t ${theme.barGradient} transition-all duration-300 group-hover:brightness-125`}
-                  style={{ height: `${heightPct}%` }}
+                  className={`w-full h-full origin-bottom rounded-sm bg-gradient-to-t ${theme.barGradient} transition-transform duration-300 group-hover:brightness-125`}
+                  style={{ transform: `scaleY(${heightPct / 100})` }}
                 />
               </div>
             );
@@ -215,7 +215,7 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
               return (
                 <div
                   key={s.key}
-                  className="p-2.5 rounded-xl border border-white/5 bg-slate-900/50 hover:bg-slate-800/60 hover:border-white/10 transition-all flex flex-col gap-1.5 shadow-sm"
+                  className="p-2.5 rounded-xl border border-white/5 bg-slate-900/50 hover:bg-slate-800/60 hover:border-white/10 transition-colors flex flex-col gap-1.5 shadow-sm"
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -235,8 +235,8 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
                   </div>
                   <div className="w-full bg-slate-950/80 rounded-full h-1 overflow-hidden border border-white/5 mt-0.5">
                     <div
-                      className={`h-full rounded-full bg-gradient-to-r ${theme.barGradient} transition-all duration-500`}
-                      style={{ width: `${progressWidth}%` }}
+                      className={`h-full w-full origin-left rounded-full bg-gradient-to-r ${theme.barGradient} transition-transform duration-500`}
+                      style={{ transform: `scaleX(${progressWidth / 100})` }}
                     />
                   </div>
                 </div>

@@ -77,9 +77,9 @@ export const IslandNotchRow = memo(function IslandNotchRow({
       </div>
 
       <div className="di-notch-bridge cursor-pointer">
-        {cameraActive && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />}
+        {cameraActive && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
         {!cameraActive && micInUseBy && (
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
         )}
         <span className="di-notch-glow" />
       </div>

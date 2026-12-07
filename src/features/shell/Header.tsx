@@ -75,7 +75,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
             )}
             {item.activeDot && (
               <span
-                className="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)] animate-pulse"
+                className="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]"
                 title="Keep Awake Active"
               />
             )}
@@ -178,7 +178,7 @@ export const Header: React.FC<HeaderProps> = ({
             className="pp-pin !border-amber-400/40 !bg-amber-400/15 !text-amber-300 hover:!border-amber-300/60 transition-colors cursor-pointer inline-flex items-center gap-1"
             title="Keep Awake Active — click to manage"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
             <Coffee className="w-2.5 h-2.5" />
             <span>
               {keepAwakeRemainingSeconds !== null

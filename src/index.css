@@ -41,7 +41,7 @@ html, body, #root {
   color: var(--ink);
   font-size: 11px;
   line-height: 1.35;
-  transition: background 200ms ease, border-color 200ms ease;
+  transition: background-color 200ms ease, border-color 200ms ease;
 }
 
 .pp-shell[data-look="liquid_glass"] {
@@ -323,7 +323,7 @@ html, body, #root {
   font-weight: 500;
   line-height: 1.1;
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, transform 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
 }
 
 .pp-tab:hover {
@@ -427,7 +427,7 @@ html, body, #root {
   border: 1px solid var(--card-border);
   text-align: left;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .pp-tile:hover {
@@ -678,7 +678,7 @@ html, body, #root {
   font-size: 9.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 .pp-btn:hover {
   color: var(--ink);
@@ -748,7 +748,7 @@ html, body, #root {
   background: var(--card);
   border: 1px solid var(--card-border);
   border-radius: 8px;
-  transition: background 160ms ease, border-color 160ms ease;
+  transition: background-color 160ms ease, border-color 160ms ease;
 }
 
 .glass-card-hover:hover {
@@ -821,7 +821,6 @@ html, body, #root {
   border: 0 !important;
   background: #000000;
   box-shadow: none !important;
-  transition: border-radius 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .di-frame--pill .di-body {
@@ -988,12 +987,11 @@ html, body, #root {
 
 .di-notch-glow {
   width: 112px;
-  height: 3px;
+  height: 2.5px;
   border-radius: 9999px;
   background: linear-gradient(90deg, transparent, var(--acc), transparent);
-  opacity: 0.65;
-  filter: blur(0.8px);
-  transition: opacity 240ms ease, background 240ms ease;
+  opacity: 0.7;
+  transition: opacity 240ms ease, background-color 240ms ease;
 }
 
 .di-wave {
@@ -1015,7 +1013,7 @@ html, body, #root {
 
 .di-frame--expanded .di-wave i,
 .di-frame--pill:hover .di-wave i {
-  animation: di-wave-pulse 1.15s ease-in-out infinite;
+  animation: di-wave-pulse 520ms ease-out 1;
 }
 
 .di-wave i:nth-child(1) { height: 4px; animation-delay: 0ms; }
@@ -1078,7 +1076,7 @@ html, body, #root {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: all 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .di-tab:hover {
@@ -1096,8 +1094,16 @@ html, body, #root {
   .pp-shell,
   .pp-tab,
   .pp-tile,
+  .pp-btn,
   .pp-core i,
   .glass-card,
+  .di-frame,
+  .di-frame--expanded,
+  .di-frame--collapsing,
+  .di-alert-strip,
+  .di-wave i,
+  .di-pill,
+  .di-tab,
   .animate-pulse,
   .animate-spin {
     animation: none !important;

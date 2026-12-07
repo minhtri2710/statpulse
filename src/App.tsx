@@ -1632,7 +1632,7 @@ function App() {
                   onClick={() => update.open(update.release!)}
                   className="flex items-center gap-1 font-mono text-[var(--warn)] font-bold hover:underline shrink-0"
                 >
-                  <Sparkles className="w-3 h-3 animate-pulse" />
+                  <Sparkles className="w-3 h-3" />
                   v{update.release.version}
                 </button>
               ) : (
