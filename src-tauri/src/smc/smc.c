@@ -61,30 +61,39 @@ float _strtof(unsigned char *str, int size, int e)
     return total;
 }
 
-float getFloatFromVal(SMCVal_t val)
+#define FOURCC(a, b, c, d) \
+    (((UInt32)(unsigned char)(a) << 24) | ((UInt32)(unsigned char)(b) << 16) | ((UInt32)(unsigned char)(c) << 8) | (UInt32)(unsigned char)(d))
+
+static float getFloatFromBytes(UInt32 dataType, UInt32 dataSize, const SMCBytes_t bytes)
 {
     float fval = -1.0f;
 
-    if (val.dataSize > 0)
+    if (dataSize > 0)
     {
-        if (strcmp(val.dataType, DATATYPE_FLT) == 0 && val.dataSize == 4) {
-             memcpy(&fval, val.bytes, sizeof(float));
+        if (dataType == FOURCC('f', 'l', 't', ' ') && dataSize == 4) {
+            memcpy(&fval, bytes, sizeof(float));
         }
-        else if (strcmp(val.dataType, DATATYPE_FPE2) == 0 && val.dataSize == 2) {
-             fval = _strtof(val.bytes, val.dataSize, 2);
+        else if (dataType == FOURCC('f', 'p', 'e', '2') && dataSize == 2) {
+            fval = _strtof((unsigned char *)bytes, 2, 2);
         }
-        else if (strcmp(val.dataType, DATATYPE_SP78) == 0 && val.dataSize == 2) {
-             short raw = (short)(((unsigned short)val.bytes[0] << 8) | (unsigned short)val.bytes[1]);
-             fval = (float)raw / 256.0f;
+        else if (dataType == FOURCC('s', 'p', '7', '8') && dataSize == 2) {
+            short raw = (short)(((unsigned short)bytes[0] << 8) | (unsigned short)bytes[1]);
+            fval = (float)raw / 256.0f;
         }
-        else if (strcmp(val.dataType, DATATYPE_UINT16) == 0 && val.dataSize == 2) {
-             fval = (float)_strtoul((char *)val.bytes, val.dataSize, 10);
+        else if (dataType == FOURCC('u', 'i', '1', '6') && dataSize == 2) {
+            fval = (float)(((UInt32)bytes[0] << 8) | (UInt32)bytes[1]);
         }
-        else if (strcmp(val.dataType, DATATYPE_UINT8) == 0 && val.dataSize == 1) {
-             fval = (float)_strtoul((char *)val.bytes, val.dataSize, 10);
+        else if (dataType == FOURCC('u', 'i', '8', ' ') && dataSize == 1) {
+            fval = (float)bytes[0];
         }
     }
     return fval;
+}
+
+float getFloatFromVal(SMCVal_t val)
+{
+    UInt32 dt = _strtoul(val.dataType, 4, 16);
+    return getFloatFromBytes(dt, val.dataSize, val.bytes);
 }
 
 // Central transport check: a call succeeds only when the IOKit transport AND
@@ -161,11 +170,12 @@ kern_return_t SMCOpen(io_connect_t *conn)
     return kIOReturnSuccess;
 }
 
-#define SMC_KEYINFO_CACHE_CAP 128
+#define SMC_KEYINFO_CACHE_CAP 256
 
 static struct {
     UInt32 key;
     SMCKeyData_keyInfo_t info;
+    kern_return_t status;
 } g_key_info_cache[SMC_KEYINFO_CACHE_CAP];
 static int g_key_info_count = 0;
 static pthread_mutex_t g_key_info_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -186,9 +196,11 @@ kern_return_t SMCGetKeyInfo(UInt32 key, SMCKeyData_keyInfo_t *keyInfo, io_connec
     {
         if (g_key_info_cache[i].key == key)
         {
-            *keyInfo = g_key_info_cache[i].info;
+            kern_return_t cached_status = g_key_info_cache[i].status;
+            if (cached_status == kIOReturnSuccess)
+                *keyInfo = g_key_info_cache[i].info;
             pthread_mutex_unlock(&g_key_info_mutex);
-            return kIOReturnSuccess;
+            return cached_status;
         }
     }
     pthread_mutex_unlock(&g_key_info_mutex);
@@ -204,32 +216,148 @@ kern_return_t SMCGetKeyInfo(UInt32 key, SMCKeyData_keyInfo_t *keyInfo, io_connec
     inputStructure.data8 = SMC_CMD_READ_KEYINFO;
 
     result = SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
-    if (result == kIOReturnSuccess)
+    if ((result == kIOReturnSuccess && outputStructure.keyInfo.dataSize > 0) || result == kIOReturnNotFound)
+    {
+        if (result == kIOReturnSuccess)
+            *keyInfo = outputStructure.keyInfo;
+        pthread_mutex_lock(&g_key_info_mutex);
+        int found = 0;
+        for (int i = 0; i < g_key_info_count; i++)
+        {
+            if (g_key_info_cache[i].key == key)
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (!found && g_key_info_count < SMC_KEYINFO_CACHE_CAP)
+        {
+            g_key_info_cache[g_key_info_count].key = key;
+            g_key_info_cache[g_key_info_count].info = outputStructure.keyInfo;
+            g_key_info_cache[g_key_info_count].status = result;
+            g_key_info_count++;
+        }
+        pthread_mutex_unlock(&g_key_info_mutex);
+    }
+    else if (result == kIOReturnSuccess)
     {
         *keyInfo = outputStructure.keyInfo;
-        if (outputStructure.keyInfo.dataSize > 0)
-        {
-            pthread_mutex_lock(&g_key_info_mutex);
-            int found = 0;
-            for (int i = 0; i < g_key_info_count; i++)
-            {
-                if (g_key_info_cache[i].key == key)
-                {
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found && g_key_info_count < SMC_KEYINFO_CACHE_CAP)
-            {
-                g_key_info_cache[g_key_info_count].key = key;
-                g_key_info_cache[g_key_info_count].info = outputStructure.keyInfo;
-                g_key_info_count++;
-            }
-            pthread_mutex_unlock(&g_key_info_mutex);
-        }
     }
 
     return result;
+}
+
+int SMCReadFloatKey(UInt32 key, io_connect_t conn, float *outVal)
+{
+    if (!outVal)
+        return 0;
+
+    SMCKeyData_keyInfo_t ki;
+    kern_return_t result = SMCGetKeyInfo(key, &ki, conn);
+    if (result != kIOReturnSuccess || ki.dataSize == 0 || ki.dataSize > sizeof(SMCBytes_t))
+        return 0;
+
+    SMCKeyData_t inputStructure;
+    SMCKeyData_t outputStructure;
+    memset(&inputStructure, 0, sizeof(SMCKeyData_t));
+    memset(&outputStructure, 0, sizeof(SMCKeyData_t));
+
+    inputStructure.key = key;
+    inputStructure.keyInfo.dataSize = ki.dataSize;
+    inputStructure.data8 = SMC_CMD_READ_BYTES;
+
+    result = SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
+    if (result != kIOReturnSuccess)
+        return 0;
+
+    *outVal = getFloatFromBytes(ki.dataType, ki.dataSize, outputStructure.bytes);
+    return 1;
+}
+
+int SMCReadFloatBatch(const UInt32 *keys, float *outVals, uint8_t *outOk, int count, io_connect_t conn)
+{
+    if (!keys || !outVals || !outOk || count <= 0)
+        return 0;
+
+    SMCKeyData_keyInfo_t stackInfos[64];
+    uint8_t stackFound[64];
+    SMCKeyData_keyInfo_t *infos = stackInfos;
+    uint8_t *found = stackFound;
+    if (count > 64) {
+        infos = (SMCKeyData_keyInfo_t *)calloc((size_t)count, sizeof(SMCKeyData_keyInfo_t));
+        found = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+        if (!infos || !found) {
+            free(infos);
+            free(found);
+            return 0;
+        }
+    } else {
+        memset(stackFound, 0, (size_t)count);
+    }
+
+    // Resolve all cached key-info entries under one mutex acquisition.
+    // Value 0 = uncached, 1 = cached success, 2 = cached not-found.
+    pthread_mutex_lock(&g_key_info_mutex);
+    for (int i = 0; i < count; i++) {
+        UInt32 k = keys[i];
+        for (int j = 0; j < g_key_info_count; j++) {
+            if (g_key_info_cache[j].key == k) {
+                if (g_key_info_cache[j].status == kIOReturnSuccess) {
+                    infos[i] = g_key_info_cache[j].info;
+                    found[i] = 1;
+                } else {
+                    found[i] = 2;
+                }
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_key_info_mutex);
+
+    int ok_count = 0;
+    SMCKeyData_t inputStructure;
+    SMCKeyData_t outputStructure;
+    for (int i = 0; i < count; i++)
+    {
+        if (found[i] == 2) {
+            outVals[i] = 0.0f;
+            outOk[i] = 0;
+            continue;
+        }
+        if (found[i] == 0) {
+            if (SMCGetKeyInfo(keys[i], &infos[i], conn) != kIOReturnSuccess) {
+                outVals[i] = 0.0f;
+                outOk[i] = 0;
+                continue;
+            }
+        }
+        if (infos[i].dataSize == 0 || infos[i].dataSize > sizeof(SMCBytes_t)) {
+            outVals[i] = 0.0f;
+            outOk[i] = 0;
+            continue;
+        }
+
+        memset(&inputStructure, 0, sizeof(SMCKeyData_t));
+        memset(&outputStructure, 0, sizeof(SMCKeyData_t));
+        inputStructure.key = keys[i];
+        inputStructure.keyInfo.dataSize = infos[i].dataSize;
+        inputStructure.data8 = SMC_CMD_READ_BYTES;
+
+        if (SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn) == kIOReturnSuccess) {
+            outVals[i] = getFloatFromBytes(infos[i].dataType, infos[i].dataSize, outputStructure.bytes);
+            outOk[i] = 1;
+            ok_count++;
+        } else {
+            outVals[i] = 0.0f;
+            outOk[i] = 0;
+        }
+    }
+
+    if (count > 64) {
+        free(infos);
+        free(found);
+    }
+    return ok_count;
 }
 
 kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val, io_connect_t conn)
@@ -731,11 +859,11 @@ static CFNumberRef battery_number(CFDictionaryRef properties, CFStringRef key)
     return value && CFGetTypeID(value) == CFNumberGetTypeID() ? (CFNumberRef)value : NULL;
 }
 
-static void read_battery_measurements(io_service_t service, BatteryInfoC *info)
+static int read_battery_measurements(io_service_t service, BatteryInfoC *info)
 {
     CFMutableDictionaryRef properties = NULL;
     if (!service || IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) != KERN_SUCCESS) {
-        return;
+        return 0;
     }
 
     if (!info->has_cycle_count) {
@@ -784,6 +912,7 @@ static void read_battery_measurements(io_service_t service, BatteryInfoC *info)
     }
 
     CFRelease(properties);
+    return 1;
 }
 
 int fetch_battery_info(BatteryInfoC *info)
@@ -827,17 +956,44 @@ int fetch_battery_info(BatteryInfoC *info)
     CFRelease(sources);
     CFRelease(snapshot);
 
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    if (service) {
-        read_battery_measurements(service, info);
-        IOObjectRelease(service);
+    static pthread_mutex_t bat_svc_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static io_service_t cached_bat_svc = 0;
+
+    pthread_mutex_lock(&bat_svc_mutex);
+    io_service_t service = cached_bat_svc;
+    if (!service) {
+        service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+        cached_bat_svc = service;
+    }
+    pthread_mutex_unlock(&bat_svc_mutex);
+    if (service && !read_battery_measurements(service, info)) {
+        pthread_mutex_lock(&bat_svc_mutex);
+        if (cached_bat_svc == service) {
+            IOObjectRelease(cached_bat_svc);
+            cached_bat_svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+            service = cached_bat_svc;
+        } else {
+            service = cached_bat_svc;
+        }
+        pthread_mutex_unlock(&bat_svc_mutex);
+        if (service) {
+            (void)read_battery_measurements(service, info);
+        }
     }
 
     if (!info->has_temperature || !info->has_power_watts || !info->has_cycle_count) {
-        io_service_t pack = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"));
+        static io_service_t cached_pack_svc = 0;
+        static int pack_probed = 0;
+        pthread_mutex_lock(&bat_svc_mutex);
+        io_service_t pack = cached_pack_svc;
+        if (!pack && !pack_probed) {
+            pack = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"));
+            cached_pack_svc = pack;
+            pack_probed = 1;
+        }
+        pthread_mutex_unlock(&bat_svc_mutex);
         if (pack) {
-            read_battery_measurements(pack, info);
-            IOObjectRelease(pack);
+            (void)read_battery_measurements(pack, info);
         }
     }
 

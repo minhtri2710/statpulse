@@ -1,18 +1,11 @@
 use crate::hardware_telemetry::contract::{BatteryReading, FanMode, FanReading};
 use crate::proc_info::round1;
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::os::raw::{c_char, c_int, c_uchar};
+use std::os::raw::c_int;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SMCVal {
-    pub key: [c_char; 5],
-    pub data_size: u32,
-    pub data_type: [c_char; 5],
-    pub bytes: [c_uchar; 32],
-}
+const TRAY_CHASSIS_TTL: Duration = Duration::from_millis(4500);
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -31,8 +24,14 @@ pub struct BatteryInfoC {
 
 extern "C" {
     pub fn SMCOpen(conn: *mut u32) -> c_int;
-    pub fn SMCReadKey(key: *const c_char, val: *mut SMCVal, conn: u32) -> c_int;
-    pub fn getFloatFromVal(val: SMCVal) -> f32;
+    pub fn SMCReadFloatKey(key: u32, conn: u32, out_val: *mut f32) -> c_int;
+    pub fn SMCReadFloatBatch(
+        keys: *const u32,
+        out_vals: *mut f32,
+        out_ok: *mut u8,
+        count: c_int,
+        conn: u32,
+    ) -> c_int;
     pub fn getFanCount(conn: u32) -> c_int;
     pub fn getFanMinSpeed(fan_num: c_int, conn: u32) -> f32;
     pub fn getFanMaxSpeed(fan_num: c_int, conn: u32) -> f32;
@@ -46,48 +45,62 @@ extern "C" {
 }
 
 static SMC_CONNECTION: Mutex<u32> = Mutex::new(0);
+static CACHED_SMC_CONN: AtomicU32 = AtomicU32::new(0);
 
-pub fn ensure_smc_open() -> bool {
+fn smc_connection() -> Option<u32> {
+    let cached = CACHED_SMC_CONN.load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(cached);
+    }
     let mut conn = SMC_CONNECTION.lock().unwrap();
     if *conn != 0 {
-        return true;
+        CACHED_SMC_CONN.store(*conn, Ordering::Release);
+        return Some(*conn);
     }
     let mut new_conn: u32 = 0;
     let res = unsafe { SMCOpen(&mut new_conn) };
     if res == 0 && new_conn != 0 {
         *conn = new_conn;
-        true
+        CACHED_SMC_CONN.store(new_conn, Ordering::Release);
+        Some(new_conn)
     } else {
-        false
+        None
     }
+}
+
+pub fn ensure_smc_open() -> bool {
+    smc_connection().is_some()
 }
 
 pub fn with_smc_connection<T>(
     operation: impl FnOnce(u32) -> Result<T, String>,
 ) -> Result<T, String> {
-    if !ensure_smc_open() {
-        return Err("SMC access is unavailable".into());
-    }
-    let conn = *SMC_CONNECTION.lock().unwrap();
+    let conn = smc_connection().ok_or_else(|| "SMC access is unavailable".to_string())?;
     operation(conn)
 }
 
+#[inline]
+const fn fourcc(key: &str) -> u32 {
+    let b = key.as_bytes();
+    ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32)
+}
+
+#[inline]
+fn read_smc_fourcc(key: u32, conn: u32) -> Option<f32> {
+    let mut fval: f32 = 0.0;
+    if unsafe { SMCReadFloatKey(key, conn, &mut fval) } != 0 && (0.0..65535.0).contains(&fval) {
+        Some(fval)
+    } else {
+        None
+    }
+}
+
 pub fn read_smc_key(key_str: &str) -> Option<f32> {
-    if !ensure_smc_open() {
+    if key_str.len() != 4 || !key_str.is_ascii() {
         return None;
     }
-    let conn = *SMC_CONNECTION.lock().unwrap();
-    let c_key = CString::new(key_str).ok()?;
-    let mut val: SMCVal = unsafe { std::mem::zeroed() };
-
-    let res = unsafe { SMCReadKey(c_key.as_ptr(), &mut val, conn) };
-    if res == 0 {
-        let fval = unsafe { getFloatFromVal(val) };
-        if (0.0..65535.0).contains(&fval) {
-            return Some(fval);
-        }
-    }
-    None
+    let conn = smc_connection()?;
+    read_smc_fourcc(fourcc(key_str), conn)
 }
 
 const CPU_INTEL_KEYS: &[&str] = &[
@@ -125,17 +138,35 @@ const CHASSIS_SMC_KEYS: &[(&str, &str)] = &[
 ];
 const POWER_SMC_KEYS: &[&str] = &["PSTR", "PDTR", "PCPT", "PCPC"];
 
-static SUPPORTED_CPU_KEYS: OnceLock<Vec<&'static str>> = OnceLock::new();
-static SUPPORTED_GPU_KEYS: OnceLock<Vec<&'static str>> = OnceLock::new();
-static SUPPORTED_CHASSIS_KEYS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+#[derive(Clone)]
+struct DiscoveredTempSensor {
+    key: &'static str,
+    fourcc: u32,
+    label: String,
+    min_temp: f32,
+}
+
+static SUPPORTED_CPU_SENSORS: OnceLock<Vec<DiscoveredTempSensor>> = OnceLock::new();
+static SUPPORTED_GPU_SENSORS: OnceLock<Vec<DiscoveredTempSensor>> = OnceLock::new();
+static SUPPORTED_CHASSIS_SENSORS: OnceLock<Vec<DiscoveredTempSensor>> = OnceLock::new();
+type TrayChassisCache = Option<(Instant, Vec<(String, String, f64)>)>;
+static TRAY_CHASSIS_CACHE: OnceLock<Mutex<TrayChassisCache>> = OnceLock::new();
+static DISCOVERED_SYSTEM_POWER_KEY: OnceLock<Option<u32>> = OnceLock::new();
+static DISCOVERED_CPU_POWER_KEY: OnceLock<Option<u32>> = OnceLock::new();
 static CACHED_FAN_COUNT: OnceLock<i32> = OnceLock::new();
-static FAN_STATIC_METADATA: OnceLock<Mutex<HashMap<i32, FanStaticMetadata>>> = OnceLock::new();
+static FAN_STATIC_METADATA: OnceLock<Mutex<[FanStaticSlot; 10]>> = OnceLock::new();
 
 #[derive(Clone, Copy, Default)]
 struct FanStaticMetadata {
     min_speed_rpm: Option<i32>,
     max_speed_rpm: Option<i32>,
     mode_key_lowercase: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FanStaticSlot {
+    initialized: bool,
+    meta: FanStaticMetadata,
 }
 
 fn arch_temp_key_order<'a>(
@@ -149,14 +180,15 @@ fn arch_temp_key_order<'a>(
     }
 }
 
-fn discover_temp_keys<'a>(primary: &[&'a str], secondary: &[&'a str]) -> Vec<&'a str> {
-    if !ensure_smc_open() {
-        return Vec::new();
-    }
-    let scan = |keys: &[&'a str]| -> Vec<&'a str> {
+fn discover_temp_keys(
+    primary: &[&'static str],
+    secondary: &[&'static str],
+    conn: u32,
+) -> Vec<&'static str> {
+    let scan = |keys: &[&'static str]| -> Vec<&'static str> {
         keys.iter()
             .copied()
-            .filter(|k| read_smc_key(k).is_some_and(|t| t > 15.0 && t < 125.0))
+            .filter(|k| read_smc_fourcc(fourcc(k), conn).is_some_and(|t| t > 15.0 && t < 125.0))
             .collect()
     };
     let found = scan(primary);
@@ -167,29 +199,68 @@ fn discover_temp_keys<'a>(primary: &[&'a str], secondary: &[&'a str]) -> Vec<&'a
     }
 }
 
-fn supported_cpu_keys() -> &'static [&'static str] {
-    SUPPORTED_CPU_KEYS.get_or_init(|| {
+fn supported_cpu_sensors(conn: u32) -> &'static [DiscoveredTempSensor] {
+    SUPPORTED_CPU_SENSORS.get_or_init(|| {
         let (primary, secondary) = arch_temp_key_order(CPU_APPLE_SILICON_KEYS, CPU_INTEL_KEYS);
-        discover_temp_keys(primary, secondary)
+        let mut e_idx = 1;
+        let mut p_idx = 1;
+        let mut cpu_idx = 1;
+        discover_temp_keys(primary, secondary, conn)
+            .into_iter()
+            .map(|key| {
+                let label = if key.starts_with("Te") {
+                    let l = format!("E-Core {e_idx}");
+                    e_idx += 1;
+                    l
+                } else if key.starts_with("Tp") {
+                    let l = format!("P-Core {p_idx}");
+                    p_idx += 1;
+                    l
+                } else {
+                    let l = format!("CPU Core {cpu_idx}");
+                    cpu_idx += 1;
+                    l
+                };
+                DiscoveredTempSensor {
+                    key,
+                    fourcc: fourcc(key),
+                    label,
+                    min_temp: 15.0,
+                }
+            })
+            .collect()
     })
 }
 
-fn supported_gpu_keys() -> &'static [&'static str] {
-    SUPPORTED_GPU_KEYS.get_or_init(|| {
+fn supported_gpu_sensors(conn: u32) -> &'static [DiscoveredTempSensor] {
+    SUPPORTED_GPU_SENSORS.get_or_init(|| {
         let (primary, secondary) = arch_temp_key_order(GPU_APPLE_SILICON_KEYS, GPU_INTEL_KEYS);
-        discover_temp_keys(primary, secondary)
+        (1..)
+            .zip(discover_temp_keys(primary, secondary, conn))
+            .map(|(idx, key)| DiscoveredTempSensor {
+                key,
+                fourcc: fourcc(key),
+                label: format!("GPU {idx}"),
+                min_temp: 15.0,
+            })
+            .collect()
     })
 }
 
-fn supported_chassis_keys() -> &'static [(&'static str, &'static str)] {
-    SUPPORTED_CHASSIS_KEYS.get_or_init(|| {
-        if !ensure_smc_open() {
-            return Vec::new();
-        }
+fn supported_chassis_sensors(conn: u32) -> &'static [DiscoveredTempSensor] {
+    SUPPORTED_CHASSIS_SENSORS.get_or_init(|| {
         CHASSIS_SMC_KEYS
             .iter()
             .copied()
-            .filter(|&(k, _)| read_smc_key(k).is_some_and(|t| t > 10.0 && t < 125.0))
+            .filter(|&(k, _)| {
+                read_smc_fourcc(fourcc(k), conn).is_some_and(|t| t > 10.0 && t < 125.0)
+            })
+            .map(|(key, label)| DiscoveredTempSensor {
+                key,
+                fourcc: fourcc(key),
+                label: label.to_string(),
+                min_temp: 10.0,
+            })
             .collect()
     })
 }
@@ -210,125 +281,163 @@ pub fn average_top_cpu_celsius(temps: impl IntoIterator<Item = f64>) -> Option<f
 }
 
 pub fn get_system_power_watts() -> Option<f64> {
-    for key in POWER_SMC_KEYS {
-        if let Some(w) = read_smc_key(key) {
-            if w > 0.2 && w < 500.0 {
-                return Some(round1(f64::from(w)));
-            }
-        }
-    }
-    None
+    let conn = smc_connection()?;
+    let key = *DISCOVERED_SYSTEM_POWER_KEY.get_or_init(|| {
+        POWER_SMC_KEYS.iter().copied().find_map(|k| {
+            let fcc = fourcc(k);
+            let w = read_smc_fourcc(fcc, conn)?;
+            (w > 0.2 && w < 500.0).then_some(fcc)
+        })
+    });
+    let fcc = key?;
+    read_smc_fourcc(fcc, conn)
+        .filter(|&w| w > 0.2 && w < 500.0)
+        .map(|w| round1(f64::from(w)))
 }
 
 pub fn get_dc_in_power_watts() -> Option<f64> {
-    read_smc_key("PDTR")
+    let conn = smc_connection()?;
+    read_smc_fourcc(fourcc("PDTR"), conn)
         .filter(|&w| w > 0.2 && w < 500.0)
         .map(|w| round1(f64::from(w)))
 }
 
 pub fn get_smc_cpu_power_watts() -> Option<f64> {
-    for key in ["PCPC", "PC0C", "PHPC"] {
-        if let Some(w) = read_smc_key(key) {
-            if w > 0.05 && w < 300.0 {
-                return Some(f64::from(w));
-            }
-        }
-    }
-    None
-}
-
-pub fn get_smc_dram_power_watts() -> Option<f64> {
-    read_smc_key("PMVR")
-        .filter(|&w| w > 0.05 && w < 150.0)
+    let conn = smc_connection()?;
+    let key = *DISCOVERED_CPU_POWER_KEY.get_or_init(|| {
+        ["PCPC", "PC0C", "PHPC"].iter().copied().find_map(|k| {
+            let fcc = fourcc(k);
+            let w = read_smc_fourcc(fcc, conn)?;
+            (w > 0.05 && w < 300.0).then_some(fcc)
+        })
+    });
+    let fcc = key?;
+    read_smc_fourcc(fcc, conn)
+        .filter(|&w| w > 0.05 && w < 300.0)
         .map(f64::from)
 }
 
-fn read_temp_keys<'a>(
-    discovered: &[&'a str],
-    fallback_a: &[&'a str],
-    fallback_b: &[&'a str],
-) -> Vec<(&'a str, f32)> {
-    let mut out = Vec::new();
-    let mut push_slice = |keys: &[&'a str]| {
-        for &key in keys {
-            if let Some(t) = read_smc_key(key) {
-                if t > 15.0 && t < 125.0 {
-                    out.push((key, t));
-                }
-            }
-        }
-    };
-    if discovered.is_empty() {
-        push_slice(fallback_a);
-        push_slice(fallback_b);
-    } else {
-        push_slice(discovered);
-    }
-    out
+pub fn get_smc_dram_power_watts() -> Option<f64> {
+    let conn = smc_connection()?;
+    read_smc_fourcc(fourcc("PMVR"), conn)
+        .filter(|&w| w > 0.05 && w < 150.0)
+        .map(f64::from)
 }
 
 pub fn is_gpu_sensor_key(key: &str) -> bool {
     key.starts_with("Tg") || key.starts_with("TG") || key.starts_with("TCGC")
 }
 
-fn collect_sensors(include_chassis: bool) -> Vec<(String, String, f64)> {
-    let mut sensors = Vec::new();
-    let (cpu_primary, cpu_secondary) = arch_temp_key_order(CPU_APPLE_SILICON_KEYS, CPU_INTEL_KEYS);
-    let mut e_idx = 1;
-    let mut p_idx = 1;
-    let mut cpu_idx = 1;
-    for (key, t) in read_temp_keys(supported_cpu_keys(), cpu_primary, cpu_secondary) {
-        let label = if key.starts_with("Te") {
-            let l = format!("E-Core {e_idx}");
-            e_idx += 1;
-            l
-        } else if key.starts_with("Tp") {
-            let l = format!("P-Core {p_idx}");
-            p_idx += 1;
-            l
-        } else {
-            let l = format!("CPU Core {cpu_idx}");
-            cpu_idx += 1;
-            l
-        };
-        sensors.push((key.to_string(), label, round1(f64::from(t))));
+fn read_sensor_batch(groups: &[&[DiscoveredTempSensor]], conn: u32) -> Vec<(String, String, f64)> {
+    let total: usize = groups.iter().map(|g| g.len()).sum();
+    if total == 0 {
+        return Vec::new();
     }
 
-    let (gpu_primary, gpu_secondary) = arch_temp_key_order(GPU_APPLE_SILICON_KEYS, GPU_INTEL_KEYS);
-    for (gpu_idx, (key, t)) in (1..).zip(read_temp_keys(
-        supported_gpu_keys(),
-        gpu_primary,
-        gpu_secondary,
-    )) {
-        sensors.push((
-            key.to_string(),
-            format!("GPU {gpu_idx}"),
-            round1(f64::from(t)),
-        ));
+    let mut keys = Vec::with_capacity(total);
+    let mut vals = vec![0.0_f32; total];
+    let mut ok = vec![0_u8; total];
+    for group in groups {
+        for s in *group {
+            keys.push(s.fourcc);
+        }
     }
 
-    if !include_chassis {
-        return sensors;
+    unsafe {
+        SMCReadFloatBatch(
+            keys.as_ptr(),
+            vals.as_mut_ptr(),
+            ok.as_mut_ptr(),
+            total as c_int,
+            conn,
+        );
     }
 
-    let discovered_chassis = supported_chassis_keys();
-    let chassis_keys = if discovered_chassis.is_empty() {
-        CHASSIS_SMC_KEYS
-    } else {
-        discovered_chassis
-    };
-    for &(key, label) in chassis_keys {
-        if let Some(t) = read_smc_key(key) {
-            if t > 10.0 && t < 125.0 {
-                sensors.push((key.to_string(), label.to_string(), round1(f64::from(t))));
+    let mut sensors = Vec::with_capacity(total);
+    let mut idx = 0;
+    for group in groups {
+        for s in *group {
+            if ok[idx] != 0 {
+                let t = vals[idx];
+                if t > s.min_temp && t < 125.0 {
+                    sensors.push((s.key.to_string(), s.label.clone(), round1(f64::from(t))));
+                }
             }
+            idx += 1;
         }
     }
     sensors
 }
 
+fn collect_sensors(include_chassis: bool) -> Vec<(String, String, f64)> {
+    let Some(conn) = smc_connection() else {
+        return Vec::new();
+    };
+    let cpu = supported_cpu_sensors(conn);
+    let gpu = supported_gpu_sensors(conn);
+    let chassis = if include_chassis {
+        supported_chassis_sensors(conn)
+    } else {
+        &[]
+    };
+    read_sensor_batch(&[cpu, gpu, chassis], conn)
+}
+
 pub fn get_all_sensors() -> Vec<(String, String, f64)> {
     collect_sensors(true)
+}
+
+fn collect_tray_sensors_with_cache(
+    cache: &Mutex<TrayChassisCache>,
+    now: Instant,
+    has_chassis: bool,
+    read_core: impl FnOnce() -> Vec<(String, String, f64)>,
+    read_all: impl FnOnce() -> Vec<(String, String, f64)>,
+) -> Vec<(String, String, f64)> {
+    if !has_chassis {
+        return read_core();
+    }
+    let cached_chassis = cache.lock().ok().and_then(|guard| {
+        let (at, readings) = guard.as_ref()?;
+        (now.saturating_duration_since(*at) < TRAY_CHASSIS_TTL).then(|| readings.clone())
+    });
+
+    if let Some(mut chassis_readings) = cached_chassis {
+        let mut sensors = read_core();
+        sensors.append(&mut chassis_readings);
+        return sensors;
+    }
+
+    let core_and_chassis = read_all();
+    let core_len = core_and_chassis
+        .iter()
+        .position(|(k, _, _)| !is_cpu_sensor_key(k) && !is_gpu_sensor_key(k))
+        .unwrap_or(core_and_chassis.len());
+    let chassis_fresh = core_and_chassis[core_len..].to_vec();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, chassis_fresh));
+    }
+    core_and_chassis
+}
+
+/// Tray telemetry path: reads CPU and GPU die temperatures live on every call,
+/// while reusing slow-changing chassis sensor readings within `TRAY_CHASSIS_TTL`
+/// (<5 s policy staleness window) to reduce AppleSMC kernel calls.
+pub fn get_tray_sensors() -> Vec<(String, String, f64)> {
+    let Some(conn) = smc_connection() else {
+        return Vec::new();
+    };
+    let cpu = supported_cpu_sensors(conn);
+    let gpu = supported_gpu_sensors(conn);
+    let chassis = supported_chassis_sensors(conn);
+    let cache = TRAY_CHASSIS_CACHE.get_or_init(|| Mutex::new(None));
+    collect_tray_sensors_with_cache(
+        cache,
+        Instant::now(),
+        !chassis.is_empty(),
+        || read_sensor_batch(&[cpu, gpu], conn),
+        || read_sensor_batch(&[cpu, gpu, chassis], conn),
+    )
 }
 
 /// Read only CPU and GPU temperature sensors (skipping chassis sensors for fast telemetry exports).
@@ -356,9 +465,16 @@ fn cached_fan_count() -> Result<i32, String> {
     Ok(count)
 }
 
+#[inline]
+fn fan_key_fourcc(index: i32, suffix: [u8; 2]) -> u32 {
+    let digit = b'0' + (index as u8);
+    ((b'F' as u32) << 24) | ((digit as u32) << 16) | ((suffix[0] as u32) << 8) | (suffix[1] as u32)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn collect_fan_readings_cached(
     count: i32,
-    static_cache: &mut HashMap<i32, FanStaticMetadata>,
+    static_cache: &mut std::collections::HashMap<i32, FanStaticMetadata>,
     read: &impl Fn(&str) -> Option<f32>,
 ) -> Result<Vec<FanReading>, String> {
     if count < 0 {
@@ -413,31 +529,6 @@ fn collect_fan_readings_cached(
     Ok(fans)
 }
 
-fn collect_fan_speeds_fast(
-    count: i32,
-    read: &impl Fn(&str) -> Option<f32>,
-) -> Result<Vec<FanReading>, String> {
-    if count < 0 {
-        return Err("hardware fan count is unavailable".into());
-    }
-    let mut fans = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let speed_rpm = read(&format!("F{i}Ac"))
-            .map(|v| v.round() as i32)
-            .ok_or_else(|| format!("declared fan {i} reports no speed"))?;
-        fans.push(FanReading {
-            id: i as usize,
-            label: fan_label(count, i),
-            speed_rpm,
-            min_speed_rpm: None,
-            max_speed_rpm: None,
-            target_speed_rpm: None,
-            mode: None,
-        });
-    }
-    Ok(fans)
-}
-
 // Reads the declared fans keyed by the checked hardware count. A fan that was
 // counted but no longer reports a speed is an error, not a partial reading:
 // the policy must never heartbeat a missing controlled fan.
@@ -446,26 +537,155 @@ fn collect_fan_readings(
     count: i32,
     read: impl Fn(&str) -> Option<f32>,
 ) -> Result<Vec<FanReading>, String> {
-    collect_fan_readings_cached(count, &mut HashMap::new(), &read)
+    collect_fan_readings_cached(count, &mut std::collections::HashMap::new(), &read)
 }
 
 pub fn get_fan_readings() -> Result<Vec<FanReading>, String> {
     let count = cached_fan_count()?;
-    let cache = FAN_STATIC_METADATA.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut local_cache = cache.lock().map(|g| g.clone()).unwrap_or_default();
-    let result = collect_fan_readings_cached(count, &mut local_cache, &read_smc_key);
-    if result.is_ok() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = local_cache;
-        }
+    if count < 0 {
+        return Err("hardware fan count is unavailable".into());
     }
-    result
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let conn = smc_connection().ok_or_else(|| "SMC access is unavailable".to_string())?;
+    let n = (count as usize).min(10);
+
+    let cache = FAN_STATIC_METADATA.get_or_init(|| Mutex::new([FanStaticSlot::default(); 10]));
+    let mut slots = { *cache.lock().unwrap() };
+
+    let mut keys = Vec::with_capacity(n * 3);
+    let mut need_probe_mode = false;
+    for (i, slot) in slots.iter_mut().enumerate().take(n) {
+        let idx = i as i32;
+        if !slot.initialized {
+            slot.meta.min_speed_rpm =
+                read_smc_fourcc(fan_key_fourcc(idx, *b"Mn"), conn).map(|v| v.round() as i32);
+            slot.meta.max_speed_rpm =
+                read_smc_fourcc(fan_key_fourcc(idx, *b"Mx"), conn).map(|v| v.round() as i32);
+            if read_smc_fourcc(fan_key_fourcc(idx, *b"Md"), conn).is_some() {
+                slot.meta.mode_key_lowercase = Some(false);
+            } else if read_smc_fourcc(fan_key_fourcc(idx, *b"md"), conn).is_some() {
+                slot.meta.mode_key_lowercase = Some(true);
+            } else {
+                need_probe_mode = true;
+            }
+            slot.initialized = true;
+        } else if slot.meta.mode_key_lowercase.is_none() {
+            need_probe_mode = true;
+        }
+        keys.push(fan_key_fourcc(idx, *b"Ac"));
+        keys.push(fan_key_fourcc(idx, *b"Tg"));
+        let mode_suffix = match slot.meta.mode_key_lowercase {
+            Some(true) => *b"md",
+            _ => *b"Md",
+        };
+        keys.push(fan_key_fourcc(idx, mode_suffix));
+    }
+
+    let total = keys.len();
+    let mut vals = vec![0.0_f32; total];
+    let mut ok = vec![0_u8; total];
+    unsafe {
+        SMCReadFloatBatch(
+            keys.as_ptr(),
+            vals.as_mut_ptr(),
+            ok.as_mut_ptr(),
+            total as c_int,
+            conn,
+        );
+    }
+
+    let mut fans = Vec::with_capacity(n);
+    for (i, slot) in slots.iter_mut().enumerate().take(n) {
+        let idx = i as i32;
+        let base = i * 3;
+        if ok[base] == 0 || !(0.0..65535.0).contains(&vals[base]) {
+            return Err(format!("declared fan {i} reports no speed"));
+        }
+        let speed_rpm = vals[base].round() as i32;
+        let target_speed_rpm = (ok[base + 1] != 0 && (0.0..65535.0).contains(&vals[base + 1]))
+            .then(|| vals[base + 1].round() as i32);
+
+        let raw_mode = if ok[base + 2] != 0 && (0.0..65535.0).contains(&vals[base + 2]) {
+            if slot.meta.mode_key_lowercase.is_none() {
+                slot.meta.mode_key_lowercase = Some(false);
+            }
+            Some(vals[base + 2])
+        } else if need_probe_mode && slot.meta.mode_key_lowercase.is_none() {
+            read_smc_fourcc(fan_key_fourcc(idx, *b"md"), conn).inspect(|_| {
+                slot.meta.mode_key_lowercase = Some(true);
+            })
+        } else {
+            None
+        };
+        let mode = raw_mode.map(|v| {
+            if (v as i32) == 1 {
+                FanMode::Manual
+            } else {
+                FanMode::SystemAuto
+            }
+        });
+
+        fans.push(FanReading {
+            id: i,
+            label: fan_label(count, idx),
+            speed_rpm,
+            min_speed_rpm: slot.meta.min_speed_rpm,
+            max_speed_rpm: slot.meta.max_speed_rpm,
+            target_speed_rpm,
+            mode,
+        });
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = slots;
+    }
+    Ok(fans)
 }
 
 /// Read only live RPM (`F{i}Ac`) per fan for telemetry export paths.
 pub fn get_fan_speeds_fast() -> Result<Vec<FanReading>, String> {
     let count = cached_fan_count()?;
-    collect_fan_speeds_fast(count, &read_smc_key)
+    if count < 0 {
+        return Err("hardware fan count is unavailable".into());
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let conn = smc_connection().ok_or_else(|| "SMC access is unavailable".to_string())?;
+    let n = (count as usize).min(10);
+    let mut keys = [0_u32; 10];
+    let mut vals = [0.0_f32; 10];
+    let mut ok = [0_u8; 10];
+    for (i, key) in keys.iter_mut().enumerate().take(n) {
+        *key = fan_key_fourcc(i as i32, *b"Ac");
+    }
+    unsafe {
+        SMCReadFloatBatch(
+            keys.as_ptr(),
+            vals.as_mut_ptr(),
+            ok.as_mut_ptr(),
+            n as c_int,
+            conn,
+        );
+    }
+    let mut fans = Vec::with_capacity(n);
+    for i in 0..n {
+        if ok[i] == 0 || !(0.0..65535.0).contains(&vals[i]) {
+            return Err(format!("declared fan {i} reports no speed"));
+        }
+        fans.push(FanReading {
+            id: i,
+            label: fan_label(count, i as i32),
+            speed_rpm: vals[i].round() as i32,
+            min_speed_rpm: None,
+            max_speed_rpm: None,
+            target_speed_rpm: None,
+            mode: None,
+        });
+    }
+    Ok(fans)
 }
 
 pub fn get_battery_reading() -> Result<Option<BatteryReading>, String> {
@@ -567,5 +787,139 @@ mod tests {
         assert_eq!(second[0].min_speed_rpm, Some(1200));
         assert_eq!(second[0].mode, Some(FanMode::SystemAuto));
         assert_eq!(calls.get(), 3); // Only Ac, Tg, md
+    }
+
+    #[test]
+    fn fourcc_helpers_encode_expected_big_endian_tags() {
+        assert_eq!(super::fourcc("Tp01"), 0x5470_3031);
+        assert_eq!(super::fan_key_fourcc(0, *b"Ac"), super::fourcc("F0Ac"));
+        assert_eq!(super::fan_key_fourcc(1, *b"md"), super::fourcc("F1md"));
+    }
+
+    #[test]
+    fn tray_chassis_cache_reuses_chassis_within_ttl_and_keeps_core_live() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let cache = Mutex::new(None);
+        let t0 = Instant::now();
+        let first = super::collect_tray_sensors_with_cache(
+            &cache,
+            t0,
+            true,
+            || panic!("cold cache should read all sensors"),
+            || {
+                vec![
+                    ("Tp01".into(), "P-Core 1".into(), 60.0),
+                    ("Tg04".into(), "GPU 1".into(), 52.0),
+                    ("TH0a".into(), "SSD NAND A".into(), 35.0),
+                ]
+            },
+        );
+        assert_eq!(first.len(), 3);
+
+        // Within TTL: core temps are read live, chassis comes from cache.
+        let second = super::collect_tray_sensors_with_cache(
+            &cache,
+            t0 + Duration::from_secs(2),
+            true,
+            || {
+                vec![
+                    ("Tp01".into(), "P-Core 1".into(), 65.0),
+                    ("Tg04".into(), "GPU 1".into(), 54.0),
+                ]
+            },
+            || panic!("warm cache should not re-read chassis"),
+        );
+        assert_eq!(second[0].2, 65.0);
+        assert_eq!(second[2], ("TH0a".into(), "SSD NAND A".into(), 35.0));
+
+        // After TTL: refreshes all sensors.
+        let third = super::collect_tray_sensors_with_cache(
+            &cache,
+            t0 + Duration::from_secs(5),
+            true,
+            || panic!("expired cache should refresh chassis"),
+            || {
+                vec![
+                    ("Tp01".into(), "P-Core 1".into(), 63.0),
+                    ("Tg04".into(), "GPU 1".into(), 53.0),
+                    ("TH0a".into(), "SSD NAND A".into(), 36.0),
+                ]
+            },
+        );
+        assert_eq!(third[2].2, 36.0);
+    }
+
+    #[test]
+    #[ignore = "live host smc timing diagnostic"]
+    fn live_host_smc_timing() {
+        use std::time::Instant;
+        // Warm up discovery caches
+        let _ = super::get_all_sensors();
+        let _ = super::get_tray_sensors();
+        let _ = super::get_fan_readings();
+        let _ = super::get_battery_reading();
+        let _ = super::get_system_power_watts();
+
+        let n = 20;
+        let mut t_temp = Vec::with_capacity(n);
+        let mut t_tray = Vec::with_capacity(n);
+        let mut t_fan = Vec::with_capacity(n);
+        let mut t_bat = Vec::with_capacity(n);
+        let mut t_pwr = Vec::with_capacity(n);
+        let mut t_tray_total = Vec::with_capacity(n);
+
+        for _ in 0..n {
+            let s0 = Instant::now();
+            let s_t = super::get_all_sensors();
+            let d_temp = s0.elapsed().as_secs_f64() * 1000.0;
+
+            let st = Instant::now();
+            let s_tr = super::get_tray_sensors();
+            let d_tray = st.elapsed().as_secs_f64() * 1000.0;
+
+            let s1 = Instant::now();
+            let _ = super::get_fan_readings();
+            let d_fan = s1.elapsed().as_secs_f64() * 1000.0;
+
+            let s2 = Instant::now();
+            let _ = super::get_battery_reading();
+            let d_bat = s2.elapsed().as_secs_f64() * 1000.0;
+
+            let d_tray_total = d_tray + d_fan + d_bat;
+
+            let s3 = Instant::now();
+            let _ = super::get_system_power_watts();
+            let d_pwr = s3.elapsed().as_secs_f64() * 1000.0;
+
+            t_temp.push(d_temp);
+            t_tray.push(d_tray);
+            t_fan.push(d_fan);
+            t_bat.push(d_bat);
+            t_pwr.push(d_pwr);
+            t_tray_total.push(d_tray_total);
+            assert!(!s_t.is_empty());
+            assert_eq!(s_tr.len(), s_t.len());
+        }
+        for v in [
+            &mut t_temp,
+            &mut t_tray,
+            &mut t_fan,
+            &mut t_bat,
+            &mut t_pwr,
+            &mut t_tray_total,
+        ] {
+            v.sort_by(f64::total_cmp);
+        }
+        println!(
+            "SMC warm p50 (n={n}): all_temps={:.2}ms tray_temps={:.2}ms fans={:.2}ms battery={:.2}ms tray_total={:.2}ms sys_power={:.2}ms",
+            t_temp[n / 2],
+            t_tray[n / 2],
+            t_fan[n / 2],
+            t_bat[n / 2],
+            t_tray_total[n / 2],
+            t_pwr[n / 2],
+        );
     }
 }

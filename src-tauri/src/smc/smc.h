@@ -87,6 +87,8 @@ float _strtof(unsigned char *str, int size, int e);
 
 kern_return_t SMCOpen(io_connect_t *conn);
 kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val, io_connect_t conn);
+int SMCReadFloatKey(UInt32 key, io_connect_t conn, float *outVal);
+int SMCReadFloatBatch(const UInt32 *keys, float *outVals, uint8_t *outOk, int count, io_connect_t conn);
 kern_return_t SMCWriteKey(SMCVal_t writeVal, io_connect_t conn);
 kern_return_t SMCGetKeyInfo(UInt32 key, SMCKeyData_keyInfo_t *keyInfo, io_connect_t conn);
 void SMCClearKeyInfoCache(void);

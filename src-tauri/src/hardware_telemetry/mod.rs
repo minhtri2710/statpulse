@@ -5,7 +5,7 @@ pub mod snapshot;
 use adapters::{
     iokit::IokitAdapter,
     process::ProcessAdapter,
-    smc::{SmcAdapter, SmcMetricsAdapter},
+    smc::{SmcAdapter, SmcMetricsAdapter, SmcTrayAdapter},
 };
 use contract::{
     Availability, BatteryReading, FanActuationStatus, HardwareTelemetrySnapshot, ProcessReading,
@@ -61,7 +61,7 @@ pub fn capture_now(fan_actuation_status: FanActuationStatus) -> HardwareTelemetr
 /// Background tray capture: reuses cached top processes if fresh, otherwise
 /// skips spawning `/bin/ps` while the UI is hidden.
 pub fn capture_tray_now(fan_actuation_status: FanActuationStatus) -> HardwareTelemetrySnapshot {
-    HardwareTelemetry::new(SmcAdapter, IokitAdapter, CachedOnlyProcessAdapter)
+    HardwareTelemetry::new(SmcTrayAdapter, IokitAdapter, CachedOnlyProcessAdapter)
         .capture(fan_actuation_status, crate::clock::now_unix_ms())
 }
 

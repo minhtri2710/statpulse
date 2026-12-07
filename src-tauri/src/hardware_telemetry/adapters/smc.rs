@@ -8,6 +8,9 @@ use crate::smc;
 pub struct SmcAdapter;
 
 #[derive(Clone, Copy, Default)]
+pub struct SmcTrayAdapter;
+
+#[derive(Clone, Copy, Default)]
 pub struct SmcMetricsAdapter;
 
 fn temperatures_from(sensors_raw: Vec<(String, String, f64)>) -> Availability<TemperatureReadings> {
@@ -74,6 +77,16 @@ fn fans_from(
 impl SmcTelemetryAdapter for SmcAdapter {
     fn temperatures(&self) -> Availability<TemperatureReadings> {
         temperatures_from(smc::get_all_sensors())
+    }
+
+    fn fans(&self) -> Availability<Vec<FanReading>> {
+        fans_from(smc::get_fan_readings)
+    }
+}
+
+impl SmcTelemetryAdapter for SmcTrayAdapter {
+    fn temperatures(&self) -> Availability<TemperatureReadings> {
+        temperatures_from(smc::get_tray_sensors())
     }
 
     fn fans(&self) -> Availability<Vec<FanReading>> {
