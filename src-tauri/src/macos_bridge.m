@@ -1597,3 +1597,230 @@ int sp_list_uid_processes_native(NativeUidProcC *out, int max_count) {
     free(pids);
     return written;
 }
+
+typedef struct {
+    char name[128];
+    char device_type[32];
+    uint8_t connected;
+    uint8_t has_battery;
+    uint8_t battery_percent;
+    uint8_t has_rssi;
+    int32_t rssi;
+} NativeBluetoothDeviceC;
+
+static const char *bt_device_type_name(uint32_t major, uint32_t minor) {
+    switch (major) {
+        case 1: return "Computer";
+        case 2: return "Phone";
+        case 4:
+            switch (minor) {
+                case 1: return "Headset";
+                case 2: return "Handsfree";
+                case 4: return "Microphone";
+                case 5: return "Speaker";
+                case 6: return "Headphones";
+                case 7: return "Portable Audio";
+                case 8: return "Car Audio";
+                case 10: return "HiFi Audio";
+                default: return "Audio";
+            }
+        case 5: {
+            uint32_t low = minor & 0x0F;
+            uint32_t high = minor & 0x30;
+            if (low == 1 || low == 2) return "Gamepad";
+            if (high == 0x10) return "Keyboard";
+            if (high == 0x20) return "Mouse";
+            if (high == 0x30) return "Keyboard/Mouse";
+            return "Peripheral";
+        }
+        case 6: return "Imaging";
+        case 7: return "Wearable";
+        default: return "Bluetooth";
+    }
+}
+
+static void normalize_bt_addr(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 1 < dst_sz; i++) {
+        char c = src[i];
+        if (c == ':' || c == '-') continue;
+        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static int lookup_iokit_hid_bt_battery(const char *norm_addr) {
+    if (!norm_addr || norm_addr[0] == '\0') return -1;
+    io_iterator_t iter = 0;
+    CFMutableDictionaryRef matching = IOServiceMatching("AppleDeviceManagementHIDEventService");
+    if (!matching || IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) != KERN_SUCCESS) {
+        return -1;
+    }
+    int found = -1;
+    io_object_t svc = 0;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        CFTypeRef addrRef = IORegistryEntryCreateCFProperty(svc, CFSTR("DeviceAddress"), kCFAllocatorDefault, 0);
+        if (addrRef) {
+            if (CFGetTypeID(addrRef) == CFStringGetTypeID()) {
+                char buf[64] = {0};
+                if (CFStringGetCString((CFStringRef)addrRef, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                    char cand[64] = {0};
+                    normalize_bt_addr(buf, cand, sizeof(cand));
+                    if (strcmp(cand, norm_addr) == 0) {
+                        CFTypeRef batRef = IORegistryEntryCreateCFProperty(svc, CFSTR("BatteryPercent"), kCFAllocatorDefault, 0);
+                        if (batRef) {
+                            int val = -1;
+                            if (CFGetTypeID(batRef) == CFNumberGetTypeID() &&
+                                CFNumberGetValue((CFNumberRef)batRef, kCFNumberIntType, &val) &&
+                                val >= 0 && val <= 100) {
+                                found = val;
+                            }
+                            CFRelease(batRef);
+                        }
+                    }
+                }
+            }
+            CFRelease(addrRef);
+        }
+        IOObjectRelease(svc);
+        if (found >= 0) break;
+    }
+    IOObjectRelease(iter);
+    return found;
+}
+
+static uint8_t call_u8_sel(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) return 0;
+    IMP imp = [obj methodForSelector:sel];
+    if (!imp) return 0;
+    typedef uint8_t (*Fn)(id, SEL);
+    return ((Fn)imp)(obj, sel);
+}
+
+static int8_t call_i8_sel(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) return 0;
+    IMP imp = [obj methodForSelector:sel];
+    if (!imp) return 0;
+    typedef int8_t (*Fn)(id, SEL);
+    return ((Fn)imp)(obj, sel);
+}
+
+static uint32_t call_u32_sel(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) return 0;
+    IMP imp = [obj methodForSelector:sel];
+    if (!imp) return 0;
+    typedef uint32_t (*Fn)(id, SEL);
+    return ((Fn)imp)(obj, sel);
+}
+
+static long call_long_sel(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) return 0;
+    IMP imp = [obj methodForSelector:sel];
+    if (!imp) return 0;
+    typedef long (*Fn)(id, SEL);
+    return ((Fn)imp)(obj, sel);
+}
+
+int sp_list_bluetooth_devices_native(NativeBluetoothDeviceC *out, int max_count) {
+    if (!out || max_count <= 0) return -1;
+    static void *bt_handle = NULL;
+    static int bt_init = 0;
+    if (!bt_init) {
+        bt_init = 1;
+        bt_handle = dlopen("/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", RTLD_LAZY);
+    }
+    if (!bt_handle) return -1;
+
+    @autoreleasepool {
+        Class devCls = NSClassFromString(@"IOBluetoothDevice");
+        SEL pairedSel = @selector(pairedDevices);
+        if (!devCls || ![devCls respondsToSelector:pairedSel]) {
+            return -1;
+        }
+        IMP pairedImp = [devCls methodForSelector:pairedSel];
+        typedef NSArray *(*PairedFn)(id, SEL);
+        NSArray *devs = ((PairedFn)pairedImp)(devCls, pairedSel);
+        if (!devs) return 0;
+
+        SEL nameSel = @selector(name);
+        SEL addrSel = @selector(addressString);
+        SEL connSel = @selector(isConnected);
+        SEL majSel = @selector(deviceClassMajor);
+        SEL minSel = @selector(deviceClassMinor);
+        SEL rssiSel = @selector(RSSI);
+        SEL batSingleSel = @selector(batteryPercentSingle);
+        SEL batCombSel = @selector(batteryPercentCombined);
+        SEL batLeftSel = @selector(batteryPercentLeft);
+        SEL batRightSel = @selector(batteryPercentRight);
+        SEL batHeadsetSel = @selector(headsetBattery);
+
+        int written = 0;
+        for (id dev in devs) {
+            if (written >= max_count) break;
+            NSString *nsName = nil;
+            if ([dev respondsToSelector:nameSel]) {
+                IMP imp = [dev methodForSelector:nameSel];
+                typedef NSString *(*StrFn)(id, SEL);
+                nsName = ((StrFn)imp)(dev, nameSel);
+            }
+            if (!nsName || nsName.length == 0) {
+                if ([dev respondsToSelector:addrSel]) {
+                    IMP imp = [dev methodForSelector:addrSel];
+                    typedef NSString *(*StrFn)(id, SEL);
+                    nsName = ((StrFn)imp)(dev, addrSel);
+                }
+            }
+            if (!nsName || nsName.length == 0) continue;
+
+            uint8_t connected = call_u8_sel(dev, connSel) ? 1 : 0;
+            uint32_t major = call_u32_sel(dev, majSel);
+            uint32_t minor = call_u32_sel(dev, minSel);
+            const char *dtype = bt_device_type_name(major, minor);
+
+            NativeBluetoothDeviceC item = {0};
+            snprintf(item.name, sizeof(item.name), "%s", [nsName UTF8String]);
+            snprintf(item.device_type, sizeof(item.device_type), "%s", dtype);
+            item.connected = connected;
+
+            if (connected) {
+                int8_t rssi = call_i8_sel(dev, rssiSel);
+                if (rssi < 0 && rssi != 127) {
+                    item.has_rssi = 1;
+                    item.rssi = (int32_t)rssi;
+                }
+
+                int bat = -1;
+                if ([dev respondsToSelector:addrSel]) {
+                    IMP imp = [dev methodForSelector:addrSel];
+                    typedef NSString *(*StrFn)(id, SEL);
+                    NSString *addr = ((StrFn)imp)(dev, addrSel);
+                    if (addr && addr.length > 0) {
+                        char norm[64] = {0};
+                        normalize_bt_addr([addr UTF8String], norm, sizeof(norm));
+                        bat = lookup_iokit_hid_bt_battery(norm);
+                    }
+                }
+                if (bat < 0) {
+                    uint8_t b = call_u8_sel(dev, batSingleSel);
+                    if (b == 0 || b > 100) b = call_u8_sel(dev, batCombSel);
+                    if (b == 0 || b > 100) b = call_u8_sel(dev, batLeftSel);
+                    if (b == 0 || b > 100) b = call_u8_sel(dev, batRightSel);
+                    if (b > 0 && b <= 100) {
+                        bat = (int)b;
+                    } else {
+                        long hb = call_long_sel(dev, batHeadsetSel);
+                        if (hb > 0 && hb <= 100) bat = (int)hb;
+                    }
+                }
+                if (bat >= 0 && bat <= 100) {
+                    item.has_battery = 1;
+                    item.battery_percent = (uint8_t)bat;
+                }
+            }
+
+            out[written++] = item;
+        }
+        return written;
+    }
+}

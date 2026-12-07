@@ -94,8 +94,9 @@ const DEVICES_CACHE_TTL: Duration = Duration::from_millis(2500);
 static DEVICES_CACHE: Mutex<Option<(Instant, DevicesSnapshot)>> = Mutex::new(None);
 static BLUETOOTH_CACHE: Mutex<Option<(Instant, Vec<BluetoothDeviceItem>)>> = Mutex::new(None);
 
-/// Polls only Bluetooth devices (`system_profiler SPBluetoothDataType -json`),
-/// skipping USB and SmartBattery `ioreg` probes.
+/// Polls only Bluetooth devices natively via `IOBluetooth` + IOKit battery
+/// lookup, falling back to `system_profiler SPBluetoothDataType -json` only if
+/// the native framework is unavailable.
 pub fn collect_bluetooth_devices() -> Vec<BluetoothDeviceItem> {
     let mut guard = BLUETOOTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((captured_at, cached)) = guard.as_ref() {
@@ -103,12 +104,27 @@ pub fn collect_bluetooth_devices() -> Vec<BluetoothDeviceItem> {
             return cached.clone();
         }
     }
-    let raw = cmd_stdout(
-        "/usr/sbin/system_profiler",
-        &["SPBluetoothDataType", "-json"],
-    )
-    .unwrap_or_default();
-    let items = parse_bluetooth_profiler_json(&raw);
+    let items = if let Some(native) = crate::macos_bridge::list_bluetooth_devices_native() {
+        let mut mapped: Vec<BluetoothDeviceItem> = native
+            .into_iter()
+            .map(|d| BluetoothDeviceItem {
+                name: d.name,
+                device_type: d.device_type,
+                connected: d.connected,
+                battery_percent: d.battery_percent,
+                rssi: d.rssi,
+            })
+            .collect();
+        mapped.sort_by_key(|a| std::cmp::Reverse(a.connected));
+        mapped
+    } else {
+        let raw = cmd_stdout(
+            "/usr/sbin/system_profiler",
+            &["SPBluetoothDataType", "-json"],
+        )
+        .unwrap_or_default();
+        parse_bluetooth_profiler_json(&raw)
+    };
     *guard = Some((Instant::now(), items.clone()));
     items
 }
@@ -604,5 +620,41 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let metrics = crate::macos_bridge::sample_apple_silicon_metrics();
         assert!(metrics.is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn native_bluetooth_matches_system_profiler() {
+        let _ = crate::macos_bridge::list_bluetooth_devices_native();
+        let t0 = Instant::now();
+        let native = crate::macos_bridge::list_bluetooth_devices_native()
+            .expect("IOBluetooth pairedDevices available");
+        let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let raw = cmd_stdout(
+            "/usr/sbin/system_profiler",
+            &["SPBluetoothDataType", "-json"],
+        )
+        .unwrap_or_default();
+        let prof = parse_bluetooth_profiler_json(&raw);
+        let prof_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "BT parity: native={} ({native_ms:.2}ms) vs profiler={} ({prof_ms:.2}ms)",
+            native.len(),
+            prof.len()
+        );
+        let native_conn: Vec<_> = native
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| d.name.as_str())
+            .collect();
+        let prof_conn: Vec<_> = prof
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(native_conn, prof_conn);
     }
 }

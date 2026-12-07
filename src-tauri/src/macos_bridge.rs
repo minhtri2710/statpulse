@@ -85,6 +85,15 @@ pub struct NativeUidProc {
     pub comm: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NativeBluetoothDevice {
+    pub name: String,
+    pub device_type: String,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
+    pub rssi: Option<i32>,
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::{AppleSiliconMetrics, NativeAudioDevice, NativeWifiReading};
@@ -192,6 +201,24 @@ mod native {
         }
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeBluetoothDeviceC {
+        name: [c_char; 128],
+        device_type: [c_char; 32],
+        connected: u8,
+        has_battery: u8,
+        battery_percent: u8,
+        has_rssi: u8,
+        rssi: i32,
+    }
+
+    impl Default for NativeBluetoothDeviceC {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
     extern "C" {
         fn sp_sample_apple_silicon_metrics(out: *mut AppleSiliconMetricsC) -> c_int;
         fn sp_read_thermal_pressure_level() -> c_int;
@@ -232,6 +259,10 @@ mod native {
         fn sp_is_any_mic_active_native() -> c_int;
         fn sp_is_any_camera_active_native() -> c_int;
         fn sp_list_uid_processes_native(out: *mut NativeUidProcC, max_count: c_int) -> c_int;
+        fn sp_list_bluetooth_devices_native(
+            out: *mut NativeBluetoothDeviceC,
+            max_count: c_int,
+        ) -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -525,6 +556,40 @@ mod native {
                 .collect(),
         )
     }
+
+    pub fn list_bluetooth_devices_native() -> Option<Vec<super::NativeBluetoothDevice>> {
+        let mut raw = vec![NativeBluetoothDeviceC::default(); 64];
+        let count =
+            unsafe { sp_list_bluetooth_devices_native(raw.as_mut_ptr(), raw.len() as c_int) };
+        if count < 0 {
+            return None;
+        }
+        let n = (count as usize).min(raw.len());
+        Some(
+            raw.into_iter()
+                .take(n)
+                .map(|r| {
+                    let name = unsafe { CStr::from_ptr(r.name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let device_type = unsafe { CStr::from_ptr(r.device_type.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    super::NativeBluetoothDevice {
+                        name,
+                        device_type: if device_type.is_empty() {
+                            "Bluetooth".to_string()
+                        } else {
+                            device_type
+                        },
+                        connected: r.connected != 0,
+                        battery_percent: (r.has_battery != 0).then_some(r.battery_percent),
+                        rssi: (r.has_rssi != 0).then_some(r.rssi),
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -618,13 +683,17 @@ mod native {
     pub fn list_uid_processes_native() -> Option<Vec<super::NativeUidProc>> {
         None
     }
+
+    pub fn list_bluetooth_devices_native() -> Option<Vec<super::NativeBluetoothDevice>> {
+        None
+    }
 }
 
 pub use native::{
     audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
     is_any_camera_active_native, is_any_mic_active_native, list_audio_devices,
-    list_audio_processes, list_uid_processes_native, post_user_notification,
-    read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
+    list_audio_processes, list_bluetooth_devices_native, list_uid_processes_native,
+    post_user_notification, read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
     read_now_playing_mediaremote, read_proc_rusage, rebind_audio_taps_to_default_output,
     register_global_hotkey, register_mic_mute_hotkey, sample_apple_silicon_metrics,
     set_app_audio_volume, set_default_audio_device, set_input_mute_native, set_native_audio_volume,
