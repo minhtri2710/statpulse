@@ -18,7 +18,7 @@ interface NavigationRailProps {
   keepAwakeActive: boolean;
 }
 
-export const NavigationRail: React.FC<NavigationRailProps> = ({
+export const NavigationRail: React.FC<NavigationRailProps> = React.memo(({
   activeTab,
   setActiveTab,
   enabledFeatures,
@@ -95,7 +95,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
       </button>
     </nav>
   );
-};
+});
 
 interface HeaderProps {
   activeTab: AppTab;
@@ -119,7 +119,7 @@ const POLICY_BADGES: Record<ThermalPolicyMode, string> = Object.fromEntries(
   POLICY_MODES.map((mode) => [mode.id, `★ ${mode.short}`]),
 ) as Record<ThermalPolicyMode, string>;
 
-export const Header: React.FC<HeaderProps> = ({
+export const Header: React.FC<HeaderProps> = React.memo(({
   activeTab,
   enabledFeatures,
   hasAccess,
@@ -220,4 +220,4 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
     </div>
   );
-};
+});

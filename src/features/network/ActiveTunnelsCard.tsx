@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Terminal } from "lucide-react";
 import type { SshTunnelItem } from "../../types";
 
@@ -7,7 +8,11 @@ interface ActiveTunnelsCardProps {
   onTerminate: (pid: number, label: string) => Promise<unknown>;
 }
 
-export function ActiveTunnelsCard({ tunnels, actionLabel, onTerminate }: ActiveTunnelsCardProps) {
+export const ActiveTunnelsCard = memo(function ActiveTunnelsCard({
+  tunnels,
+  actionLabel,
+  onTerminate,
+}: ActiveTunnelsCardProps) {
   if (tunnels.length === 0) return null;
 
   return (
@@ -38,4 +43,4 @@ export function ActiveTunnelsCard({ tunnels, actionLabel, onTerminate }: ActiveT
       ))}
     </div>
   );
-}
+});

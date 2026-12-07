@@ -9,7 +9,7 @@ interface BatteryCardProps {
   healthPercent?: number | null;
 }
 
-export const BatteryCard: React.FC<BatteryCardProps> = ({ battery, unit, healthPercent = null }) => {
+export const BatteryCard: React.FC<BatteryCardProps> = React.memo(({ battery, unit, healthPercent = null }) => {
   if (!battery) return null;
 
   const formatTemp = (val: number) => {
@@ -64,4 +64,4 @@ export const BatteryCard: React.FC<BatteryCardProps> = ({ battery, unit, healthP
       </div>
     </div>
   );
-};
+});

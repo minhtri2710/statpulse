@@ -1,7 +1,8 @@
-import { formatTempShort } from "./display";
-import React from "react";
+import { memo, useId, useMemo } from "react";
 import { TrendingUp } from "lucide-react";
 import type { HistorySample, HistoryWindow } from "../../services/thermalHistory";
+import { buildTemperatureChartGeometry } from "./chartGeometry";
+import { formatTempShort } from "./display";
 
 interface TemperatureChartProps {
   history: HistorySample[];
@@ -9,35 +10,27 @@ interface TemperatureChartProps {
   unit: "C" | "F";
 }
 
-export const TemperatureChart: React.FC<TemperatureChartProps> = ({ history, windowLabel, unit }) => {
-  if (history.length < 2) return null;
+const CHART_WIDTH = 340;
+const CHART_HEIGHT = 64;
 
-  // Scale contains every retained point: bounds come from the data itself
-  // with padding, never a clamp that could invert the range.
-  const cpuVals = history.map((d) => d.cpu);
-  const gpuVals = history.flatMap((d) => (d.gpu === null ? [] : [d.gpu]));
-  const allVals = [...cpuVals, ...gpuVals];
-  const minTemp = Math.min(...allVals) - 5;
-  const maxTemp = Math.max(...allVals) + 5;
-  const range = maxTemp - minTemp || 1;
+export const TemperatureChart = memo(function TemperatureChart({
+  history,
+  windowLabel,
+  unit,
+}: TemperatureChartProps) {
+  const gradPrefix = useId();
+  const cpuGradientId = `${gradPrefix}-cpu`;
+  const gpuGradientId = `${gradPrefix}-gpu`;
 
-  const width = 340;
-  const height = 64;
+  const geometry = useMemo(
+    () => buildTemperatureChartGeometry(history, CHART_WIDTH, CHART_HEIGHT),
+    [history],
+  );
+  if (!geometry) return null;
 
-  const firstTime = history[0].time;
-  const lastTime = history[history.length - 1].time;
-  const duration = Math.max(1, lastTime - firstTime);
-  const getX = (idx: number) => ((history[idx].time - firstTime) / duration) * width;
-  const getY = (val: number) => height - ((val - minTemp) / range) * (height - 8) - 4;
-
-  const cpuPoints = history.map((d, i) => `${getX(i)},${getY(d.cpu)}`).join(" ");
-  const gpuPoints = history
-    .map((d, i) => (d.gpu === null ? null : `${getX(i)},${getY(d.gpu)}`))
-    .filter((point): point is string => point !== null)
-    .join(" ");
-
-  const latestCpu = history[history.length - 1]?.cpu ?? null;
-  const latestGpu = history[history.length - 1]?.gpu ?? null;
+  const { cpuPoints, gpuPoints, latestCpu, latestGpu } = geometry;
+  const width = CHART_WIDTH;
+  const height = CHART_HEIGHT;
 
   return (
     <div className="glass-card p-2.5 rounded-xl flex flex-col gap-1.5">
@@ -65,11 +58,11 @@ export const TemperatureChart: React.FC<TemperatureChartProps> = ({ history, win
           className="w-full h-full overflow-visible"
         >
           <defs>
-            <linearGradient id="cpuGradient" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={cpuGradientId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--acc)" stopOpacity="0.3" />
               <stop offset="100%" stopColor="var(--acc)" stopOpacity="0.0" />
             </linearGradient>
-            <linearGradient id="gpuGradient" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={gpuGradientId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--warn)" stopOpacity="0.25" />
               <stop offset="100%" stopColor="var(--warn)" stopOpacity="0.0" />
             </linearGradient>
@@ -94,7 +87,7 @@ export const TemperatureChart: React.FC<TemperatureChartProps> = ({ history, win
           />
           <polygon
             points={`0,${height} ${cpuPoints} ${width},${height}`}
-            fill="url(#cpuGradient)"
+            fill={`url(#${cpuGradientId})`}
           />
           <polyline
             fill="none"
@@ -110,7 +103,7 @@ export const TemperatureChart: React.FC<TemperatureChartProps> = ({ history, win
             <>
               <polygon
                 points={`0,${height} ${gpuPoints} ${width},${height}`}
-                fill="url(#gpuGradient)"
+                fill={`url(#${gpuGradientId})`}
               />
               <polyline
                 fill="none"
@@ -127,4 +120,4 @@ export const TemperatureChart: React.FC<TemperatureChartProps> = ({ history, win
       </div>
     </div>
   );
-};
+});

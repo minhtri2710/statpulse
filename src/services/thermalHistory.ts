@@ -37,6 +37,50 @@ export function appendLiveSample(
     .slice(-LIVE_SAMPLE_CAP);
 }
 
+/**
+ * Merges a batch of buffered live samples in one pass, matching sequential
+ * `appendLiveSample` semantics (including clock-rollback truncation) without
+ * quadratic intermediate array allocations.
+ */
+export function mergeLiveSamples(
+  previous: HistorySample[],
+  pending: readonly HistorySample[],
+): HistorySample[] {
+  if (pending.length === 0) return previous;
+  if (pending.length === 1) return appendLiveSample(previous, pending[0]);
+
+  let monotonic = true;
+  for (let i = 1; i < pending.length; i++) {
+    if (pending[i].time <= pending[i - 1].time) {
+      monotonic = false;
+      break;
+    }
+  }
+  if (!monotonic) {
+    let next = previous;
+    for (const sample of pending) {
+      next = appendLiveSample(next, sample);
+    }
+    return next;
+  }
+
+  const firstPendingTime = pending[0].time;
+  const lastPendingTime = pending[pending.length - 1].time;
+  const start = lastPendingTime - WINDOWS_MS["2m"];
+  const combined: HistorySample[] = [];
+  for (const row of previous) {
+    if (row.time >= start && row.time < firstPendingTime) {
+      combined.push(row);
+    }
+  }
+  for (const row of pending) {
+    if (row.time >= start) {
+      combined.push(row);
+    }
+  }
+  return combined.length > LIVE_SAMPLE_CAP ? combined.slice(-LIVE_SAMPLE_CAP) : combined;
+}
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }

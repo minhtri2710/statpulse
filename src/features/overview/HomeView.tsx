@@ -1,7 +1,7 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { Camera, Check, Copy, Stethoscope } from "lucide-react";
 import type { HistorySample, HistoryWindow } from "../../services/thermalHistory";
-import { formatMemory, formatRate, sparkPoints } from "../../services/format";
+import { formatMemory, formatRate, sparkPoints, sparkPointsFrom } from "../../services/format";
 import { fanSpeedPercent, formatTempShort } from "../thermals/display";
 import { HistoryWindowBar } from "../thermals/HistoryWindowBar";
 import { POLICY_MODES } from "../thermals/policyModes";
@@ -55,7 +55,7 @@ interface HomeViewProps {
   handleCleanupOrphans: () => Promise<void>;
 }
 
-export const HomeView = ({
+export const HomeView = memo(function HomeView({
   telemetry,
   extras,
   ports,
@@ -86,7 +86,7 @@ export const HomeView = ({
   handleSelectPolicyMode,
   handleTerminateProcess,
   handleCleanupOrphans,
-}: HomeViewProps) => {
+}: HomeViewProps) {
   const fan1 = fans[0];
   const recordingSession = recordedCount !== null;
   const peakCore = useMemo(() => {
@@ -144,6 +144,7 @@ export const HomeView = ({
     (batteryHeatGuard ? 1 : 0);
 
   const healthDiagnosis = useMemo(() => {
+    if (!showHealthReport) return [];
     const lines: string[] = [];
     if (cpuCelsius === null) {
       lines.push("• Thermal sensors: waiting for initial SMC sample.");
@@ -195,6 +196,7 @@ export const HomeView = ({
 
     return lines;
   }, [
+    showHealthReport,
     cpuCelsius,
     unit,
     fan1,
@@ -204,6 +206,31 @@ export const HomeView = ({
     exposedPorts.length,
     alerts.high_cpu_celsius,
   ]);
+
+  const cpuSpark = useMemo(
+    () => sparkPointsFrom(windowedHistory, (h) => h.cpu, 30),
+    [windowedHistory],
+  );
+  const gpuSpark = useMemo(
+    () => sparkPointsFrom(windowedHistory, (h) => h.gpu, 30),
+    [windowedHistory],
+  );
+  const memSpark = useMemo(() => sparkPoints(memHistory, 0), [memHistory]);
+  const fanSpark = useMemo(
+    () =>
+      enabledFeatures.fans ? sparkPointsFrom(windowedHistory, (h) => h.fan1Rpm, 0) : "",
+    [enabledFeatures.fans, windowedHistory],
+  );
+  const netSpark = useMemo(
+    () =>
+      enabledFeatures.network ? sparkPointsFrom(netHistory, (n) => n.rx, 0) : "",
+    [enabledFeatures.network, netHistory],
+  );
+  const batSpark = useMemo(
+    () =>
+      enabledFeatures.devices ? sparkPointsFrom(windowedHistory, (h) => h.batteryPct, 0) : "",
+    [enabledFeatures.devices, windowedHistory],
+  );
 
   const [copiedHealthReport, flashCopiedHealthReport] = useTransientValue<boolean>(1800);
 
@@ -347,7 +374,7 @@ export const HomeView = ({
                   </div>
                   <span className="pp-tile__val">{formatTempShort(cpuCelsius, unit)}</span>
                   <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline points={sparkPoints(windowedHistory.map((h) => h.cpu), 30)} />
+                    <polyline points={cpuSpark} />
                   </svg>
                 </button>
 
@@ -362,12 +389,7 @@ export const HomeView = ({
                   </div>
                   <span className="pp-tile__val">{formatTempShort(gpuCelsius, unit)}</span>
                   <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline
-                      points={sparkPoints(
-                        windowedHistory.flatMap((h) => (h.gpu === null ? [] : [h.gpu])),
-                        30,
-                      )}
-                    />
+                    <polyline points={gpuSpark} />
                   </svg>
                 </button>
 
@@ -384,7 +406,7 @@ export const HomeView = ({
                     {extras ? `${extras.memory.used_gb.toFixed(1)}G` : "--"}
                   </span>
                   <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline points={sparkPoints(memHistory, 0)} />
+                    <polyline points={memSpark} />
                   </svg>
                 </button>
 
@@ -402,12 +424,7 @@ export const HomeView = ({
                       {!fan1 ? "--" : fan1.speed_rpm === 0 ? "Silent" : `${fan1.speed_rpm} rpm`}
                     </span>
                     <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                      <polyline
-                        points={sparkPoints(
-                          windowedHistory.flatMap((h) => (h.fan1Rpm === null ? [] : [h.fan1Rpm])),
-                          0,
-                        )}
-                      />
+                      <polyline points={fanSpark} />
                     </svg>
                   </button>
                 )}
@@ -426,7 +443,7 @@ export const HomeView = ({
                       {extras ? `↓${formatRate(extras.network.rx_bytes_per_sec)}` : "--"}
                     </span>
                     <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                      <polyline points={sparkPoints(netHistory.map((n) => n.rx), 0)} />
+                      <polyline points={netSpark} />
                     </svg>
                   </button>
                 )}
@@ -451,12 +468,7 @@ export const HomeView = ({
                         : "--"}
                     </span>
                     <svg className="pp-spark" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-                      <polyline
-                        points={sparkPoints(
-                          windowedHistory.flatMap((h) => (h.batteryPct === null ? [] : [h.batteryPct])),
-                          0,
-                        )}
-                      />
+                      <polyline points={batSpark} />
                     </svg>
                   </button>
                 )}
@@ -763,4 +775,4 @@ export const HomeView = ({
               </div>
     </>
   );
-};
+});

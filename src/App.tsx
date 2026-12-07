@@ -11,6 +11,7 @@ import { formatDuration } from "./services/format";
 import { effectiveMicShortcutLabel } from "./services/shortcutKeymap";
 import { unwrapTelemetry } from "./features/thermals/display";
 import { computeIslandDotTone } from "./features/island/dotTone";
+import { sameAwakeStatus } from "./features/island/pillSummary";
 import {
   canRenderIslandOverlay,
   resolveEscapeAction,
@@ -184,7 +185,7 @@ function App() {
     toggleRecording,
     exportHistory,
     sessionExportMsg,
-  } = useTelemetryHistory(extras?.memory.used_gb ?? null, isCollapsedPill);
+  } = useTelemetryHistory(isCollapsedPill);
 
   const extrasInFlightRef = useRef(false);
   const pillInFlightRef = useRef(false);
@@ -303,7 +304,7 @@ function App() {
     awakeInFlightRef.current = true;
     try {
       const status = await invoke<AwakeStatus>("fetch_awake_status");
-      setAwakeStatus(status);
+      setAwakeStatus((prev) => (sameAwakeStatus(prev, status) ? prev : status));
       setAwakeError(null);
     } catch (error) {
       setAwakeError(String(error));

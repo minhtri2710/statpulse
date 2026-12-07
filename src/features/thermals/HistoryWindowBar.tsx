@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { HISTORY_WINDOWS, type HistoryWindow } from "../../services/thermalHistory";
 
 interface HistoryWindowBarProps {
@@ -5,7 +6,10 @@ interface HistoryWindowBarProps {
   setHistoryWindow: (w: HistoryWindow) => void;
 }
 
-export function HistoryWindowBar({ historyWindow, setHistoryWindow }: HistoryWindowBarProps) {
+export const HistoryWindowBar = memo(function HistoryWindowBar({
+  historyWindow,
+  setHistoryWindow,
+}: HistoryWindowBarProps) {
   return (
     <div className="flex items-center gap-0.5 bg-[var(--rail)] p-0.5 rounded-md border border-[var(--card-border)] shrink-0">
       {HISTORY_WINDOWS.map((w) => (
@@ -24,4 +28,4 @@ export function HistoryWindowBar({ historyWindow, setHistoryWindow }: HistoryWin
       ))}
     </div>
   );
-}
+});

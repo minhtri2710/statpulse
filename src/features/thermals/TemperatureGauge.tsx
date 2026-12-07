@@ -8,7 +8,7 @@ interface TemperatureGaugeProps {
   unit: "C" | "F";
 }
 
-export const TemperatureGauge: React.FC<TemperatureGaugeProps> = ({ cpuTemp, gpuTemp, unit }) => {
+export const TemperatureGauge: React.FC<TemperatureGaugeProps> = React.memo(({ cpuTemp, gpuTemp, unit }) => {
   const getTempColors = (val: number | null) => {
     if (val === null) return { bar: "from-slate-600 to-slate-700", text: "text-slate-400" };
     switch (gaugeTier(val)) {
@@ -75,4 +75,4 @@ export const TemperatureGauge: React.FC<TemperatureGaugeProps> = ({ cpuTemp, gpu
       </div>
     </div>
   );
-};
+});

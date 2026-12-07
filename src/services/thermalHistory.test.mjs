@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   appendLiveSample,
   compactHistory,
+  mergeLiveSamples,
   sanitizeHistory,
   selectHistory,
 } from "./thermalHistory.ts";
@@ -164,4 +165,20 @@ test("7d window prunes older rows and preserves bucket cold+hot extrema in chron
   const coldIdx = rows.findIndex((row) => row.cpu === 28);
   const hotIdx = rows.findIndex((row) => row.cpu === 95);
   assert.ok(coldIdx >= 0 && hotIdx > coldIdx, "cold and hot extrema stay in chronological order");
+});
+
+test("mergeLiveSamples matches sequential appendLiveSample on monotonic and rollback batches", () => {
+  const initial = [sample(EPOCH, 45), sample(EPOCH + 10_000, 46)];
+  const batch = Array.from({ length: 140 }, (_, i) => sample(EPOCH + 20_000 + i * 1_000, 50 + (i % 5)));
+
+  const expected = batch.reduce(appendLiveSample, initial);
+  const actual = mergeLiveSamples(initial, batch);
+  assert.deepEqual(actual, expected);
+
+  const rollbackBatch = [
+    sample(EPOCH + 30_000, 52),
+    sample(EPOCH + 25_000, 49),
+    sample(EPOCH + 28_000, 51),
+  ];
+  assert.deepEqual(mergeLiveSamples(initial, rollbackBatch), rollbackBatch.reduce(appendLiveSample, initial));
 });

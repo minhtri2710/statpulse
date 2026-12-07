@@ -13,7 +13,7 @@ interface FanCardProps {
   onSelectPolicyMode?: (mode: ThermalPolicyMode) => Promise<void> | void;
 }
 
-export const FanCard: React.FC<FanCardProps> = ({
+export const FanCard: React.FC<FanCardProps> = React.memo(({
   fan,
   fanActuationStatus,
   thermalPolicyMode,
@@ -176,4 +176,4 @@ export const FanCard: React.FC<FanCardProps> = ({
       )}
     </div>
   );
-};
+});

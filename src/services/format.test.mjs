@@ -5,6 +5,7 @@ import {
   formatMemory,
   formatRate,
   sparkPoints,
+  sparkPointsFrom,
   unavailableReason,
 } from "./format.ts";
 
@@ -40,4 +41,17 @@ test("sparkPoints handles empty, single-point, monotonic X, and inverted SVG Y",
   assert.equal(pts.length, 3);
   assert.ok(pts[0][0] < pts[1][0] && pts[1][0] < pts[2][0], "X coordinates increase monotonically");
   assert.ok(pts[1][1] < pts[2][1] && pts[2][1] < pts[0][1], "higher values map to smaller SVG Y");
+});
+
+test("sparkPointsFrom skips null/undefined entries and matches sparkPoints", () => {
+  const rows = [
+    { v: 10 },
+    { v: null },
+    { v: 50 },
+    { v: undefined },
+    { v: 30 },
+  ];
+  assert.equal(sparkPointsFrom(rows, (r) => r.v, 0), sparkPoints([10, 50, 30], 0));
+  assert.equal(sparkPointsFrom([{ v: null }], (r) => r.v), sparkPoints([]));
+  assert.equal(sparkPointsFrom([{ v: 50 }], (r) => r.v, 0, 200, 20), sparkPoints([50], 0, 200, 20));
 });

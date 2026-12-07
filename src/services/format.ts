@@ -1,24 +1,63 @@
-export function sparkPoints(
-  values: number[],
+/**
+ * Builds an SVG `<polyline points="..." />` string directly from an item array
+ * without allocating intermediate mapped or filtered arrays.
+ */
+export function sparkPointsFrom<T>(
+  items: readonly T[],
+  pick: (item: T) => number | null | undefined,
   minFloor?: number,
   width = 100,
   height = 14,
 ): string {
   const padY = Math.min(2, height / 4);
   const baseline = height - padY;
-  if (values.length === 0) return `0,${baseline} ${width},${baseline}`;
-  const series = values.length === 1 ? [values[0], values[0]] : values;
-  const minVal = minFloor !== undefined ? Math.min(minFloor, ...series) : Math.min(...series) - 2;
-  const maxVal = Math.max(...series) + 2;
+
+  let count = 0;
+  let firstVal = 0;
+  let dataMin = Infinity;
+  let dataMax = -Infinity;
+  for (let i = 0; i < items.length; i++) {
+    const v = pick(items[i]);
+    if (v === null || v === undefined) continue;
+    if (count === 0) firstVal = v;
+    if (v < dataMin) dataMin = v;
+    if (v > dataMax) dataMax = v;
+    count += 1;
+  }
+
+  if (count === 0) return `0,${baseline} ${width},${baseline}`;
+
+  const minVal = minFloor !== undefined ? Math.min(minFloor, dataMin) : dataMin - 2;
+  const maxVal = dataMax + 2;
   const span = Math.max(maxVal - minVal, 1);
   const plotH = Math.max(height - padY * 2, 1);
-  return series
-    .map((v, i) => {
-      const x = (i / Math.max(series.length - 1, 1)) * width;
-      const y = baseline - ((v - minVal) / span) * plotH;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+
+  if (count === 1) {
+    const y = (baseline - ((firstVal - minVal) / span) * plotH).toFixed(1);
+    return `0.0,${y} ${width.toFixed(1)},${y}`;
+  }
+
+  const parts: string[] = [];
+  const denom = count - 1;
+  let seen = 0;
+  for (let i = 0; i < items.length; i++) {
+    const v = pick(items[i]);
+    if (v === null || v === undefined) continue;
+    const x = (seen / denom) * width;
+    const y = baseline - ((v - minVal) / span) * plotH;
+    parts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    seen += 1;
+  }
+  return parts.join(" ");
+}
+
+export function sparkPoints(
+  values: number[],
+  minFloor?: number,
+  width = 100,
+  height = 14,
+): string {
+  return sparkPointsFrom(values, (v) => v, minFloor, width, height);
 }
 
 export function formatMemory(mb: number): string {

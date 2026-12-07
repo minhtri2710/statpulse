@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { samePortsList } from "../island/pillSummary";
 import { useTransientValue } from "../useTransient";
 import type { ListeningPort, PortHttpProbe } from "../../types";
 
@@ -23,7 +24,7 @@ export function usePortList(refreshExtras: () => void) {
     portsInFlightRef.current = true;
     try {
       const list = await invoke<ListeningPort[]>("fetch_listening_ports");
-      setPorts(list);
+      setPorts((prev) => (samePortsList(prev, list) ? prev : list));
       setPortsError(null);
     } catch (error) {
       setPortsError(String(error));

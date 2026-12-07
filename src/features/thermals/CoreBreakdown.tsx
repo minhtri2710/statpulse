@@ -11,7 +11,7 @@ interface CoreBreakdownProps {
 
 type SortOption = "default" | "warmest" | "coolest";
 
-export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
+export const CoreBreakdown: React.FC<CoreBreakdownProps> = React.memo(({
   sensors,
   unit,
   defaultExpanded = false,
@@ -247,5 +247,5 @@ export const CoreBreakdown: React.FC<CoreBreakdownProps> = ({
       </div>
     </div>
   );
-};
+});
 

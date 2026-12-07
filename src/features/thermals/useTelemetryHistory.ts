@@ -11,9 +11,11 @@ import {
   HistorySample,
   HistoryWindow,
   LONG_SAMPLE_INTERVAL_MS,
+  mergeLiveSamples,
   sanitizeHistory,
   selectHistory,
 } from "../../services/thermalHistory";
+import { sameBackendHistoryPayload } from "../island/pillSummary";
 import { useTransientValue } from "../useTransient";
 
 const LONG_HISTORY_STORAGE_KEY = "statpulse.long_history.v1";
@@ -30,19 +32,18 @@ function loadLongHistory(): HistorySample[] {
   }
 }
 
-export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean) {
+export function useTelemetryHistory(collapsed: boolean) {
   const [telemetry, setTelemetry] = useState<HardwareTelemetrySnapshot | null>(null);
   const [history, setHistory] = useState<HistorySample[]>([]);
-  const [longHistory, setLongHistory] = useState<HistorySample[]>(() => loadLongHistory());
+  const [longHistory, setLongHistory] = useState<HistorySample[]>([]);
   const [historyWindow, setHistoryWindow] = useState<HistoryWindow>("2m");
   const [backendPayload, setBackendPayload] = useState<TelemetryHistoryPayload | null>(null);
   const lastLongSampleRef = useRef<number>(0);
   const lastCaptureMs = useRef<number | null>(null);
+  const longHistoryLoadedRef = useRef(false);
   const collapsedRef = useRef(collapsed);
   collapsedRef.current = collapsed;
   const pendingCollapsedSamplesRef = useRef<HistorySample[]>([]);
-  const memoryGbRef = useRef<number | null>(null);
-  memoryGbRef.current = memoryGb;
   const [sessionExportMsg, flashSessionExportMsg] = useTransientValue<string>(4000);
 
   const recordSnapshot = useCallback((snapshot: HardwareTelemetrySnapshot) => {
@@ -109,16 +110,18 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
   }, [recordSnapshot]);
 
   useEffect(() => {
-    if (collapsed || pendingCollapsedSamplesRef.current.length === 0) return;
+    if (collapsed) return;
+    if (!longHistoryLoadedRef.current) {
+      longHistoryLoadedRef.current = true;
+      const loaded = loadLongHistory();
+      if (loaded.length > 0) {
+        setLongHistory(loaded);
+      }
+    }
+    if (pendingCollapsedSamplesRef.current.length === 0) return;
     const pending = pendingCollapsedSamplesRef.current;
     pendingCollapsedSamplesRef.current = [];
-    setHistory((previous) => {
-      let next = previous;
-      for (const sample of pending) {
-        next = appendLiveSample(next, sample);
-      }
-      return next;
-    });
+    setHistory((previous) => mergeLiveSamples(previous, pending));
   }, [collapsed]);
 
   useEffect(() => {
@@ -127,7 +130,9 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
     const syncBackend = () => {
       invoke<TelemetryHistoryPayload>("fetch_telemetry_history", { window: historyWindow })
         .then((payload) => {
-          if (!cancelled) setBackendPayload(payload);
+          if (!cancelled) {
+            setBackendPayload((prev) => (sameBackendHistoryPayload(prev, payload) ? prev : payload));
+          }
         })
         .catch(() => {});
     };
@@ -189,8 +194,8 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
     }
   };
 
-  const windowedHistory = useMemo(() => {
-    if (collapsed) return [];
+  const backendWindowedHistory = useMemo(() => {
+    if (collapsed) return null;
     const backendSamples = backendPayload?.samples ?? [];
     if (backendSamples.length >= 2 && backendPayload?.window === historyWindow) {
       return backendSamples.map((s) => ({
@@ -203,13 +208,20 @@ export function useTelemetryHistory(memoryGb: number | null, collapsed: boolean)
         batteryPct: null,
       }));
     }
+    return null;
+  }, [collapsed, backendPayload, historyWindow]);
+
+  const localWindowedHistory = useMemo(() => {
+    if (collapsed || backendWindowedHistory !== null) return [];
     return selectHistory(
       history,
       longHistory,
       historyWindow,
       history[history.length - 1]?.time ?? Date.now(),
     );
-  }, [collapsed, backendPayload, history, longHistory, historyWindow]);
+  }, [collapsed, backendWindowedHistory, history, longHistory, historyWindow]);
+
+  const windowedHistory = backendWindowedHistory ?? localWindowedHistory;
 
   return {
     telemetry,

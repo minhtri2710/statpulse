@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { evalCurvePercent, resolveTargetTemp } from "./curve.ts";
+import { buildTemperatureChartGeometry } from "./chartGeometry.ts";
 import {
   displayTemperature,
   fanSpeedPercent,
@@ -84,4 +85,36 @@ test("thermal display helpers format C/F, unwrap availability, and clamp gauges"
     }),
     null,
   );
+});
+
+test("buildTemperatureChartGeometry computes bounded SVG polylines and handles sparse GPU", () => {
+  assert.equal(buildTemperatureChartGeometry([]), null);
+  assert.equal(
+    buildTemperatureChartGeometry([
+      { time: 1000, cpu: 50, gpu: 40, fan1Rpm: null, fan2Rpm: null, powerWatts: null, batteryPct: null },
+    ]),
+    null,
+  );
+
+  const geom = buildTemperatureChartGeometry(
+    [
+      { time: 1000, cpu: 45, gpu: null, fan1Rpm: null, fan2Rpm: null, powerWatts: null, batteryPct: null },
+      { time: 2000, cpu: 75, gpu: 60, fan1Rpm: null, fan2Rpm: null, powerWatts: null, batteryPct: null },
+      { time: 3000, cpu: 55, gpu: null, fan1Rpm: null, fan2Rpm: null, powerWatts: null, batteryPct: null },
+    ],
+    340,
+    64,
+  );
+  assert.ok(geom !== null);
+  assert.equal(geom.latestCpu, 55);
+  assert.equal(geom.latestGpu, null);
+  const cpuPts = geom.cpuPoints.split(" ").map((p) => p.split(",").map(Number));
+  assert.equal(cpuPts.length, 3);
+  assert.equal(cpuPts[0][0], 0);
+  assert.equal(cpuPts[1][0], 170);
+  assert.equal(cpuPts[2][0], 340);
+  assert.ok(cpuPts[1][1] < cpuPts[2][1] && cpuPts[2][1] < cpuPts[0][1]);
+  const gpuPts = geom.gpuPoints.split(" ").map((p) => p.split(",").map(Number));
+  assert.equal(gpuPts.length, 1);
+  assert.equal(gpuPts[0][0], 170);
 });
