@@ -64,9 +64,9 @@ impl AlertEvaluator {
         if features.devices {
             if let Availability::Available { value: bat } = &snap.battery {
                 if bat.is_charging != Some(true)
-                    || bat
-                        .charge_percent
-                        .is_some_and(|c| c < i32::from(prefs.charge_limit_percent).saturating_sub(3))
+                    || bat.charge_percent.is_some_and(|c| {
+                        c < i32::from(prefs.charge_limit_percent).saturating_sub(3)
+                    })
                 {
                     self.last_charge_limit_ms = None;
                 } else if prefs.notify_charge_limit
@@ -151,7 +151,8 @@ impl AlertEvaluator {
                     // Keep active timer running but do not emit an "idle" completion alert
                     // while an agent is blocked waiting for human approval/input.
                 } else if let Some(started) = self.active_agent_started_ms {
-                    let quiet = ex.agents.is_empty() || ex.agents.iter().all(|a| a.cpu_percent < 0.5);
+                    let quiet =
+                        ex.agents.is_empty() || ex.agents.iter().all(|a| a.cpu_percent < 0.5);
                     if quiet {
                         self.active_agent_started_ms = None;
                         if now_ms.saturating_sub(started) >= 30_000
@@ -316,7 +317,9 @@ mod tests {
 
         // Unplugging resets the charge-target alert for the next plug-in
         let unplugged = snap_with(55.0, 82, false, 31.0);
-        assert!(eval.evaluate(125_000, &prefs, &all_on, &unplugged, None).is_empty());
+        assert!(eval
+            .evaluate(125_000, &prefs, &all_on, &unplugged, None)
+            .is_empty());
         let replugged = snap_with(55.0, 82, true, 31.0);
         let third = eval.evaluate(130_000, &prefs, &all_on, &replugged, None);
         assert_eq!(third.len(), 1);
@@ -354,7 +357,13 @@ mod tests {
 
         // Switching to a different worktree session of the same agent resets the 10m timer.
         extras.agents[0].session_id = "Claude Code:5252".into();
-        let switched = eval.evaluate(1_000_000 + 590_000, &prefs, &all_on, &cool_snap, Some(&extras));
+        let switched = eval.evaluate(
+            1_000_000 + 590_000,
+            &prefs,
+            &all_on,
+            &cool_snap,
+            Some(&extras),
+        );
         assert!(!switched.iter().any(|a| a.title.contains("Runaway Agent")));
 
         let after_10m = eval.evaluate(

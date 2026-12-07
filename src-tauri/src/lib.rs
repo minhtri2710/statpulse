@@ -584,7 +584,8 @@ pub(crate) fn publish_preferences(
             native_window::sync_island_approval_frame(app, false);
         }
         if !updated.enabled_features.devices && previous.enabled_features.devices {
-            if let Some(charge_rt) = app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>()
+            if let Some(charge_rt) =
+                app.try_state::<Arc<Mutex<charge_policy::ChargePolicyRuntime>>>()
             {
                 let mut rt = charge_rt.lock().unwrap();
                 if rt.last_applied_enabled == Some(false) {
@@ -1984,24 +1985,23 @@ fn handle_deep_link_url(app: &tauri::AppHandle, raw_url: &str) {
     tauri::async_runtime::spawn(async move {
         match action {
             DeepLinkAction::OpenTab(tab) => {
-                let target_tab = if let Some(prefs) =
-                    app.try_state::<Arc<ApplicationPreferencesState>>()
-                {
-                    let enabled = prefs
-                        .preferences
-                        .lock()
-                        .unwrap()
-                        .current()
-                        .enabled_features
-                        .is_tab_enabled(&tab);
-                    if enabled {
-                        tab
+                let target_tab =
+                    if let Some(prefs) = app.try_state::<Arc<ApplicationPreferencesState>>() {
+                        let enabled = prefs
+                            .preferences
+                            .lock()
+                            .unwrap()
+                            .current()
+                            .enabled_features
+                            .is_tab_enabled(&tab);
+                        if enabled {
+                            tab
+                        } else {
+                            "home".to_string()
+                        }
                     } else {
-                        "home".to_string()
-                    }
-                } else {
-                    tab
-                };
+                        tab
+                    };
                 let _ = app.emit("navigate-tab", &target_tab);
                 if let Some(prefs) = app.try_state::<Arc<ApplicationPreferencesState>>() {
                     let density = *prefs.layout_density.borrow();

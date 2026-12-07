@@ -174,8 +174,12 @@ pub(crate) fn sync_menu_prefs(app: &tauri::AppHandle, prefs: &ApplicationPrefere
     let _ = handles
         .traffic_light
         .set_checked(prefs.traffic_light_menu_bar);
-    let _ = handles.thermal_submenu.set_enabled(prefs.enabled_features.fans);
-    let _ = handles.awake_submenu.set_enabled(prefs.enabled_features.awake);
+    let _ = handles
+        .thermal_submenu
+        .set_enabled(prefs.enabled_features.fans);
+    let _ = handles
+        .awake_submenu
+        .set_enabled(prefs.enabled_features.awake);
     let _ = handles
         .switches_submenu
         .set_enabled(prefs.enabled_features.system);

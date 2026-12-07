@@ -595,7 +595,10 @@ mod tests {
         let shared = store.clone();
         let mut preferences = module(store);
 
-        assert_eq!(preferences.current().enabled_features, EnabledFeatures::default());
+        assert_eq!(
+            preferences.current().enabled_features,
+            EnabledFeatures::default()
+        );
 
         let next = EnabledFeatures {
             agents: false,
