@@ -65,6 +65,7 @@ static HOMEBREW_OUTDATED_CACHE: SwrCache<HomebrewOutdatedInfo> = SwrCache::new()
 static CACHE_SCAN_CACHE: SwrCache<Vec<RebuildableCacheItem>> = SwrCache::new();
 
 static APFS_SNAPSHOT_CACHE: SwrCache<u32> = SwrCache::new();
+static PURGEABLE_BYTES_CACHE: SwrCache<u64> = SwrCache::new();
 
 static WORKSPACE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
@@ -153,7 +154,46 @@ pub fn build_apfs_disk_metrics(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn statfs_root_bytes() -> Option<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    if unsafe { libc::statfs(c"/".as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    let block_size = u64::from(st.f_bsize);
+    if block_size == 0 {
+        return None;
+    }
+    Some((
+        st.f_blocks.saturating_mul(block_size),
+        st.f_bavail.saturating_mul(block_size),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn statfs_root_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+fn read_purgeable_bytes_uncached() -> u64 {
+    crate::macos_bridge::read_native_apfs_space()
+        .map(|apfs| {
+            apfs.important_avail_bytes
+                .saturating_sub(apfs.strict_avail_bytes)
+        })
+        .unwrap_or(0)
+}
+
 pub fn sample_root_disk_metrics() -> DiskMetrics {
+    if let Some((total_bytes, strict_avail_bytes)) = statfs_root_bytes() {
+        let purgeable_bytes = PURGEABLE_BYTES_CACHE
+            .get_or_refresh(Duration::from_secs(30), read_purgeable_bytes_uncached);
+        let important_avail_bytes = strict_avail_bytes
+            .saturating_add(purgeable_bytes)
+            .min(total_bytes);
+        return build_apfs_disk_metrics(total_bytes, important_avail_bytes, strict_avail_bytes);
+    }
     if let Some(apfs) = crate::macos_bridge::read_native_apfs_space() {
         return build_apfs_disk_metrics(
             apfs.total_bytes,
@@ -365,6 +405,7 @@ pub fn thin_apfs_snapshots() -> Result<u32, String> {
     }
     let after = read_apfs_snapshot_count_uncached();
     APFS_SNAPSHOT_CACHE.store(after);
+    PURGEABLE_BYTES_CACHE.invalidate();
     super::EXTRAS_CACHE.invalidate();
     Ok(before.saturating_sub(after))
 }
@@ -476,5 +517,27 @@ Filesystem     1024-blocks      Used Available Capacity iused ifree %iused Mount
         assert_eq!(ssd.smart_status, "Verified");
         assert_eq!(ssd.wear_used_percent, Some(3));
         assert_eq!(ssd.data_written_tb, Some(9.4));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires live macOS host"]
+    fn statfs_root_disk_metrics_matches_nsurl_apfs_and_is_fast() {
+        let apfs = crate::macos_bridge::read_native_apfs_space().expect("native apfs space");
+        PURGEABLE_BYTES_CACHE.store(
+            apfs.important_avail_bytes
+                .saturating_sub(apfs.strict_avail_bytes),
+        );
+        let t0 = Instant::now();
+        let fast = sample_root_disk_metrics();
+        let fast_us = t0.elapsed().as_micros();
+        let full = build_apfs_disk_metrics(
+            apfs.total_bytes,
+            apfs.important_avail_bytes,
+            apfs.strict_avail_bytes,
+        );
+        eprintln!("Disk sample: statfs={fast_us}us total={}GB", fast.total_gb);
+        assert_eq!(fast.total_gb, full.total_gb);
+        assert!((fast.strict_free_gb - full.strict_free_gb).abs() <= 0.2);
     }
 }
