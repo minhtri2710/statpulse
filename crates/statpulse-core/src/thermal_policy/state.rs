@@ -6,12 +6,12 @@ use crate::hardware_telemetry::contract::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) trait SettingsStore {
+pub trait SettingsStore {
     fn load(&self) -> Result<Option<ThermalPolicySettings>, String>;
     fn save(&mut self, settings: &ThermalPolicySettings) -> Result<(), String>;
 }
 
-pub(crate) trait FanActuation {
+pub trait FanActuation {
     fn set_target(&mut self, fan_id: usize, rpm: i32) -> Result<(), String>;
     fn system_auto(&mut self, fan_id: usize) -> Result<(), String>;
     fn restore_all(&mut self) -> Result<(), String>;
@@ -31,7 +31,7 @@ pub enum ThermalPolicyChange {
     DeleteRule(String),
 }
 
-pub(crate) struct ThermalPolicyState<S, F> {
+pub struct ThermalPolicyState<S, F> {
     store: S,
     fan_actuation: F,
     current: ThermalPolicySettings,
@@ -51,7 +51,7 @@ pub(crate) struct ThermalPolicyState<S, F> {
 }
 
 impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
-    pub(crate) fn load(store: S, fan_actuation: F) -> Self {
+    pub fn load(store: S, fan_actuation: F) -> Self {
         let current = store
             .load()
             .ok()
@@ -73,7 +73,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         }
     }
 
-    pub(crate) fn set_runtime_mode_override(&mut self, next: Option<ThermalPolicyMode>) -> bool {
+    pub fn set_runtime_mode_override(&mut self, next: Option<ThermalPolicyMode>) -> bool {
         let desired = if self.current.mode == ThermalPolicyMode::Custom {
             None
         } else {
@@ -87,7 +87,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         true
     }
 
-    pub(crate) fn apply_auto_thermal_triggers(
+    pub fn apply_auto_thermal_triggers(
         &mut self,
         triggers: &crate::application_preferences::contract::AutoThermalTriggers,
         snapshot: &HardwareTelemetrySnapshot,
@@ -127,7 +127,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.set_runtime_mode_override(desired);
     }
 
-    pub(crate) fn current(&self) -> ThermalPolicySettings {
+    pub fn current(&self) -> ThermalPolicySettings {
         self.current.clone()
     }
 
@@ -135,7 +135,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
     // a write issued against stale or unavailable data would own hardware on a
     // guess. The sleep guard lives here so tests exercise the time argument
     // instead of a process-global.
-    pub(crate) fn direct_actuation(
+    pub fn direct_actuation(
         &mut self,
         request: DirectFanActuationRequest,
         snapshot: Option<&HardwareTelemetrySnapshot>,
@@ -240,7 +240,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
 
     // Dust Blast: a transient, unpersisted override that holds every reported
     // fan at its maximum for the countdown's lifetime.
-    pub(crate) fn start_dust_blast(
+    pub fn start_dust_blast(
         &mut self,
         snapshot: &HardwareTelemetrySnapshot,
     ) -> Result<u64, String> {
@@ -301,15 +301,15 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         Ok(id)
     }
 
-    pub(crate) fn dust_blast_is_active(&self, id: u64) -> bool {
+    pub fn dust_blast_is_active(&self, id: u64) -> bool {
         self.blast.as_ref().is_some_and(|(active, _)| *active == id)
     }
 
-    pub(crate) fn has_active_blast(&self) -> bool {
+    pub fn has_active_blast(&self) -> bool {
         self.blast.is_some()
     }
 
-    pub(crate) fn cancel_dust_blast(&mut self) -> Result<(), String> {
+    pub fn cancel_dust_blast(&mut self) -> Result<(), String> {
         if self.blast.is_none() {
             return Ok(());
         }
@@ -318,7 +318,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
 
     // The countdown's own finish: a stale token must not restore over a newer
     // session.
-    pub(crate) fn finish_dust_blast(&mut self, id: u64) -> Result<(), String> {
+    pub fn finish_dust_blast(&mut self, id: u64) -> Result<(), String> {
         if !self.dust_blast_is_active(id) {
             return Ok(());
         }
@@ -326,7 +326,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.force_restore_system_auto()
     }
 
-    pub(crate) fn process_snapshot(
+    pub fn process_snapshot(
         &mut self,
         snapshot: &HardwareTelemetrySnapshot,
     ) -> Result<FanPlan, String> {
@@ -497,7 +497,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         Ok(())
     }
 
-    pub(crate) fn force_restore_system_auto(&mut self) -> Result<(), String> {
+    pub fn force_restore_system_auto(&mut self) -> Result<(), String> {
         // A failed restore may still have returned some fans to system auto, so
         // cached targets are invalidated either way; confirmation is recorded
         // only on a fully successful restore.
@@ -521,7 +521,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.system_auto_confirmed = false;
     }
 
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         change: ThermalPolicyChange,
     ) -> Result<ThermalPolicySettings, String> {
@@ -567,7 +567,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
     // Publish settings committed by the profile import. Actuation bookkeeping
     // is untouched: clearing a confirmed restore would make the next tick issue
     // a redundant restore that undoes freshly set direct manual targets.
-    pub(crate) fn accept_import(&mut self, next: ThermalPolicySettings) {
+    pub fn accept_import(&mut self, next: ThermalPolicySettings) {
         self.current = next;
         self.evaluator = ThermalPolicyEvaluator::default();
     }

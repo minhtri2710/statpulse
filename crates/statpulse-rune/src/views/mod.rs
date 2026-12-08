@@ -1,0 +1,284 @@
+pub mod agents;
+pub mod apps;
+pub mod awake;
+pub mod command_palette;
+pub mod design;
+pub mod devices;
+pub mod fans;
+pub mod home;
+pub mod network;
+pub mod ports;
+pub mod settings;
+pub mod system;
+pub mod volume;
+
+use crate::shell::AppState;
+use crate::theme::LookPalette;
+use rune::{
+    Color, El, Family, LineCap, Shadow, Shape, ShapeGradient, TextStyle, canvas_with, col, el,
+    row, text,
+};
+use rune_motion::motion;
+
+pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
+    let mut style = TextStyle::new(size, weight);
+    if palette.mono_font {
+        style = style.family(Family::SystemMono);
+    }
+    style
+}
+
+pub fn card(key: impl Into<String>, palette: &LookPalette) -> El {
+    col()
+        .key(key.into())
+        .w_full()
+        .gap(7.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(palette.card)
+        .gradient(palette.card.brightness(1.06), palette.card)
+        .border(1.0, palette.card_border)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 10.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.28),
+            inset: false,
+        })
+}
+
+pub fn section_head(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    right: Option<El>,
+    palette: &LookPalette,
+) -> El {
+    let key_s = key.into();
+    let mut r = row()
+        .key(key_s.clone())
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            text(title.into().to_ascii_uppercase())
+                .key(format!("{key_s}-title"))
+                .font(TextStyle::new(9.5, 600.0))
+                .color(palette.text_secondary),
+        );
+    if let Some(accessory) = right {
+        r = r.child(accessory);
+    }
+    r
+}
+
+pub fn kv_row(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    value: impl Into<String>,
+    value_color: Color,
+    palette: &LookPalette,
+) -> El {
+    let key_s = key.into();
+    row()
+        .key(key_s.clone())
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            text(label.into())
+                .key(format!("{key_s}-lbl"))
+                .font(text_style(10.5, 400.0, palette))
+                .color(palette.text_secondary),
+        )
+        .child(
+            text(value.into())
+                .key(format!("{key_s}-val"))
+                .font(text_style(10.5, 600.0, palette))
+                .color(value_color),
+        )
+}
+
+pub fn action_chip(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    active: bool,
+    accent: Option<Color>,
+    palette: &LookPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let key_s = key.into();
+    let tint = accent.unwrap_or(palette.accent);
+    let bg = if active {
+        tint.alpha(0.18)
+    } else {
+        palette.surface
+    };
+    let hover_bg = if active {
+        tint.alpha(0.26)
+    } else {
+        palette.surface.brightness(1.25)
+    };
+    let border = if active {
+        tint.alpha(0.55)
+    } else {
+        palette.border
+    };
+    let fg = if active { tint } else { palette.text_tertiary };
+
+    el().key(key_s.clone())
+        .px(8.0)
+        .py(4.0)
+        .radius(if palette.pill_buttons { 999.0 } else { 6.0 })
+        .fill(bg)
+        .hover(hover_bg)
+        .border(1.0, border)
+        .motion(motion::SNAPPY)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut AppState| on_press(s))
+        .child(
+            text(label.into())
+                .key(format!("{key_s}-txt"))
+                .font(text_style(9.5, 600.0, palette))
+                .color(fg),
+        )
+}
+
+pub fn progress_bar(
+    key: impl Into<String>,
+    pct: f32,
+    fill_color: Color,
+    palette: &LookPalette,
+) -> El {
+    let key_s = key.into();
+    let frac = pct.clamp(0.0, 1.0);
+    row()
+        .key(key_s.clone())
+        .w_full()
+        .h(5.0)
+        .radius(999.0)
+        .clip_rounded(999.0)
+        .fill(palette.rail)
+        .border(0.5, palette.card_border)
+        .child(
+            el().key(format!("{key_s}-fill"))
+                .h_full()
+                .w_frac(frac)
+                .radius(999.0)
+                .fill(fill_color),
+        )
+}
+
+pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> Shape {
+    let valid: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if valid.len() < 2 || w <= 2.0 || h <= 2.0 {
+        return Shape::new().line([0.0, h * 0.5], [w, h * 0.5], 1.5, LineCap::Round, accent.alpha(0.35));
+    }
+
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in &valid {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span = (max_v - min_v).max(1.0);
+    let pad_x = 1.5;
+    let pad_top = 2.0;
+    let pad_bot = 2.0;
+    let usable_w = (w - pad_x * 2.0).max(1.0);
+    let usable_h = (h - pad_top - pad_bot).max(1.0);
+    let n = valid.len();
+
+    let mut pts = Vec::with_capacity(n);
+    for (i, &v) in valid.iter().enumerate() {
+        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+        let x = pad_x + (i as f32 / (n - 1) as f32) * usable_w;
+        let y = pad_top + (1.0 - norm) * usable_h;
+        pts.push([x, y]);
+    }
+
+    let mut area = Vec::with_capacity(n + 2);
+    area.extend_from_slice(&pts);
+    let last = *pts.last().unwrap();
+    let first = *pts.first().unwrap();
+    area.push([last[0], h]);
+    area.push([first[0], h]);
+
+    Shape::new()
+        .fill_gradient(
+            area,
+            ShapeGradient::vertical(accent.alpha(0.28), accent.alpha(0.0)),
+        )
+        .stroke(pts, 1.5, accent)
+        .rounded_rect([last[0] - 2.0, last[1] - 2.0, 4.0, 4.0], 2.0, accent)
+}
+
+pub fn mini_sparkline(
+    key: impl Into<String>,
+    values: &[f32],
+    accent: Color,
+    palette: &LookPalette,
+) -> El {
+    let key_s = key.into();
+    let tail: Vec<f32> = if values.len() > 28 {
+        values[values.len() - 28..].to_vec()
+    } else {
+        values.to_vec()
+    };
+
+    if tail.len() < 2 {
+        return row()
+            .key(key_s)
+            .w_full()
+            .h(18.0)
+            .items_end()
+            .child(
+                el().w_full()
+                    .h(1.5)
+                    .radius(1.0)
+                    .fill(palette.card_border),
+            );
+    }
+
+    canvas_with(move |[w, h], _scale| build_sparkline_shape(&tail, accent, w, h))
+        .key(key_s)
+        .w_full()
+        .h(18.0)
+}
+
+pub fn format_memory_mb(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb)
+    }
+}
+
+pub fn format_rate_bps(bps: f64) -> String {
+    let abs = bps.max(0.0);
+    if abs >= 1_000_000.0 {
+        format!("{:.1} MB/s", abs / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{:.0} KB/s", abs / 1_000.0)
+    } else {
+        format!("{:.0} B/s", abs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_shape_handles_flat_empty_and_series_data() {
+        let accent = Color::WHITE;
+        let flat = build_sparkline_shape(&[50.0, 50.0, 50.0], accent, 100.0, 18.0);
+        assert!(!flat.is_empty());
+
+        let short = build_sparkline_shape(&[50.0], accent, 100.0, 18.0);
+        assert!(!short.is_empty());
+
+        let normal = build_sparkline_shape(&[40.0, 48.0, 44.0, 62.0], accent, 100.0, 18.0);
+        assert!(normal.ops.len() >= 3);
+    }
+}

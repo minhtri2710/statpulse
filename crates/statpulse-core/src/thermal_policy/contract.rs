@@ -78,22 +78,22 @@ pub enum FanPlan {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Presets {
+pub struct Presets {
     pub quiet: ThermalRule,
     pub performance: ThermalRule,
 }
 
 // One authoritative copy of the built-in rules, shared with the frontend.
-pub(crate) fn presets() -> &'static Presets {
+pub fn presets() -> &'static Presets {
     static PRESETS: std::sync::OnceLock<Presets> = std::sync::OnceLock::new();
     PRESETS.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../shared/thermal-presets.json"))
+        serde_json::from_str(include_str!("../../../../shared/thermal-presets.json"))
             .expect("built-in thermal presets must match the ThermalRule contract")
     })
 }
 
 /// Borrows the active rule list; built-in modes never allocate per tick.
-pub(crate) fn rules_for(settings: &ThermalPolicySettings) -> &[ThermalRule] {
+pub fn rules_for(settings: &ThermalPolicySettings) -> &[ThermalRule] {
     match settings.mode {
         ThermalPolicyMode::SystemAuto => &[],
         ThermalPolicyMode::Quiet => std::slice::from_ref(&presets().quiet),

@@ -28,7 +28,7 @@ fn classify_severity(cpu_celsius: Option<f64>) -> ThermalSeverity {
     }
 }
 
-pub(crate) fn format_temperature(cpu_celsius: Option<f64>, unit: TemperatureUnit) -> String {
+pub fn format_temperature(cpu_celsius: Option<f64>, unit: TemperatureUnit) -> String {
     match (cpu_celsius, unit) {
         (Some(c), TemperatureUnit::Celsius) => format!("{c:.0}°C"),
         (Some(c), TemperatureUnit::Fahrenheit) => format!("{:.0}°F", c * 9.0 / 5.0 + 32.0),

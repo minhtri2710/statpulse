@@ -202,8 +202,8 @@ impl AgentHooksState {
     }
 }
 
-pub fn spawn_hook_server(state: Arc<AgentHooksState>) {
-    tauri::async_runtime::spawn(async move {
+pub fn spawn_hook_server(state: Arc<AgentHooksState>, handle: &tokio::runtime::Handle) {
+    handle.spawn(async move {
         let path = state.socket_path.clone();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

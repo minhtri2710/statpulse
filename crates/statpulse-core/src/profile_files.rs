@@ -19,17 +19,17 @@ pub struct ConfigurationBundle {
     pub thermal_policy: ThermalPolicySettings,
 }
 
-pub(crate) fn default_macos_app_data_dir() -> Result<PathBuf, String> {
+pub fn default_macos_app_data_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME environment variable is unset")?;
     Ok(PathBuf::from(home)
         .join("Library/Application Support")
         .join(env!("STATPULSE_BUNDLE_ID")))
 }
 
-pub(crate) const PREFERENCES_FILE: &str = "application-preferences.json";
-pub(crate) const PREFERENCES_KEY: &str = "preferences";
-pub(crate) const POLICY_FILE: &str = "thermal-policy.json";
-pub(crate) const POLICY_KEY: &str = "settings";
+pub const PREFERENCES_FILE: &str = "application-preferences.json";
+pub const PREFERENCES_KEY: &str = "preferences";
+pub const POLICY_FILE: &str = "thermal-policy.json";
+pub const POLICY_KEY: &str = "settings";
 const LOCK_FILE: &str = ".profile.lock";
 const JOURNAL_FILE: &str = ".profile-import.pending";
 
@@ -51,7 +51,7 @@ struct Before {
 }
 
 #[derive(Clone)]
-pub(crate) struct ProfileFiles {
+pub struct ProfileFiles {
     root: PathBuf,
     // Set when a disk failure prevented re-establishing the recovery journal;
     // mutations stay blocked until a fresh process re-evaluates state.
@@ -59,7 +59,7 @@ pub(crate) struct ProfileFiles {
 }
 
 impl ProfileFiles {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self {
             root,
             poisoned: Arc::new(AtomicBool::new(false)),
@@ -316,7 +316,7 @@ impl ProfileFiles {
         }
     }
 
-    pub(crate) fn import(
+    pub fn import(
         &self,
         next: &ConfigurationBundle,
         autostart: &mut impl AutostartAdapter,
@@ -376,7 +376,7 @@ impl ProfileFiles {
         })
     }
 
-    pub(crate) fn recover(&self, autostart: &mut impl AutostartAdapter) -> Result<(), String> {
+    pub fn recover(&self, autostart: &mut impl AutostartAdapter) -> Result<(), String> {
         self.locked(|_| {
             if !self.journal_present()? {
                 return Ok(());

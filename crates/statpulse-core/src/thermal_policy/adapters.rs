@@ -2,7 +2,7 @@ use super::state::FanActuation;
 use crate::fan_actuation::client;
 
 #[derive(Default)]
-pub(crate) struct ProductionFanActuation;
+pub struct ProductionFanActuation;
 
 impl FanActuation for ProductionFanActuation {
     fn set_target(&mut self, fan_id: usize, rpm: i32) -> Result<(), String> {

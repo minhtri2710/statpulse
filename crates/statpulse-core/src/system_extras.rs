@@ -10,23 +10,18 @@ mod storage;
 use crate::application_preferences::contract::EnabledFeatures;
 use crate::ports;
 use crate::proc_info::{cmd_stdout, round1};
-use developer_tools::{AiTokenUsageSummary, GitWorktreeItem, OrphanedProcessItem};
-use devices::SiliconPowerBreakdown;
-use network::{NetworkSnapshot, TailscaleStatus, WifiDiagnostics};
+use network::{NetworkSnapshot, TailscaleStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use storage::{
-    count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics, HomebrewOutdatedInfo,
-    SsdHealthMetrics,
-};
+use storage::{count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics};
 use ts_rs::TS;
 
 pub use audio::{
     control_media_playback, is_camera_or_mic_active, list_audio_devices, set_app_audio_volume,
-    set_audio_device, set_audio_volume, sync_auto_ducking, toggle_mic_mute, AudioSnapshot,
-    NowPlayingItem,
+    set_audio_device, set_audio_volume, sync_auto_ducking, toggle_mic_mute, AppAudioItem,
+    AudioDeviceItem, AudioSnapshot, NowPlayingItem,
 };
 pub use developer_tools::{
     ai_agent_active, benchmark_local_llm, cached_containers_snapshot, cleanup_orphaned_dev_servers,
@@ -34,20 +29,23 @@ pub use developer_tools::{
     inspect_process_details, list_user_scripts, open_in_editor, parse_container_port_map,
     reveal_in_finder, run_maintenance_action, run_quick_switch, run_user_script,
     set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
-    unload_ollama_model, AgentSessionItem, ContainerItem, LaunchAgentItem, LlmBenchmarkResult,
-    OllamaModelItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
+    unload_ollama_model, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown,
+    AiTokenUsageSummary, ContainerItem, GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult,
+    OllamaModelItem, OrphanedProcessItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
 };
 pub use devices::{
     collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,
-    BluetoothDeviceItem, DevicesSnapshot,
+    BatteryHealthVitals, BluetoothDeviceItem, ChargerAdapterInfo, DevicesSnapshot,
+    SiliconPowerBreakdown, UsbDeviceItem,
 };
 pub use network::{
     list_app_connections, probe_localhost_ports, run_network_quality, AppConnectionItem,
-    PortHttpProbe, SpeedTestResult,
+    AppNetworkUsage, PortHttpProbe, SpeedTestResult, WifiDiagnostics,
 };
 pub use storage::{
     clean_rebuildable_cache, clean_stale_rebuildable_caches, run_nvme_benchmark,
-    set_workspace_roots, thin_apfs_snapshots, DiskBenchmarkResult, RebuildableCacheItem,
+    set_workspace_roots, thin_apfs_snapshots, DiskBenchmarkResult, HomebrewOutdatedInfo,
+    RebuildableCacheItem, SsdHealthMetrics,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]

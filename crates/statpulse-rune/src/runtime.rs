@@ -1,0 +1,2186 @@
+use crate::island::{self, IslandAlert};
+use crate::navigation::{AppTab, TabCounts};
+use crate::shell::AppState;
+use crate::tray;
+use rune::{AppHandle, OverlayHandle, Tray};
+use statpulse_core::agent_hooks::{
+    self, AgentApprovalRequest, AgentHookSessionState, AgentHookStatus, AgentHooksState,
+    resolve_hook_socket_path,
+};
+use statpulse_core::alerts::AlertEvaluator;
+use statpulse_core::app_update::{self, UpdateOffer};
+use statpulse_core::application_preferences::adapters::MacLoginItem;
+use statpulse_core::application_preferences::cadence;
+use statpulse_core::application_preferences::contract::{
+    ApplicationPreferenceChange, ApplicationPreferences, KeepAwakeRules, LayoutDensity,
+    QuickSwitchId,
+};
+use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
+use statpulse_core::awake::{self, AwakeStatus, KeepAwakeManager, SleepAssertion};
+use statpulse_core::charge_policy::{self, ChargePolicyRuntime};
+use statpulse_core::clock;
+use statpulse_core::fan_actuation::{client, installer};
+use statpulse_core::hardware_telemetry::contract::{
+    Availability, BatteryReading, FanActuationStatus, FanMode, FanReading,
+    HardwareTelemetrySnapshot, ProcessReading, TemperatureReading, TemperatureReadings,
+};
+use statpulse_core::ports::{self, ListeningPort};
+use statpulse_core::power_management;
+use statpulse_core::profile_files::{self, ProfileFiles};
+use statpulse_core::prometheus_server::PrometheusServerManager;
+use statpulse_core::system_extras::{
+    self, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown, AiTokenUsageSummary,
+    AppAudioItem, AppConnectionItem, AppNetworkUsage, AudioDeviceItem, BatteryHealthVitals,
+    BluetoothDeviceItem, ChargerAdapterInfo, ContainerItem, DevicesSnapshot, DiskBenchmarkResult,
+    GitWorktreeItem, HomebrewOutdatedInfo, LaunchAgentItem, LlmBenchmarkResult, MemoryMetrics,
+    NowPlayingItem, OllamaModelItem, OrphanedProcessItem, PortHttpProbe, ProcessInspection,
+    RebuildableCacheItem, SelfCostMetrics, SpeedTestResult, SsdHealthMetrics, SystemExtrasSnapshot,
+    UsbDeviceItem, UserScriptCommand, WifiDiagnostics,
+};
+use statpulse_core::telemetry_history::{
+    HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryStore,
+};
+use statpulse_core::thermal_policy::adapters::ProductionFanActuation;
+use statpulse_core::thermal_policy::contract::{
+    ThermalPolicyMode, ThermalPolicySettings, ThermalRule, ThermalTarget,
+};
+use statpulse_core::thermal_policy::state::{
+    DirectFanActuationRequest, ThermalPolicyChange, ThermalPolicyState,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+const MAX_TRAY_HISTORY_POINTS: usize = 24;
+
+#[derive(Clone, Debug)]
+pub struct LiveData {
+    pub preferences: ApplicationPreferences,
+    pub policy_settings: ThermalPolicySettings,
+    pub telemetry: Option<HardwareTelemetrySnapshot>,
+    pub temp_history: Vec<f64>,
+    pub extras: Option<SystemExtrasSnapshot>,
+    pub awake: AwakeStatus,
+    pub agent_hooks: AgentHookStatus,
+    pub fan_actuation_status: FanActuationStatus,
+    pub open_ports_count: usize,
+    pub dust_blast_secs: u32,
+    pub focus_remaining_secs: u32,
+    pub status_message: Option<String>,
+    pub history_window: String,
+    pub history_samples: Vec<HistorySample>,
+    pub history_comparison: Option<SessionComparison>,
+    pub recording_active: bool,
+    pub active_recording_samples: usize,
+    pub container_logs_target: Option<(String, String)>,
+    pub container_logs: Option<String>,
+    pub ports: Vec<ListeningPort>,
+    pub port_probes: Vec<PortHttpProbe>,
+    pub inspected_process: Option<ProcessInspection>,
+    pub speed_test: Option<SpeedTestResult>,
+    pub speed_test_running: bool,
+    pub nvme_benchmark: Option<DiskBenchmarkResult>,
+    pub nvme_benchmark_running: bool,
+    pub app_connections_target: Option<String>,
+    pub app_connections: Vec<AppConnectionItem>,
+    pub devices: Option<DevicesSnapshot>,
+    pub macos_power_mode: String,
+    pub llm_benchmark: Option<LlmBenchmarkResult>,
+    pub llm_benchmark_running: bool,
+    pub user_scripts: Vec<UserScriptCommand>,
+    pub update_offer: Option<UpdateOffer>,
+    pub update_checking: bool,
+    pub update_preparing: bool,
+    pub update_ready_version: Option<String>,
+}
+
+impl Default for LiveData {
+    fn default() -> Self {
+        Self {
+            preferences: ApplicationPreferences::default(),
+            policy_settings: ThermalPolicySettings::default(),
+            telemetry: None,
+            temp_history: Vec::new(),
+            extras: None,
+            awake: AwakeStatus {
+                keep_awake_active: false,
+                duration_seconds: None,
+                remaining_seconds: None,
+                assertions: Vec::new(),
+                rules: KeepAwakeRules::default(),
+                auto_rule_reason: None,
+            },
+            agent_hooks: AgentHookStatus::default(),
+            fan_actuation_status: FanActuationStatus::Unavailable,
+            open_ports_count: 0,
+            dust_blast_secs: 0,
+            focus_remaining_secs: 0,
+            status_message: None,
+            history_window: "2m".into(),
+            history_samples: Vec::new(),
+            history_comparison: None,
+            recording_active: false,
+            active_recording_samples: 0,
+            container_logs_target: None,
+            container_logs: None,
+            ports: Vec::new(),
+            port_probes: Vec::new(),
+            inspected_process: None,
+            speed_test: None,
+            speed_test_running: false,
+            nvme_benchmark: None,
+            nvme_benchmark_running: false,
+            app_connections_target: None,
+            app_connections: Vec::new(),
+            devices: None,
+            macos_power_mode: "Automatic".into(),
+            llm_benchmark: None,
+            llm_benchmark_running: false,
+            user_scripts: Vec::new(),
+            update_offer: None,
+            update_checking: false,
+            update_preparing: false,
+            update_ready_version: None,
+        }
+    }
+}
+
+impl LiveData {
+    pub fn cpu_celsius(&self) -> Option<f64> {
+        match &self.telemetry {
+            Some(snap) => match &snap.temperatures {
+                Availability::Available { value } => value.cpu_celsius,
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn gpu_celsius(&self) -> Option<f64> {
+        match &self.telemetry {
+            Some(snap) => match &snap.temperatures {
+                Availability::Available { value } => value.gpu_celsius,
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn fans(&self) -> &[FanReading] {
+        match &self.telemetry {
+            Some(snap) => match &snap.fans {
+                Availability::Available { value } => value.as_slice(),
+                _ => &[],
+            },
+            None => &[],
+        }
+    }
+
+    pub fn battery(&self) -> Option<&BatteryReading> {
+        match &self.telemetry {
+            Some(snap) => match &snap.battery {
+                Availability::Available { value } => Some(value),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn processes(&self) -> &[ProcessReading] {
+        match &self.telemetry {
+            Some(snap) => match &snap.top_processes {
+                Availability::Available { value } => value.as_slice(),
+                _ => &[],
+            },
+            None => &[],
+        }
+    }
+
+    pub fn sensors(&self) -> &[TemperatureReading] {
+        match &self.telemetry {
+            Some(snap) => match &snap.temperatures {
+                Availability::Available { value } => value.sensors.as_slice(),
+                _ => &[],
+            },
+            None => &[],
+        }
+    }
+
+    pub fn tab_counts(&self) -> TabCounts {
+        TabCounts {
+            fans: self.fans().len(),
+            apps: self.processes().len(),
+            ports: self.open_ports_count,
+            agents: self.agent_hooks.sessions.len(),
+        }
+    }
+}
+
+pub fn headless_fixture() -> LiveData {
+    let mut extras = SystemExtrasSnapshot::default();
+    extras.memory = MemoryMetrics {
+        total_gb: 36.0,
+        used_gb: 21.4,
+        app_gb: 14.2,
+        wired_gb: 4.1,
+        compressed_gb: 3.1,
+        swap_used_mb: 128.0,
+        pressure_level: "nominal".into(),
+        page_ins_per_sec: 1.2,
+        swap_outs_per_sec: 0.0,
+    };
+    extras.disk.total_gb = 994.7;
+    extras.disk.used_gb = 542.3;
+    extras.disk.free_gb = 452.4;
+    extras.disk.used_percent = 55;
+    extras.disk.apfs_snapshots_count = 3;
+    extras.disk.strict_free_gb = 428.1;
+    extras.disk.purgeable_gb = 24.3;
+    extras.ssd_health = SsdHealthMetrics {
+        smart_status: "Verified".into(),
+        wear_used_percent: Some(3),
+        data_written_tb: Some(18.4),
+        device_model: "APPLE SSD AP1024Z".into(),
+    };
+    extras.caches = vec![
+        RebuildableCacheItem {
+            id: "cargo".into(),
+            label: "Cargo Registry Cache".into(),
+            path: "~/Library/Caches/cargo".into(),
+            size_mb: 1480.0,
+            age_days: 12,
+        },
+        RebuildableCacheItem {
+            id: "derived".into(),
+            label: "Xcode DerivedData".into(),
+            path: "~/Library/Developer/Xcode/DerivedData".into(),
+            size_mb: 4210.0,
+            age_days: 35,
+        },
+    ];
+    extras.orphaned_servers = vec![OrphanedProcessItem {
+        pid: 9812,
+        name: "vite".into(),
+        command: "node ./node_modules/.bin/vite --port 5173".into(),
+        cpu_percent: 0.2,
+        memory_mb: 146.0,
+        port: Some(5173),
+    }];
+    extras.containers = vec![ContainerItem {
+        id: "c1a2b3".into(),
+        name: "postgres-dev".into(),
+        image: "postgres:16-alpine".into(),
+        status: "Up 3 hours".into(),
+        ports: "5432->5432/tcp".into(),
+        runtime: "docker".into(),
+    }];
+    extras.launch_agents = vec![LaunchAgentItem {
+        label: "com.homebrew.mxcl.postgresql".into(),
+        plist_path: "~/Library/LaunchAgents/homebrew.mxcl.postgresql.plist".into(),
+        program: "/opt/homebrew/opt/postgresql/bin/postgres".into(),
+        scope: "User".into(),
+        signed: true,
+        authority: Some("Homebrew".into()),
+        binary_exists: true,
+        enabled: true,
+    }];
+    extras.network.interface = "en0".into();
+    extras.network.local_ip = "192.168.1.42".into();
+    extras.network.rx_bytes_per_sec = 485_200.0;
+    extras.network.tx_bytes_per_sec = 92_400.0;
+    extras.network.total_rx_gb = 2.41;
+    extras.network.total_tx_gb = 0.68;
+    extras.network.latency_ms = Some(14.2);
+    extras.network.jitter_ms = Some(1.8);
+    extras.network.packet_loss_percent = Some(0.0);
+    extras.network.wifi = WifiDiagnostics {
+        channel: "149 (5 GHz, 80 MHz)".into(),
+        phy_mode: "802.11ax (Wi-Fi 6)".into(),
+        security: "WPA3 Personal".into(),
+        tx_rate_mbps: Some(1201),
+        mcs_index: Some(11),
+        rssi_dbm: Some(-52),
+        noise_dbm: Some(-91),
+        snr_db: Some(39),
+    };
+    extras.network.top_net_apps = vec![
+        AppNetworkUsage {
+            name: "cargo".into(),
+            rx_bytes_per_sec: 320_000.0,
+            tx_bytes_per_sec: 48_000.0,
+        },
+        AppNetworkUsage {
+            name: "Safari".into(),
+            rx_bytes_per_sec: 140_000.0,
+            tx_bytes_per_sec: 32_000.0,
+        },
+    ];
+    extras.network.custom_hosts = vec![
+        "127.0.0.1 api.local".into(),
+        "127.0.0.1 studio.local".into(),
+    ];
+    extras.self_cost = SelfCostMetrics {
+        cpu_percent: 0.4,
+        memory_mb: 24.6,
+    };
+    extras.thermal_pressure = "nominal".into();
+    extras.silicon_power.cpu_watts = 8.4;
+    extras.silicon_power.gpu_watts = 2.1;
+    extras.silicon_power.ane_watts = 0.3;
+    extras.silicon_power.dram_watts = 1.8;
+    extras.silicon_power.package_watts = 12.6;
+    extras.silicon_power.e_cluster_mhz = 1860;
+    extras.silicon_power.p_cluster_mhz = 3240;
+    extras.silicon_power.gpu_mhz = 920;
+    extras.silicon_power.dram_bw_gbps = 48.6;
+    extras.homebrew_outdated = HomebrewOutdatedInfo {
+        count: 2,
+        packages: vec!["ripgrep".into(), "bat".into()],
+    };
+
+    extras.audio.output_volume = 62;
+    extras.audio.input_volume = 70;
+    extras.audio.output_muted = false;
+    extras.audio.input_muted = false;
+    extras.audio.now_playing = Some(NowPlayingItem {
+        app: "Spotify".into(),
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        playing: true,
+    });
+    extras.audio.output_devices = vec![
+        AudioDeviceItem {
+            id: 42,
+            name: "MacBook Pro Speakers".into(),
+            is_input: false,
+            is_output: true,
+            is_default_output: true,
+            is_default_input: false,
+        },
+        AudioDeviceItem {
+            id: 43,
+            name: "AirPods Pro".into(),
+            is_input: false,
+            is_output: true,
+            is_default_output: false,
+            is_default_input: false,
+        },
+    ];
+    extras.audio.input_devices = vec![
+        AudioDeviceItem {
+            id: 44,
+            name: "MacBook Pro Microphone".into(),
+            is_input: true,
+            is_output: false,
+            is_default_output: false,
+            is_default_input: true,
+        },
+        AudioDeviceItem {
+            id: 45,
+            name: "Studio Display Mic".into(),
+            is_input: true,
+            is_output: false,
+            is_default_output: false,
+            is_default_input: false,
+        },
+    ];
+    extras.audio.mixer_supported = true;
+    extras.audio.app_sessions = vec![
+        AppAudioItem {
+            pid: 5120,
+            object_id: 101,
+            name: "Spotify".into(),
+            volume: 0.78,
+            muted: false,
+        },
+        AppAudioItem {
+            pid: 5340,
+            object_id: 102,
+            name: "zoom.us".into(),
+            volume: 0.90,
+            muted: false,
+        },
+    ];
+
+    extras.agents = vec![
+        AgentSessionItem {
+            agent_name: "Claude Code".into(),
+            primary_pid: 6120,
+            process_count: 2,
+            cpu_percent: 6.4,
+            memory_mb: 342.0,
+            uptime: "42m".into(),
+            ports: vec![1420],
+            children: vec!["cargo".into(), "node".into()],
+            session_id: "claude-01".into(),
+            project_path: Some("/Users/beowulf/work/statpulse".into()),
+            git_branch: Some("feat/rune".into()),
+            status: "working".into(),
+            last_tool: Some("Edit".into()),
+        },
+        AgentSessionItem {
+            agent_name: "Codex".into(),
+            primary_pid: 6450,
+            process_count: 1,
+            cpu_percent: 1.2,
+            memory_mb: 198.0,
+            uptime: "18m".into(),
+            ports: Vec::new(),
+            children: Vec::new(),
+            session_id: "codex-02".into(),
+            project_path: Some("/Users/beowulf/work/notes".into()),
+            git_branch: Some("main".into()),
+            status: "idle".into(),
+            last_tool: Some("Read".into()),
+        },
+    ];
+    extras.ollama_models = vec![OllamaModelItem {
+        name: "qwen2.5-coder:14b".into(),
+        id: "ol-14b".into(),
+        size_gb: 8.9,
+        processor: "100% GPU".into(),
+        until: "4 minutes from now".into(),
+        runtime: "Ollama".into(),
+    }];
+    extras.ai_token_usage = AiTokenUsageSummary {
+        window_1h_tokens: 184_200,
+        window_5h_tokens: 612_000,
+        window_24h_tokens: 2_410_000,
+        window_7d_tokens: 9_850_000,
+        input_tokens_24h: 1_920_000,
+        output_tokens_24h: 490_000,
+        cache_read_tokens_24h: 1_310_000,
+        cache_write_tokens_24h: 210_000,
+        estimated_cost_usd_1h: 0.92,
+        estimated_cost_usd_24h: 11.45,
+        estimated_cost_usd_7d: 44.10,
+        window_5h_reset_in_secs: Some(5400),
+        active_sessions_24h: 4,
+        latest_model: Some("claude-sonnet-4-5".into()),
+        by_model: vec![
+            AiModelUsageBreakdown {
+                model: "claude-sonnet-4-5".into(),
+                tokens_24h: 1_650_000,
+                cost_usd_24h: 8.20,
+            },
+            AiModelUsageBreakdown {
+                model: "gpt-5".into(),
+                tokens_24h: 760_000,
+                cost_usd_24h: 3.25,
+            },
+        ],
+        by_project: vec![
+            AiProjectUsageBreakdown {
+                project: "statpulse".into(),
+                tokens_24h: 1_980_000,
+                cost_usd_24h: 9.40,
+            },
+            AiProjectUsageBreakdown {
+                project: "rune-experiments".into(),
+                tokens_24h: 430_000,
+                cost_usd_24h: 2.05,
+            },
+        ],
+    };
+    extras.worktrees = vec![
+        GitWorktreeItem {
+            path: "/Users/beowulf/work/statpulse".into(),
+            branch: "feat/rune".into(),
+            repo_name: "statpulse".into(),
+            head_short: "a1b2c3d".into(),
+            dirty: true,
+            active_agent: Some("Claude Code".into()),
+        },
+        GitWorktreeItem {
+            path: "/Users/beowulf/work/rune-ui".into(),
+            branch: "main".into(),
+            repo_name: "rune-ui".into(),
+            head_short: "9f8e7d6".into(),
+            dirty: false,
+            active_agent: None,
+        },
+    ];
+
+    let telemetry = HardwareTelemetrySnapshot {
+        temperatures: Availability::Available {
+            value: TemperatureReadings {
+                cpu_celsius: Some(58.4),
+                gpu_celsius: Some(51.2),
+                sensors: vec![
+                    TemperatureReading {
+                        key: "Tp01".into(),
+                        label: "P-Core 1".into(),
+                        celsius: 59.1,
+                    },
+                    TemperatureReading {
+                        key: "Tp02".into(),
+                        label: "E-Core 1".into(),
+                        celsius: 54.0,
+                    },
+                    TemperatureReading {
+                        key: "Tg01".into(),
+                        label: "GPU Cluster".into(),
+                        celsius: 51.2,
+                    },
+                ],
+            },
+        },
+        fans: Availability::Available {
+            value: vec![
+                FanReading {
+                    id: 0,
+                    label: "Left Fan".into(),
+                    speed_rpm: 1850,
+                    min_speed_rpm: Some(1200),
+                    max_speed_rpm: Some(5400),
+                    target_speed_rpm: Some(1850),
+                    mode: Some(FanMode::SystemAuto),
+                },
+                FanReading {
+                    id: 1,
+                    label: "Right Fan".into(),
+                    speed_rpm: 1842,
+                    min_speed_rpm: Some(1200),
+                    max_speed_rpm: Some(5400),
+                    target_speed_rpm: Some(1842),
+                    mode: Some(FanMode::SystemAuto),
+                },
+            ],
+        },
+        battery: Availability::Available {
+            value: BatteryReading {
+                charge_percent: Some(82),
+                temperature_celsius: Some(31.5),
+                is_charging: Some(false),
+                cycle_count: Some(94),
+                power_watts: Some(14.2),
+            },
+        },
+        top_processes: Availability::Available {
+            value: vec![
+                ProcessReading {
+                    name: "rustc".into(),
+                    cpu_percent: 42.3,
+                    memory_mb: 1420.0,
+                    process_count: 2,
+                    primary_pid: 4102,
+                    is_paused: false,
+                    energy_mw: Some(4200.0),
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: Some(1310.0),
+                },
+                ProcessReading {
+                    name: "rust-analyzer".into(),
+                    cpu_percent: 14.8,
+                    memory_mb: 980.0,
+                    process_count: 1,
+                    primary_pid: 3180,
+                    is_paused: false,
+                    energy_mw: Some(1150.0),
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: Some(920.0),
+                },
+                ProcessReading {
+                    name: "WindowServer".into(),
+                    cpu_percent: 7.4,
+                    memory_mb: 412.0,
+                    process_count: 1,
+                    primary_pid: 184,
+                    is_paused: false,
+                    energy_mw: None,
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: None,
+                },
+                ProcessReading {
+                    name: "Ghostty".into(),
+                    cpu_percent: 3.1,
+                    memory_mb: 224.0,
+                    process_count: 1,
+                    primary_pid: 2210,
+                    is_paused: false,
+                    energy_mw: None,
+                    disk_io_bps: 0.0,
+                    phys_footprint_mb: None,
+                },
+            ],
+        },
+        fan_actuation_status: FanActuationStatus::Ready,
+        captured_at_unix_ms: 1_760_000_000_000,
+    };
+
+    let history_samples = vec![51.0, 53.5, 54.0, 55.2, 56.8, 57.1, 58.4]
+        .into_iter()
+        .enumerate()
+        .map(|(i, temp)| HistorySample {
+            ts_ms: 1_760_000_000_000 + (i as u64) * 2_000,
+            temp,
+            cpu: 35.0 + (i as f64) * 3.0,
+            mem_pct: 59.0,
+            fan_rpm: 1650.0 + (i as f64) * 40.0,
+            sys_power: 11.5 + (i as f64) * 0.4,
+            gpu_pct: 48.0 + (i as f64) * 0.6,
+            net_down_kbps: 420.0,
+            net_up_kbps: 85.0,
+        })
+        .collect();
+
+    let fixture_ports = vec![
+        ListeningPort {
+            port: 1420,
+            pid: 4820,
+            process_name: "vite".into(),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            project_path: Some("/Users/beowulf/work/statpulse".into()),
+            launcher: Some("npm run dev".into()),
+            container_name: None,
+        },
+        ListeningPort {
+            port: 5432,
+            pid: 3102,
+            process_name: "com.docker.backend".into(),
+            bind_address: "0.0.0.0".into(),
+            is_exposed: true,
+            project_path: None,
+            launcher: None,
+            container_name: Some("postgres-dev".into()),
+        },
+        ListeningPort {
+            port: 9108,
+            pid: 4102,
+            process_name: "statpulse".into(),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            project_path: None,
+            launcher: None,
+            container_name: None,
+        },
+    ];
+
+    let fixture_devices = DevicesSnapshot {
+        bluetooth: vec![
+            BluetoothDeviceItem {
+                name: "AirPods Pro".into(),
+                device_type: "Headphones".into(),
+                connected: true,
+                battery_percent: Some(88),
+                rssi: Some(-46),
+            },
+            BluetoothDeviceItem {
+                name: "MX Master 3S".into(),
+                device_type: "Mouse".into(),
+                connected: true,
+                battery_percent: Some(74),
+                rssi: Some(-54),
+            },
+        ],
+        usb: vec![
+            UsbDeviceItem {
+                name: "USB3.1 Hub".into(),
+                depth: 0,
+            },
+            UsbDeviceItem {
+                name: "CalDigit TS4 Audio".into(),
+                depth: 1,
+            },
+        ],
+        charger: ChargerAdapterInfo {
+            connected: true,
+            watts: Some(140),
+            voltage_v: Some(28.0),
+            current_a: Some(5.0),
+            description: Some("140W USB-C Power Adapter".into()),
+        },
+        battery_health: BatteryHealthVitals {
+            design_capacity_mah: Some(8693),
+            nominal_capacity_mah: Some(8345),
+            raw_max_capacity_mah: Some(8390),
+            health_percent: Some(96),
+            voltage_v: Some(12.42),
+            amperage_ma: Some(-620),
+            time_remaining_min: Some(245),
+        },
+    };
+
+    LiveData {
+        preferences: ApplicationPreferences::default(),
+        policy_settings: ThermalPolicySettings {
+            mode: ThermalPolicyMode::SystemAuto,
+            rules: vec![ThermalRule {
+                id: "rule-xcode".into(),
+                name: "Dev Build Boost".into(),
+                target: ThermalTarget::Cpu,
+                low_celsius: 55.0,
+                high_celsius: 85.0,
+                min_fan_percent: 25,
+                max_fan_percent: 90,
+                active: true,
+            }],
+        },
+        telemetry: Some(telemetry),
+        temp_history: vec![54.0, 55.2, 56.8, 57.1, 58.4],
+        extras: Some(extras),
+        awake: AwakeStatus {
+            keep_awake_active: true,
+            duration_seconds: Some(3600),
+            remaining_seconds: Some(1800),
+            assertions: vec![
+                SleepAssertion {
+                    pid: 4102,
+                    process_name: "caffeinate".into(),
+                    assertion_type: "PreventUserIdleSystemSleep".into(),
+                    reason: "StatPulse Keep-Awake session".into(),
+                },
+                SleepAssertion {
+                    pid: 2210,
+                    process_name: "coreaudiod".into(),
+                    assertion_type: "PreventUserIdleSystemSleep".into(),
+                    reason: "Audio output stream active".into(),
+                },
+            ],
+            rules: KeepAwakeRules {
+                while_on_ac: true,
+                while_ports_active: false,
+                while_ai_agents_active: true,
+            },
+            auto_rule_reason: Some("On AC power".into()),
+        },
+        agent_hooks: AgentHookStatus {
+            server_running: true,
+            socket_path: "~/.statpulse/hooks.sock".into(),
+            claude_hooks_installed: true,
+            pending_approvals: vec![AgentApprovalRequest {
+                id: "req-1".into(),
+                source: "Claude Code".into(),
+                session_id: "claude-01".into(),
+                tool_name: "Bash".into(),
+                summary: "cargo test -p statpulse-rune".into(),
+                cwd: Some("/Users/beowulf/work/statpulse".into()),
+                requested_at_ms: 1_760_000_000_000,
+            }],
+            sessions: vec![AgentHookSessionState {
+                session_id: "claude-01".into(),
+                source: "Claude Code".into(),
+                status: "waiting_approval".into(),
+                last_tool: Some("Bash".into()),
+                last_event: "PermissionRequest".into(),
+                cwd: Some("/Users/beowulf/work/statpulse".into()),
+                updated_at_ms: 1_760_000_000_000,
+            }],
+        },
+        fan_actuation_status: FanActuationStatus::Ready,
+        open_ports_count: fixture_ports.len(),
+        dust_blast_secs: 0,
+        focus_remaining_secs: 0,
+        status_message: None,
+        history_window: "2m".into(),
+        history_samples,
+        history_comparison: Some(SessionComparison {
+            current: RecordedSessionSummary {
+                id: "sess-2".into(),
+                label: "Current Build".into(),
+                started_at_ms: 1_760_000_000_000,
+                ended_at_ms: 1_760_000_180_000,
+                duration_secs: 180,
+                sample_count: 90,
+                avg_temp: 56.4,
+                peak_temp: 61.2,
+                avg_cpu: 38.5,
+                avg_power_w: 14.2,
+                avg_fan_rpm: 1820.0,
+            },
+            baseline: RecordedSessionSummary {
+                id: "sess-1".into(),
+                label: "Idle Baseline".into(),
+                started_at_ms: 1_759_999_600_000,
+                ended_at_ms: 1_759_999_780_000,
+                duration_secs: 180,
+                sample_count: 90,
+                avg_temp: 48.0,
+                peak_temp: 52.0,
+                avg_cpu: 12.1,
+                avg_power_w: 6.8,
+                avg_fan_rpm: 0.0,
+            },
+            delta_avg_temp: 8.4,
+            delta_peak_temp: 9.2,
+            delta_avg_cpu: 26.4,
+            delta_avg_power_w: 7.4,
+            delta_avg_fan_rpm: 1820.0,
+        }),
+        recording_active: false,
+        active_recording_samples: 0,
+        container_logs_target: None,
+        container_logs: None,
+        ports: fixture_ports,
+        port_probes: vec![PortHttpProbe {
+            port: 1420,
+            status_code: Some(200),
+            title: Some("StatPulse".into()),
+        }],
+        inspected_process: None,
+        speed_test: None,
+        speed_test_running: false,
+        nvme_benchmark: None,
+        nvme_benchmark_running: false,
+        app_connections_target: None,
+        app_connections: Vec::new(),
+        devices: Some(fixture_devices),
+        macos_power_mode: "Automatic".into(),
+        llm_benchmark: None,
+        llm_benchmark_running: false,
+        user_scripts: vec![
+            UserScriptCommand {
+                id: "clean-derived".into(),
+                title: "Clean DerivedData".into(),
+                path: "~/.config/statpulse/scripts/clean-derived.sh".into(),
+            },
+            UserScriptCommand {
+                id: "restart-audio".into(),
+                title: "Reset CoreAudio".into(),
+                path: "~/.config/statpulse/scripts/restart-audio.sh".into(),
+            },
+        ],
+        update_offer: None,
+        update_checking: false,
+        update_preparing: false,
+        update_ready_version: None,
+    }
+}
+
+type PreferencesModule = ApplicationPreferencesModule<ProfileFiles, MacLoginItem>;
+type PolicyModule = ThermalPolicyState<ProfileFiles, ProductionFanActuation>;
+
+pub struct StatPulseRuntime {
+    pub tokio: tokio::runtime::Runtime,
+    publication: Mutex<()>,
+    preferences: Mutex<PreferencesModule>,
+    policy: Mutex<PolicyModule>,
+    awake: Mutex<KeepAwakeManager>,
+    history_store: TelemetryHistoryStore,
+    hooks_state: Arc<AgentHooksState>,
+    prometheus: PrometheusServerManager,
+    charge_runtime: Mutex<ChargePolicyRuntime>,
+    alerts: Mutex<AlertEvaluator>,
+    telemetry_interval_tx: watch::Sender<u32>,
+    pub live: Arc<Mutex<LiveData>>,
+    pub last_tray_icon_hash: AtomicU64,
+    pub last_tray_title: Mutex<Option<String>>,
+    pub window_visible: AtomicBool,
+    pub island_expanded: AtomicBool,
+    app_slot: Mutex<Option<AppHandle<AppState>>>,
+    tray_slot: Mutex<Option<Arc<Mutex<Option<Tray>>>>>,
+    island_slot: Mutex<Option<OverlayHandle<AppState>>>,
+    island_alert: Mutex<Option<IslandAlert>>,
+    next_alert_id: AtomicU64,
+    focus_epoch: AtomicU64,
+    app_data_dir: std::path::PathBuf,
+}
+
+impl StatPulseRuntime {
+    pub fn initialize() -> Result<Arc<Self>, String> {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .map_err(|e| format!("failed to build Tokio runtime: {e}"))?;
+
+        let app_data_dir = profile_files::default_macos_app_data_dir()?;
+        let profile_files = ProfileFiles::new(app_data_dir.clone());
+        let mut login_item = MacLoginItem::running()?;
+        profile_files
+            .recover(&mut login_item)
+            .map_err(|e| format!("configuration import recovery failed: {e}"))?;
+
+        let history_store =
+            TelemetryHistoryStore::new(Some(app_data_dir.join("telemetry-history.json")));
+        let hooks_state = Arc::new(AgentHooksState::new(resolve_hook_socket_path(Some(
+            &app_data_dir,
+        ))));
+        agent_hooks::spawn_hook_server(hooks_state.clone(), tokio.handle());
+
+        let preferences = ApplicationPreferencesModule::load(profile_files.clone(), login_item)?;
+        let initial_prefs = preferences.current();
+        system_extras::set_workspace_roots(initial_prefs.workspace_roots.clone());
+        system_extras::set_enabled_features(initial_prefs.enabled_features);
+
+        let (telemetry_interval_tx, _) = watch::channel(initial_prefs.telemetry_interval_ms);
+        let prometheus = PrometheusServerManager::new(
+            initial_prefs.prometheus_exporter_enabled,
+            initial_prefs.prometheus_exporter_port,
+            tokio.handle(),
+        );
+        let policy = ThermalPolicyState::load(profile_files, ProductionFanActuation);
+        let initial_policy = policy.current();
+        let mut awake_mgr = KeepAwakeManager::with_rules(initial_prefs.keep_awake_rules);
+        let initial_awake = awake_mgr.status();
+        let initial_snap = statpulse_core::telemetry_snapshot();
+        let mut temp_history = Vec::new();
+        if let Availability::Available { value } = &initial_snap.temperatures {
+            if let Some(cpu) = value.cpu_celsius {
+                temp_history.push(cpu);
+            }
+        }
+
+        let ports_list = ports::list_listening_ports_fast().unwrap_or_default();
+        let ports_count = ports_list.len();
+        let initial_payload = history_store.get_payload("2m");
+        let user_scripts = system_extras::list_user_scripts();
+
+        let live = LiveData {
+            preferences: initial_prefs,
+            policy_settings: initial_policy,
+            fan_actuation_status: initial_snap.fan_actuation_status.clone(),
+            telemetry: Some(initial_snap),
+            temp_history,
+            extras: system_extras::latest_cached_snapshot(),
+            awake: initial_awake,
+            agent_hooks: hooks_state.status(),
+            open_ports_count: ports_count,
+            dust_blast_secs: 0,
+            focus_remaining_secs: 0,
+            status_message: None,
+            history_window: initial_payload.window,
+            history_samples: initial_payload.samples,
+            history_comparison: initial_payload.comparison,
+            recording_active: initial_payload.recording_active,
+            active_recording_samples: initial_payload.active_recording_samples,
+            ports: ports_list,
+            user_scripts,
+            ..LiveData::default()
+        };
+
+        Ok(Arc::new(Self {
+            tokio,
+            publication: Mutex::new(()),
+            preferences: Mutex::new(preferences),
+            policy: Mutex::new(policy),
+            awake: Mutex::new(awake_mgr),
+            history_store,
+            hooks_state,
+            prometheus,
+            charge_runtime: Mutex::new(ChargePolicyRuntime::default()),
+            alerts: Mutex::new(AlertEvaluator::default()),
+            telemetry_interval_tx,
+            live: Arc::new(Mutex::new(live)),
+            last_tray_icon_hash: AtomicU64::new(0),
+            last_tray_title: Mutex::new(None),
+            window_visible: AtomicBool::new(false),
+            island_expanded: AtomicBool::new(false),
+            app_slot: Mutex::new(None),
+            tray_slot: Mutex::new(None),
+            island_slot: Mutex::new(None),
+            island_alert: Mutex::new(None),
+            next_alert_id: AtomicU64::new(1),
+            focus_epoch: AtomicU64::new(0),
+            app_data_dir,
+        }))
+    }
+
+    pub fn snapshot_live(&self) -> LiveData {
+        self.live.lock().unwrap().clone()
+    }
+
+    pub fn set_island_expanded(&self, expanded: bool) {
+        self.island_expanded.store(expanded, Ordering::SeqCst);
+        if !expanded {
+            let data = self.snapshot_live();
+            self.sync_island(&data);
+        }
+    }
+
+    pub fn attach_island(&self, handle: OverlayHandle<AppState>) {
+        *self.island_slot.lock().unwrap() = Some(handle);
+        let data = self.snapshot_live();
+        self.sync_island(&data);
+    }
+
+    pub fn clear_island_alert(&self) {
+        *self.island_alert.lock().unwrap() = None;
+        let data = self.snapshot_live();
+        self.sync_island(&data);
+    }
+
+    fn sync_island(&self, data: &LiveData) {
+        let alert_opt = {
+            let mut guard = self.island_alert.lock().unwrap();
+            let now = clock::now_unix_ms();
+            if guard.as_ref().is_some_and(|a| now >= a.expires_at_ms) {
+                *guard = None;
+            }
+            guard.clone()
+        };
+
+        let guard = self.island_slot.lock().unwrap();
+        let Some(overlay) = guard.as_ref() else {
+            return;
+        };
+
+        if data.preferences.layout_density == LayoutDensity::DynamicIsland {
+            let (target, follow) =
+                island::display_target_for_mode(data.preferences.dynamic_island_display);
+            overlay.set_display(target);
+            overlay.set_follow_pointer(follow);
+            let data_clone = data.clone();
+            overlay.update(move |st, _| {
+                st.live = data_clone;
+                st.island_alert = alert_opt;
+            });
+            overlay.show();
+        } else {
+            overlay.hide();
+        }
+    }
+
+    pub fn attach_ui(
+        self: &Arc<Self>,
+        app_handle: AppHandle<AppState>,
+        tray_slot: Arc<Mutex<Option<Tray>>>,
+    ) {
+        *self.app_slot.lock().unwrap() = Some(app_handle.clone());
+        *self.tray_slot.lock().unwrap() = Some(tray_slot);
+
+        power_management::register_power_events({
+            let runtime = self.clone();
+            move || {
+                if let Ok(mut policy) = runtime.policy.lock() {
+                    policy.force_restore_system_auto()?;
+                }
+                Ok(())
+            }
+        });
+
+        // Initial tray sync
+        self.push_live_to_ui();
+
+        let runtime = self.clone();
+        let mut rx = self.telemetry_interval_tx.subscribe();
+        self.tokio.spawn(async move {
+            let mut tick: u64 = 0;
+            loop {
+                cadence::wait_for_next_tick(&mut rx).await;
+                if power_management::is_sleeping() {
+                    continue;
+                }
+                let rt = runtime.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    rt.sample_tick(tick);
+                })
+                .await;
+                tick = tick.wrapping_add(1);
+            }
+        });
+    }
+
+    fn sample_tick(&self, tick: u64) {
+        let win_visible = self.window_visible.load(Ordering::Relaxed)
+            || self.island_expanded.load(Ordering::Relaxed);
+        let prefs = self.preferences.lock().unwrap().current();
+        let need_procs = (win_visible && prefs.enabled_features.apps)
+            || (prefs.enabled_features.fans && !prefs.auto_thermal.performance_apps.is_empty());
+
+        let snapshot = statpulse_core::tray_telemetry_snapshot(need_procs);
+        let policy_settings = if prefs.enabled_features.fans {
+            let mut policy = self.policy.lock().unwrap();
+            policy.apply_auto_thermal_triggers(&prefs.auto_thermal, &snapshot);
+            let _ = policy.process_snapshot(&snapshot);
+            policy.current()
+        } else {
+            self.policy.lock().unwrap().current()
+        };
+
+        if let Availability::Available { value } = &snapshot.battery {
+            if let Ok(mut charge) = self.charge_runtime.lock() {
+                let _ = charge_policy::evaluate_charge_policy(
+                    &prefs.charge_limit,
+                    &mut charge,
+                    value,
+                );
+            }
+        }
+
+        let extras = if win_visible || tick.is_multiple_of(4) {
+            Some(system_extras::collect_pill_extras())
+        } else {
+            system_extras::latest_cached_snapshot()
+        };
+
+        system_extras::sync_auto_ducking(prefs.auto_duck_media_on_call);
+
+        let devices_update = if tick == 0 || tick.is_multiple_of(10) {
+            Some((
+                system_extras::collect_devices_snapshot(),
+                system_extras::read_macos_power_mode(),
+            ))
+        } else {
+            None
+        };
+
+        self.history_store
+            .record_sample(build_history_sample(&snapshot, extras.as_ref()));
+
+        if prefs.alerts.enabled {
+            if let Ok(mut evaluator) = self.alerts.lock() {
+                let fired = evaluator.evaluate(
+                    clock::now_unix_ms(),
+                    &prefs.alerts,
+                    &prefs.enabled_features,
+                    &snapshot,
+                    extras.as_ref(),
+                );
+                for alert in fired {
+                    if prefs.alerts.native_notifications {
+                        statpulse_core::alerts::send_macos_notification(
+                            &alert.title,
+                            alert.detail.as_deref(),
+                        );
+                    }
+                    let id = self.next_alert_id.fetch_add(1, Ordering::Relaxed);
+                    let tab = alert
+                        .tab
+                        .and_then(|tid| AppTab::ALL.iter().copied().find(|t| t.id() == tid));
+                    *self.island_alert.lock().unwrap() = Some(IslandAlert {
+                        id,
+                        title: alert.title,
+                        detail: alert.detail,
+                        tone: alert.tone,
+                        tab,
+                        expires_at_ms: clock::now_unix_ms() + 4_200,
+                    });
+                }
+            }
+        }
+
+        let history_window = self.live.lock().unwrap().history_window.clone();
+        let history_payload = self.history_store.get_payload(&history_window);
+
+        let ports_update = if tick.is_multiple_of(3) {
+            Some(ports::list_listening_ports_fast().unwrap_or_default())
+        } else {
+            None
+        };
+
+        {
+            let mut live = self.live.lock().unwrap();
+            live.preferences = prefs;
+            live.policy_settings = policy_settings;
+            live.fan_actuation_status = snapshot.fan_actuation_status.clone();
+            if let Availability::Available { value } = &snapshot.temperatures {
+                if let Some(cpu) = value.cpu_celsius {
+                    live.temp_history.push(cpu);
+                    if live.temp_history.len() > MAX_TRAY_HISTORY_POINTS {
+                        let excess = live.temp_history.len() - MAX_TRAY_HISTORY_POINTS;
+                        live.temp_history.drain(..excess);
+                    }
+                }
+            }
+            live.telemetry = Some(snapshot);
+            if extras.is_some() {
+                live.extras = extras;
+            }
+            live.history_samples = history_payload.samples;
+            live.history_comparison = history_payload.comparison;
+            live.recording_active = history_payload.recording_active;
+            live.active_recording_samples = history_payload.active_recording_samples;
+            live.agent_hooks = self.hooks_state.status();
+            if let Some(p) = ports_update {
+                live.open_ports_count = p.len();
+                live.ports = p;
+            }
+            if let Some((devices_snap, power_mode)) = devices_update {
+                live.devices = Some(devices_snap);
+                live.macos_power_mode = power_mode;
+            }
+            live.awake = self.awake.lock().unwrap().status();
+        }
+
+        self.push_live_to_ui();
+    }
+
+    pub fn refresh_now(&self) {
+        let snapshot = statpulse_core::telemetry_snapshot();
+        let extras = system_extras::collect_system_extras();
+        {
+            let mut live = self.live.lock().unwrap();
+            live.fan_actuation_status = snapshot.fan_actuation_status.clone();
+            live.telemetry = Some(snapshot);
+            live.extras = Some(extras);
+            live.agent_hooks = self.hooks_state.status();
+            live.awake = self.awake.lock().unwrap().status();
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
+        let _pub_guard = self.publication.lock().unwrap();
+        let next = self.preferences.lock().unwrap().update(change)?;
+        let _ = self.telemetry_interval_tx.send(next.telemetry_interval_ms);
+        self.prometheus.update(
+            next.prometheus_exporter_enabled,
+            next.prometheus_exporter_port,
+        );
+        system_extras::set_workspace_roots(next.workspace_roots.clone());
+        system_extras::set_enabled_features(next.enabled_features);
+
+        {
+            let mut live = self.live.lock().unwrap();
+            live.preferences = next;
+        }
+        self.push_live_to_ui();
+        Ok(())
+    }
+
+    pub fn select_thermal_mode(&self, mode: ThermalPolicyMode) -> Result<(), String> {
+        let updated = self
+            .policy
+            .lock()
+            .unwrap()
+            .update(ThermalPolicyChange::SelectMode(mode))?;
+        {
+            let mut live = self.live.lock().unwrap();
+            live.policy_settings = updated;
+            live.dust_blast_secs = 0;
+        }
+        self.push_live_to_ui();
+        Ok(())
+    }
+
+    pub fn start_dust_blast(self: &Arc<Self>) -> Result<(), String> {
+        let snapshot = self
+            .live
+            .lock()
+            .unwrap()
+            .telemetry
+            .clone()
+            .unwrap_or_else(statpulse_core::telemetry_snapshot);
+        let id = self.policy.lock().unwrap().start_dust_blast(&snapshot)?;
+        {
+            let mut live = self.live.lock().unwrap();
+            live.dust_blast_secs = 15;
+        }
+        self.push_live_to_ui();
+
+        let runtime = self.clone();
+        self.tokio.spawn(async move {
+            for remaining in (0..15).rev() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !runtime.policy.lock().unwrap().dust_blast_is_active(id) {
+                    return;
+                }
+                {
+                    let mut live = runtime.live.lock().unwrap();
+                    live.dust_blast_secs = remaining;
+                }
+                runtime.push_live_to_ui();
+            }
+            let _ = runtime.policy.lock().unwrap().finish_dust_blast(id);
+            {
+                let mut live = runtime.live.lock().unwrap();
+                live.dust_blast_secs = 0;
+            }
+            runtime.push_live_to_ui();
+        });
+        Ok(())
+    }
+
+    pub fn cancel_dust_blast(&self) {
+        let _ = self.policy.lock().unwrap().cancel_dust_blast();
+        self.live.lock().unwrap().dust_blast_secs = 0;
+        self.push_live_to_ui();
+    }
+
+    pub fn set_keep_awake(&self, enabled: bool, duration_secs: Option<u64>) {
+        let status = {
+            let mut awake = self.awake.lock().unwrap();
+            let _ = awake.set_keep_awake(enabled, duration_secs);
+            awake.status()
+        };
+        self.live.lock().unwrap().awake = status;
+        self.push_live_to_ui();
+    }
+
+    pub fn toggle_keep_awake_rule(&self, field: &str) {
+        let current = self.preferences.lock().unwrap().current().keep_awake_rules;
+        let mut next = current;
+        match field {
+            "awake_rule_ac" => next.while_on_ac = !next.while_on_ac,
+            "awake_rule_ports" => next.while_ports_active = !next.while_ports_active,
+            "awake_rule_ai" => next.while_ai_agents_active = !next.while_ai_agents_active,
+            _ => return,
+        }
+        let _ = self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
+        if let Ok(status) = awake::apply_rule_change(&self.awake, |r| *r = next) {
+            self.live.lock().unwrap().awake = status;
+            self.push_live_to_ui();
+        }
+    }
+
+    pub fn execute_quick_switch(&self, id: QuickSwitchId) {
+        let result = system_extras::run_quick_switch(id);
+        let msg = match result {
+            Ok(_) => format!("{} applied", id.label()),
+            Err(e) => format!("{} failed: {e}", id.label()),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.push_live_to_ui();
+    }
+
+    pub fn run_maintenance(&self, id: &str) {
+        let msg = match id {
+            "maint_cleanup_orphans" => match system_extras::cleanup_orphaned_dev_servers() {
+                Ok(n) => format!("Cleaned {n} orphaned dev server(s)"),
+                Err(e) => format!("Cleanup failed: {e}"),
+            },
+            "maint_flush_dns" => match system_extras::run_maintenance_action("flush_dns") {
+                Ok(m) => m,
+                Err(e) => format!("DNS flush failed: {e}"),
+            },
+            "maint_purge_ram" => match system_extras::run_maintenance_action("purge_ram") {
+                Ok(m) => m,
+                Err(e) => format!("RAM purge failed: {e}"),
+            },
+            _ => return,
+        };
+        {
+            let mut live = self.live.lock().unwrap();
+            live.status_message = Some(msg);
+            live.extras = Some(system_extras::collect_system_extras());
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn set_history_window(&self, window: &str) {
+        let payload = self.history_store.get_payload(window);
+        {
+            let mut live = self.live.lock().unwrap();
+            live.history_window = payload.window;
+            live.history_samples = payload.samples;
+            live.history_comparison = payload.comparison;
+            live.recording_active = payload.recording_active;
+            live.active_recording_samples = payload.active_recording_samples;
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn toggle_recording(&self) {
+        let active = self.live.lock().unwrap().recording_active;
+        let payload = self.history_store.toggle_recording(!active, None);
+        {
+            let mut live = self.live.lock().unwrap();
+            live.history_comparison = payload.comparison;
+            live.recording_active = payload.recording_active;
+            live.active_recording_samples = payload.active_recording_samples;
+            live.status_message = Some(if payload.recording_active {
+                "Recording telemetry session".into()
+            } else {
+                "Stopped telemetry recording".into()
+            });
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn export_history_csv(&self) {
+        let window = self.live.lock().unwrap().history_window.clone();
+        match self.history_store.export_history(&window, "csv") {
+            Ok(csv) => {
+                copy_to_macos_clipboard(&csv);
+                self.live.lock().unwrap().status_message =
+                    Some(format!("Copied {window} telemetry CSV to clipboard"));
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("CSV export failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn start_focus_timer(self: &Arc<Self>, minutes: u32) {
+        let secs = minutes.saturating_mul(60).max(60);
+        let epoch = self.focus_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut live = self.live.lock().unwrap();
+            live.focus_remaining_secs = secs;
+            live.status_message = Some(format!("Focus timer started ({minutes}m)"));
+        }
+        self.push_live_to_ui();
+
+        let runtime = self.clone();
+        self.tokio.spawn(async move {
+            let mut remaining = secs;
+            while remaining > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if runtime.focus_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                remaining -= 1;
+                runtime.live.lock().unwrap().focus_remaining_secs = remaining;
+                runtime.push_live_to_ui();
+            }
+            if runtime.focus_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            let id = runtime.next_alert_id.fetch_add(1, Ordering::Relaxed);
+            *runtime.island_alert.lock().unwrap() = Some(IslandAlert {
+                id,
+                title: "Focus session complete".into(),
+                detail: Some(format!("{minutes}m deep work finished")),
+                tone: "good",
+                tab: Some(AppTab::Awake),
+                expires_at_ms: clock::now_unix_ms() + 6_000,
+            });
+            runtime.live.lock().unwrap().status_message = Some("Focus session complete".into());
+            runtime.push_live_to_ui();
+        });
+    }
+
+    pub fn stop_focus_timer(&self) {
+        self.focus_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut live = self.live.lock().unwrap();
+        live.focus_remaining_secs = 0;
+        live.status_message = Some("Focus timer stopped".into());
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn set_fan_speed(&self, fan_id: usize, rpm: i32) {
+        let snapshot = self.live.lock().unwrap().telemetry.clone();
+        let res = self.policy.lock().unwrap().direct_actuation(
+            DirectFanActuationRequest::Target { fan_id, rpm },
+            snapshot.as_ref(),
+        );
+        if let Err(err) = res {
+            self.live.lock().unwrap().status_message = Some(format!("Fan speed failed: {err}"));
+        } else {
+            self.refresh_now();
+            return;
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn set_fan_mode(&self, fan_id: usize, manual: bool, rpm: Option<i32>) {
+        let request = if manual {
+            DirectFanActuationRequest::Target {
+                fan_id,
+                rpm: rpm.unwrap_or(2400),
+            }
+        } else {
+            DirectFanActuationRequest::SystemAuto { fan_id }
+        };
+        let snapshot = self.live.lock().unwrap().telemetry.clone();
+        let res = self
+            .policy
+            .lock()
+            .unwrap()
+            .direct_actuation(request, snapshot.as_ref());
+        if let Err(err) = res {
+            self.live.lock().unwrap().status_message = Some(format!("Fan mode failed: {err}"));
+            self.push_live_to_ui();
+        } else {
+            self.refresh_now();
+        }
+    }
+
+    pub fn upsert_thermal_rule(&self, rule: ThermalRule) {
+        match self
+            .policy
+            .lock()
+            .unwrap()
+            .update(ThermalPolicyChange::UpsertRule(rule))
+        {
+            Ok(updated) => {
+                let mut live = self.live.lock().unwrap();
+                live.policy_settings = updated;
+                live.status_message = Some("Thermal rule saved".into());
+            }
+            Err(err) => {
+                self.live.lock().unwrap().status_message = Some(format!("Rule error: {err}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn delete_thermal_rule(&self, rule_id: String) {
+        match self
+            .policy
+            .lock()
+            .unwrap()
+            .update(ThermalPolicyChange::DeleteRule(rule_id))
+        {
+            Ok(updated) => {
+                let mut live = self.live.lock().unwrap();
+                live.policy_settings = updated;
+                live.status_message = Some("Thermal rule removed".into());
+            }
+            Err(err) => {
+                self.live.lock().unwrap().status_message = Some(format!("Delete failed: {err}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn install_fan_actuation_helper(&self) {
+        let mut msg = None;
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(resources) = exe
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|contents| contents.join("Resources/fan-actuation"))
+            {
+                match installer::install(&resources, false) {
+                    Ok(_) => msg = Some("Fan actuation daemon installed".into()),
+                    Err(e) => msg = Some(format!("Helper install failed: {e}")),
+                }
+            }
+        }
+        let status = client::status();
+        let mut live = self.live.lock().unwrap();
+        live.fan_actuation_status = status;
+        live.status_message = msg.or_else(|| {
+            Some("Helper bundle resources not found (run from packaged .app)".into())
+        });
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn terminate_process(&self, pid: u32, name: &str) {
+        let msg = match system_extras::terminate_user_process(pid) {
+            Ok(()) => format!("Sent SIGTERM to {name} (PID {pid})"),
+            Err(e) => format!("Terminate failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.refresh_now();
+    }
+
+    pub fn set_process_paused(&self, pid: u32, paused: bool) {
+        let msg = match system_extras::set_process_paused(pid, paused) {
+            Ok(()) => format!(
+                "{} PID {pid}",
+                if paused { "Paused" } else { "Resumed" }
+            ),
+            Err(e) => format!("Signal failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.refresh_now();
+    }
+
+    pub fn inspect_process(&self, pid: u32) {
+        match system_extras::inspect_process_details(pid) {
+            Ok(details) => {
+                self.live.lock().unwrap().inspected_process = Some(details);
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Inspect failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn clean_cache(&self, id: &str) {
+        let res = system_extras::clean_rebuildable_cache(id);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok(caches) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.caches = caches;
+                }
+                live.status_message = Some("Cache cleaned".into());
+            }
+            Err(e) => {
+                live.status_message = Some(format!("Cache clean failed: {e}"));
+            }
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn clean_stale_caches(&self) {
+        let res = system_extras::clean_stale_rebuildable_caches(14);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok((count, caches)) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.caches = caches;
+                }
+                live.status_message = Some(format!("Cleaned {count} stale cache(s)"));
+            }
+            Err(e) => {
+                live.status_message = Some(format!("Clean failed: {e}"));
+            }
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn thin_apfs_snapshots(&self) {
+        let msg = match system_extras::thin_apfs_snapshots() {
+            Ok(freed) => format!("Thinned {freed} APFS snapshot(s)"),
+            Err(e) => format!("Thin snapshots failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.refresh_now();
+    }
+
+    pub fn run_nvme_benchmark(&self) {
+        {
+            let mut live = self.live.lock().unwrap();
+            live.nvme_benchmark_running = true;
+        }
+        self.push_live_to_ui();
+        let res = system_extras::run_nvme_benchmark();
+        let mut live = self.live.lock().unwrap();
+        live.nvme_benchmark_running = false;
+        match res {
+            Ok(result) => live.nvme_benchmark = Some(result),
+            Err(e) => live.status_message = Some(format!("NVMe benchmark failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn toggle_launch_agent(&self, plist_path: &str, enable: bool) {
+        let res = system_extras::toggle_launch_agent(plist_path, enable);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok(agents) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.launch_agents = agents;
+                }
+                live.status_message = Some(if enable {
+                    "LaunchAgent enabled".into()
+                } else {
+                    "LaunchAgent disabled".into()
+                });
+            }
+            Err(e) => live.status_message = Some(format!("LaunchAgent failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn control_container(&self, id: &str, action: &str) {
+        let res = system_extras::control_container(id, action);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok(containers) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.containers = containers;
+                }
+                live.status_message = Some(format!("Container {action} requested"));
+            }
+            Err(e) => live.status_message = Some(format!("Container failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn fetch_container_logs(&self, id: &str, name: &str) {
+        match system_extras::fetch_container_logs(id, 80) {
+            Ok(logs) => {
+                let mut live = self.live.lock().unwrap();
+                live.container_logs_target = Some((id.to_string(), name.to_string()));
+                live.container_logs = Some(if logs.trim().is_empty() {
+                    "(no log output)".into()
+                } else {
+                    logs
+                });
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Logs failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn export_profile_json(&self) {
+        let bundle = profile_files::ConfigurationBundle {
+            version: 1,
+            preferences: self.preferences.lock().unwrap().current(),
+            thermal_policy: self.policy.lock().unwrap().current(),
+        };
+        let msg = match serde_json::to_string_pretty(&bundle) {
+            Ok(json) => {
+                copy_to_macos_clipboard(&json);
+                let path = desktop_profile_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, &json) {
+                    Ok(()) => format!("Exported profile to {} & clipboard", path.display()),
+                    Err(e) => format!("Copied JSON to clipboard (write failed: {e})"),
+                }
+            }
+            Err(e) => format!("Profile serialize failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.push_live_to_ui();
+    }
+
+    pub fn import_profile_from_desktop(&self) {
+        let path = desktop_profile_path();
+        let msg = match std::fs::read_to_string(&path)
+            .map_err(|e| format!("read {}: {e}", path.display()))
+            .and_then(|raw| {
+                serde_json::from_str::<profile_files::ConfigurationBundle>(&raw)
+                    .map_err(|e| format!("invalid bundle JSON: {e}"))
+            })
+            .and_then(|bundle| {
+                let pf = ProfileFiles::new(self.app_data_dir.clone());
+                let mut login = MacLoginItem::running()?;
+                pf.import(&bundle, &mut login, || {
+                    power_management::restore_system_auto();
+                    Ok(())
+                })?;
+                let reloaded_prefs = ApplicationPreferencesModule::load(pf.clone(), login)?;
+                let reloaded_policy = ThermalPolicyState::load(pf, ProductionFanActuation);
+                let next_prefs = reloaded_prefs.current();
+                let next_policy = reloaded_policy.current();
+                *self.preferences.lock().unwrap() = reloaded_prefs;
+                *self.policy.lock().unwrap() = reloaded_policy;
+                let _ = self
+                    .telemetry_interval_tx
+                    .send(next_prefs.telemetry_interval_ms);
+                self.prometheus.update(
+                    next_prefs.prometheus_exporter_enabled,
+                    next_prefs.prometheus_exporter_port,
+                );
+                system_extras::set_workspace_roots(next_prefs.workspace_roots.clone());
+                system_extras::set_enabled_features(next_prefs.enabled_features);
+                let mut live = self.live.lock().unwrap();
+                live.preferences = next_prefs;
+                live.policy_settings = next_policy;
+                Ok(format!("Imported profile from {}", path.display()))
+            }) {
+            Ok(ok_msg) => ok_msg,
+            Err(err) => format!("Import failed: {err}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.push_live_to_ui();
+    }
+
+    pub fn reveal_in_finder(&self, path: &str) {
+        if let Err(e) = system_extras::reveal_in_finder(path) {
+            self.live.lock().unwrap().status_message = Some(format!("Reveal failed: {e}"));
+            self.push_live_to_ui();
+        }
+    }
+
+    pub fn run_network_quality(&self) {
+        {
+            let mut live = self.live.lock().unwrap();
+            live.speed_test_running = true;
+        }
+        self.push_live_to_ui();
+        let res = system_extras::run_network_quality();
+        let mut live = self.live.lock().unwrap();
+        live.speed_test_running = false;
+        match res {
+            Ok(result) => live.speed_test = Some(result),
+            Err(e) => live.status_message = Some(format!("Speed test failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn refresh_app_connections(&self, process_name: &str) {
+        match system_extras::list_app_connections(process_name) {
+            Ok(conns) => {
+                let mut live = self.live.lock().unwrap();
+                live.app_connections_target = Some(process_name.to_string());
+                live.app_connections = conns;
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("lsof failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn refresh_ports(&self) {
+        ports::invalidate_ports_cache();
+        match ports::list_listening_ports() {
+            Ok(list) => {
+                let mut live = self.live.lock().unwrap();
+                live.open_ports_count = list.len();
+                live.ports = list;
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Ports failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn probe_localhost_ports(&self) {
+        let port_nums: Vec<u16> = self
+            .live
+            .lock()
+            .unwrap()
+            .ports
+            .iter()
+            .take(12)
+            .map(|p| p.port)
+            .collect();
+        let probes = system_extras::probe_localhost_ports(&port_nums);
+        self.live.lock().unwrap().port_probes = probes;
+        self.push_live_to_ui();
+    }
+
+    pub fn refresh_devices(&self) {
+        let snap = system_extras::collect_devices_snapshot();
+        let mode = system_extras::read_macos_power_mode();
+        let mut live = self.live.lock().unwrap();
+        live.devices = Some(snap);
+        live.macos_power_mode = mode;
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn set_audio_volume(&self, out: Option<u8>, inp: Option<u8>, muted: Option<bool>) {
+        match system_extras::set_audio_volume(out, inp, muted) {
+            Ok(audio) => {
+                let mut live = self.live.lock().unwrap();
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.audio = audio;
+                }
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Audio failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn toggle_mic_mute(&self) {
+        match system_extras::toggle_mic_mute() {
+            Ok(audio) => {
+                let mut live = self.live.lock().unwrap();
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.audio = audio;
+                }
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Mic mute failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn set_audio_device(&self, device_id: u32, kind: &str) {
+        match system_extras::set_audio_device(device_id, kind) {
+            Ok(audio) => {
+                let mut live = self.live.lock().unwrap();
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.audio = audio;
+                }
+                live.status_message = Some(format!("Switched default {kind} device"));
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Audio device failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn set_app_audio_volume(&self, pid: u32, object_id: u32, volume: f32, muted: bool) {
+        match system_extras::set_app_audio_volume(pid, object_id, volume, muted) {
+            Ok(audio) => {
+                let mut live = self.live.lock().unwrap();
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.audio = audio;
+                }
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Mixer failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn control_media_playback(&self, action: &str) {
+        match system_extras::control_media_playback(action) {
+            Ok(now_playing) => {
+                let mut live = self.live.lock().unwrap();
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.audio.now_playing = now_playing;
+                }
+            }
+            Err(e) => {
+                self.live.lock().unwrap().status_message = Some(format!("Media failed: {e}"));
+            }
+        }
+        self.push_live_to_ui();
+    }
+
+    pub fn resolve_agent_approval(&self, id: &str, decision: &str) {
+        let msg = match self.hooks_state.resolve_approval(id, decision) {
+            Ok(true) => format!("Approval {decision}"),
+            Ok(false) => "Approval request expired".into(),
+            Err(e) => format!("Approval error: {e}"),
+        };
+        let mut live = self.live.lock().unwrap();
+        live.agent_hooks = self.hooks_state.status();
+        live.status_message = Some(msg);
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn install_claude_hooks(&self, enable: bool) {
+        let msg = match agent_hooks::install_claude_code_hooks(enable, None) {
+            Ok(installed) => {
+                if installed {
+                    "Claude Code hooks installed".into()
+                } else {
+                    "Claude Code hooks removed".into()
+                }
+            }
+            Err(e) => format!("Claude hooks failed: {e}"),
+        };
+        let mut live = self.live.lock().unwrap();
+        live.agent_hooks = self.hooks_state.status();
+        live.status_message = Some(msg);
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn unload_ollama_model(&self, name: &str) {
+        let res = system_extras::unload_ollama_model(name);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok(models) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.ollama_models = models;
+                }
+                live.status_message = Some(format!("Unloaded {name}"));
+            }
+            Err(e) => live.status_message = Some(format!("Unload failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn stop_local_llm(&self, id: &str, name: &str, runtime: &str) {
+        let res = system_extras::stop_local_llm(id, name, runtime);
+        let mut live = self.live.lock().unwrap();
+        match res {
+            Ok(models) => {
+                if let Some(extras) = live.extras.as_mut() {
+                    extras.ollama_models = models;
+                }
+                live.status_message = Some(format!("Stopped {name}"));
+            }
+            Err(e) => live.status_message = Some(format!("Stop failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn benchmark_local_llm(&self, id: &str, model: &str, runtime: &str) {
+        self.live.lock().unwrap().llm_benchmark_running = true;
+        self.push_live_to_ui();
+        let res = system_extras::benchmark_local_llm(id, model, runtime);
+        let mut live = self.live.lock().unwrap();
+        live.llm_benchmark_running = false;
+        match res {
+            Ok(result) => live.llm_benchmark = Some(result),
+            Err(e) => live.status_message = Some(format!("Benchmark failed: {e}")),
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn open_in_editor(&self, path: &str) {
+        if let Err(e) = system_extras::open_in_editor(path, None) {
+            self.live.lock().unwrap().status_message = Some(format!("Open editor failed: {e}"));
+            self.push_live_to_ui();
+        }
+    }
+
+    pub fn run_user_script(&self, script_id: &str) {
+        let msg = match system_extras::run_user_script(script_id) {
+            Ok(out) => {
+                if out.trim().is_empty() {
+                    format!("Ran script {script_id}")
+                } else {
+                    out
+                }
+            }
+            Err(e) => format!("Script failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(msg);
+        self.push_live_to_ui();
+    }
+
+    pub fn check_for_update(&self) {
+        self.live.lock().unwrap().update_checking = true;
+        self.push_live_to_ui();
+        let res = app_update::check_for_update();
+        let mut live = self.live.lock().unwrap();
+        live.update_checking = false;
+        match res {
+            Ok(Some(offer)) => {
+                live.status_message = Some(format!("Update v{} available", offer.version));
+                live.update_offer = Some(offer);
+            }
+            Ok(None) => {
+                live.update_offer = None;
+                live.status_message = Some("StatPulse is up to date".into());
+            }
+            Err(e) => {
+                live.status_message = Some(format!("Update check failed: {e}"));
+            }
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn prepare_update(&self, version: &str) {
+        self.live.lock().unwrap().update_preparing = true;
+        self.push_live_to_ui();
+        let res = app_update::prepare(version);
+        let mut live = self.live.lock().unwrap();
+        live.update_preparing = false;
+        match res {
+            Ok(()) => {
+                live.update_ready_version = Some(version.to_string());
+                live.status_message = Some(format!("Update v{version} downloaded & verified"));
+            }
+            Err(e) => {
+                live.status_message = Some(format!("Download failed: {e}"));
+            }
+        }
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn install_update(&self, version: &str) {
+        if let Err(e) = app_update::install(version) {
+            self.live.lock().unwrap().status_message = Some(format!("Install failed: {e}"));
+            self.push_live_to_ui();
+        }
+    }
+
+    pub fn discard_update(&self, version: &str) {
+        let _ = app_update::discard(version);
+        let mut live = self.live.lock().unwrap();
+        live.update_offer = None;
+        live.update_ready_version = None;
+        drop(live);
+        self.push_live_to_ui();
+    }
+
+    pub fn shutdown(&self) {
+        self.awake.lock().unwrap().stop();
+        power_management::restore_system_auto();
+    }
+
+    pub fn push_live_to_ui(&self) {
+        let data = self.snapshot_live();
+        if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref() {
+            if let Ok(guard) = tray_arc.lock() {
+                if let Some(tray_handle) = guard.as_ref() {
+                    let window_visible = self.window_visible.load(Ordering::Relaxed);
+                    tray::sync_tray_presentation(
+                        tray_handle,
+                        &data,
+                        window_visible,
+                        &self.last_tray_icon_hash,
+                        &self.last_tray_title,
+                    );
+                }
+            }
+        }
+        self.sync_island(&data);
+        if let Some(app_handle) = self.app_slot.lock().unwrap().as_ref() {
+            let visible = self.window_visible.load(Ordering::Relaxed);
+            app_handle.update(move |state, _| {
+                state.live = data;
+                state.window_visible = visible;
+            });
+        }
+    }
+}
+
+fn build_history_sample(
+    snap: &HardwareTelemetrySnapshot,
+    extras: Option<&SystemExtrasSnapshot>,
+) -> HistorySample {
+    let temp = match &snap.temperatures {
+        Availability::Available { value } => value.cpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let gpu_temp = match &snap.temperatures {
+        Availability::Available { value } => value.gpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let fan_rpm = match &snap.fans {
+        Availability::Available { value } => {
+            value.first().map(|f| f.speed_rpm as f64).unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    let cpu = match &snap.top_processes {
+        Availability::Available { value } => {
+            value.iter().map(|p| p.cpu_percent).sum::<f64>().min(100.0)
+        }
+        _ => 0.0,
+    };
+    let bat_power = match &snap.battery {
+        Availability::Available { value } => value.power_watts,
+        _ => None,
+    };
+    let sys_power = extras
+        .map(|e| e.silicon_power.package_watts)
+        .filter(|w| *w > 0.0)
+        .or(bat_power)
+        .unwrap_or(0.0);
+    let mem_pct = extras
+        .map(|e| {
+            if e.memory.total_gb > 0.0 {
+                (e.memory.used_gb / e.memory.total_gb * 100.0).min(100.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let (net_down_kbps, net_up_kbps) = extras
+        .map(|e| {
+            (
+                e.network.rx_bytes_per_sec / 1024.0,
+                e.network.tx_bytes_per_sec / 1024.0,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    HistorySample {
+        ts_ms: snap.captured_at_unix_ms,
+        temp,
+        cpu,
+        mem_pct,
+        fan_rpm,
+        sys_power,
+        gpu_pct: gpu_temp,
+        net_down_kbps,
+        net_up_kbps,
+    }
+}
+
+fn desktop_profile_path() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    home.join("Desktop/statpulse-profile.json")
+}
+
+pub fn copy_to_macos_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}

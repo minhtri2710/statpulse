@@ -33,11 +33,11 @@ static POWER: PowerState = PowerState::new();
 type RestoreCallback = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 static RESTORE_FN: Mutex<Option<RestoreCallback>> = Mutex::new(None);
 
-pub(crate) fn is_sleeping() -> bool {
+pub fn is_sleeping() -> bool {
     POWER.is_sleeping()
 }
 
-pub(crate) fn restore_system_auto() {
+pub fn restore_system_auto() {
     if let Ok(guard) = RESTORE_FN.lock() {
         if let Some(ref restore) = *guard {
             let _ = restore();
@@ -63,7 +63,7 @@ extern "C" {
 
 /// The caller owns what "restore" means; this module only wires the OS
 /// callback to it.
-pub(crate) fn register_power_events(
+pub fn register_power_events(
     restore: impl Fn() -> Result<(), String> + Send + Sync + 'static,
 ) {
     if let Ok(mut guard) = RESTORE_FN.lock() {

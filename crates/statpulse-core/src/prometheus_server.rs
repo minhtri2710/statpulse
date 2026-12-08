@@ -7,9 +7,9 @@ pub struct PrometheusServerManager {
 }
 
 impl PrometheusServerManager {
-    pub fn new(enabled: bool, port: u16) -> Self {
+    pub fn new(enabled: bool, port: u16, handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = watch::channel((enabled, port));
-        tauri::async_runtime::spawn(run_prometheus_loop(rx));
+        handle.spawn(run_prometheus_loop(rx));
         Self { tx }
     }
 

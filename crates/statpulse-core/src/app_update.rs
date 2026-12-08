@@ -542,7 +542,7 @@ fn open_dir(path: &Path) -> Result<OwnedFd, String> {
         .map_err(|error| format!("failed to open {}: {error}", path.display()))
 }
 
-pub(crate) fn prepare(version: &str) -> Result<(), String> {
+pub fn prepare(version: &str) -> Result<(), String> {
     target_version(version)?;
     PREPARED.prepare(version, || {
         let release = fetch_release()?;
@@ -559,12 +559,12 @@ pub(crate) fn prepare(version: &str) -> Result<(), String> {
 // "Later" frees the verified bytes while the app stays open; only the version
 // the UI actually saw is dropped so a stale dismissal can never discard a
 // newer prepared update.
-pub(crate) fn discard(version: &str) -> Result<(), String> {
+pub fn discard(version: &str) -> Result<(), String> {
     PREPARED.discard(version);
     Ok(())
 }
 
-#[derive(Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, serde::Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct UpdateOffer {
     pub version: String,
@@ -577,7 +577,7 @@ pub struct UpdateOffer {
 /// Bounded query of the official latest release: the same asset/digest rules
 /// as prepare, so an offer can never point at bytes install would reject.
 /// `Ok(None)` means the installed build is current.
-pub(crate) fn check_for_update() -> Result<Option<UpdateOffer>, String> {
+pub fn check_for_update() -> Result<Option<UpdateOffer>, String> {
     offer_for(fetch_release()?)
 }
 
@@ -797,7 +797,7 @@ fn activate_update(app: &AppContext, stage: tempfile::TempDir) -> Result<UpdateA
     }
 }
 
-pub(crate) fn install(version: &str) -> Result<(), String> {
+pub fn install(version: &str) -> Result<(), String> {
     let mut slot = PREPARED.0.lock().unwrap();
     let Some(prepared) = slot.as_ref() else {
         return Err("the update has not finished downloading yet".into());
@@ -896,7 +896,7 @@ fn startup_ready(bit: u8) {
 
 /// Captured (and scrubbed) on the main thread before the runtime spawns
 /// anything that could inherit the marker.
-pub(crate) fn capture_launch_marker() {
+pub fn capture_launch_marker() {
     let update_handshake =
         std::env::var_os("STATPULSE_UPDATE_HANDSHAKE").is_some_and(|value| value == "1");
     std::env::remove_var("STATPULSE_UPDATE_HANDSHAKE");
@@ -904,18 +904,18 @@ pub(crate) fn capture_launch_marker() {
 }
 
 /// Called once all fallible native setup work is complete.
-pub(crate) fn native_ready() {
+pub fn native_ready() {
     startup_ready(STARTUP_NATIVE_READY);
 }
 
 /// Invoked once by the UI after React has committed; proves the updated app
 /// reached a running UI to the parent waiting on the handshake socket.
-pub(crate) fn ui_ready() {
+pub fn ui_ready() {
     startup_ready(STARTUP_UI_READY);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn signal_update_ready() {}
+pub fn signal_update_ready() {}
 
 #[cfg(test)]
 mod tests {

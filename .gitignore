@@ -25,4 +25,5 @@ dist-ssr
 
 # Release & staged binaries
 releases/
+target/
 src-tauri/bundle/macos/fan-actuation/fan-actuation-daemon

@@ -1,6 +1,6 @@
-pub(crate) mod client;
+pub mod client;
 pub mod console_user;
-pub(crate) mod installer;
+pub mod installer;
 pub mod lease;
 pub mod migration;
 pub mod protocol;

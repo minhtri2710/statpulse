@@ -303,9 +303,9 @@ export const NetworkView = ({
                     <span>Custom /etc/hosts Overrides</span>
                     <em>{extras.network.custom_hosts.length}</em>
                   </div>
-                  <div className="flex flex-col gap-0.5 max-h-24 overflow-y-auto font-mono text-[9.5px] text-[var(--ter)]">
+                  <div className="space-y-1 max-h-24 overflow-y-auto font-mono text-[9.5px] leading-normal text-[var(--ter)]">
                     {extras.network.custom_hosts.map((line, idx) => (
-                      <div key={idx} className="truncate">
+                      <div key={idx} className="truncate" title={line}>
                         {line}
                       </div>
                     ))}

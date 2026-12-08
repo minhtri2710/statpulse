@@ -1,0 +1,615 @@
+use crate::runtime::{LiveData, StatPulseRuntime};
+use crate::shell::AppState;
+use crate::theme::layout_window_size;
+use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use statpulse_core::application_preferences::contract::{
+    ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
+};
+use statpulse_core::hardware_telemetry::contract::Availability;
+use statpulse_core::menu_bar;
+use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const MENU_BAR_STYLES: &[(&str, &str, MenuBarStyle)] = &[
+    ("style_compact_text", "Compact Temp", MenuBarStyle::CompactText),
+    (
+        "style_combined_temp_fan",
+        "Temp + Fan RPM",
+        MenuBarStyle::CombinedTempFan,
+    ),
+    (
+        "style_combined_temp_power",
+        "Temp + Power (W)",
+        MenuBarStyle::CombinedTempPower,
+    ),
+    (
+        "style_stacked_readout",
+        "Stacked 2-Line",
+        MenuBarStyle::StackedReadout,
+    ),
+    (
+        "style_tachometer_gauge",
+        "Tachometer",
+        MenuBarStyle::TachometerGauge,
+    ),
+    (
+        "style_sparkline_mini",
+        "Live Sparkline",
+        MenuBarStyle::SparklineMini,
+    ),
+    (
+        "style_per_core_bars",
+        "Per-Core Bars",
+        MenuBarStyle::PerCoreBars,
+    ),
+    ("style_bar_chart", "Bar Chart", MenuBarStyle::BarChart),
+    ("style_pie", "Pie Gauge", MenuBarStyle::Pie),
+    ("style_ring", "Ring Progress", MenuBarStyle::Ring),
+    ("style_meter", "Segmented Meter", MenuBarStyle::Meter),
+    (
+        "style_up_down_graph",
+        "Up / Down Graph",
+        MenuBarStyle::UpDownGraph,
+    ),
+    (
+        "style_battery_icon",
+        "Battery + Temp",
+        MenuBarStyle::BatteryIcon,
+    ),
+];
+
+pub fn format_tray_status_line(data: &LiveData) -> String {
+    let unit = data.preferences.temperature_unit;
+    let fmt_t = |c: Option<f64>| menu_bar::format_temperature(c, unit);
+    let cpu = fmt_t(data.cpu_celsius());
+    let gpu = fmt_t(data.gpu_celsius());
+    let fans = data.fans();
+    let fan_part = if !fans.is_empty() {
+        let max_rpm = fans.iter().map(|f| f.speed_rpm).max().unwrap_or(0);
+        if max_rpm == 0 {
+            "Fan Silent".to_string()
+        } else {
+            format!("Fan {max_rpm} RPM")
+        }
+    } else {
+        "Fan --".to_string()
+    };
+    let power_part = data
+        .battery()
+        .and_then(|b| b.power_watts)
+        .map(|w| format!(" · {w:.0}W"))
+        .unwrap_or_default();
+    let awake_part = if data.awake.keep_awake_active {
+        " · ☕ Awake"
+    } else {
+        ""
+    };
+    format!("CPU {cpu} · GPU {gpu} · {fan_part}{power_part}{awake_part}")
+}
+
+pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
+    let prefs = &data.preferences;
+    let mode = data.policy_settings.mode.clone();
+    let awake = &data.awake;
+    let is_indefinite =
+        awake.keep_awake_active && awake.duration_seconds.is_none() && awake.auto_rule_reason.is_none();
+
+    let style_items: Vec<TrayItem> = MENU_BAR_STYLES
+        .iter()
+        .map(|(id, label, style)| {
+            TrayItem::check(*id, *label, prefs.menu_bar_style == *style)
+        })
+        .collect();
+
+    let thermal_submenu = TrayItem::submenu(
+        "Thermal Policy",
+        [
+            TrayItem::check(
+                "policy_system_auto",
+                "System Auto (macOS Default)",
+                mode == ThermalPolicyMode::SystemAuto,
+            ),
+            TrayItem::check("policy_quiet", "Quiet", mode == ThermalPolicyMode::Quiet),
+            TrayItem::check(
+                "policy_performance",
+                "Performance",
+                mode == ThermalPolicyMode::Performance,
+            ),
+            TrayItem::check(
+                "policy_custom",
+                "Custom Curve",
+                mode == ThermalPolicyMode::Custom,
+            ),
+            TrayItem::Separator,
+            if data.dust_blast_secs > 0 {
+                TrayItem::action("fan_dust_blast_stop", "Stop Dust Blast")
+            } else {
+                TrayItem::action("fan_dust_blast", "Dust Blast (Max Fans 15s)")
+            },
+        ],
+    )
+    .enabled(prefs.enabled_features.fans);
+
+    let layout_submenu = TrayItem::submenu(
+        "Layout",
+        [
+            TrayItem::check(
+                "layout_comfortable",
+                "Comfortable (420×700)",
+                prefs.layout_density == LayoutDensity::Comfortable,
+            ),
+            TrayItem::check(
+                "layout_compact",
+                "Compact (410×640)",
+                prefs.layout_density == LayoutDensity::Compact,
+            ),
+            TrayItem::check(
+                "layout_dynamic_island",
+                "Dynamic Island",
+                prefs.layout_density == LayoutDensity::DynamicIsland,
+            ),
+        ],
+    );
+
+    let style_submenu = TrayItem::submenu("Menu Bar Style", style_items);
+
+    let awake_submenu = TrayItem::submenu(
+        "Keep Awake",
+        [
+            TrayItem::check("awake_indefinite", "Indefinitely", is_indefinite),
+            TrayItem::check(
+                "awake_30m",
+                "For 30 Minutes",
+                awake.keep_awake_active && awake.duration_seconds == Some(1800),
+            ),
+            TrayItem::check(
+                "awake_1h",
+                "For 1 Hour",
+                awake.keep_awake_active && awake.duration_seconds == Some(3600),
+            ),
+            TrayItem::check(
+                "awake_2h",
+                "For 2 Hours",
+                awake.keep_awake_active && awake.duration_seconds == Some(7200),
+            ),
+            TrayItem::action("awake_off", "Turn Off"),
+            TrayItem::Separator,
+            TrayItem::check(
+                "awake_rule_ac",
+                "Auto: While on AC Power",
+                awake.rules.while_on_ac,
+            ),
+            TrayItem::check(
+                "awake_rule_ports",
+                "Auto: While Dev Ports Active",
+                awake.rules.while_ports_active,
+            ),
+            TrayItem::check(
+                "awake_rule_ai",
+                "Auto: While AI Agents Working",
+                awake.rules.while_ai_agents_active,
+            ),
+        ],
+    )
+    .enabled(prefs.enabled_features.awake);
+
+    let switches_submenu = TrayItem::submenu(
+        "Quick Switches",
+        [
+            TrayItem::action("toggle_dark_mode", "Toggle Dark Mode"),
+            TrayItem::action("toggle_hidden_files", "Toggle Hidden Files"),
+            TrayItem::action("toggle_desktop_icons", "Toggle Desktop Icons"),
+            TrayItem::Separator,
+            TrayItem::action("clear_clipboard", "Clear Clipboard"),
+            TrayItem::action("empty_trash", "Empty Trash"),
+        ],
+    )
+    .enabled(prefs.enabled_features.system);
+
+    let maint_submenu = TrayItem::submenu(
+        "Maintenance",
+        [
+            TrayItem::action("maint_cleanup_orphans", "Clean Orphaned Dev Servers"),
+            TrayItem::action("maint_flush_dns", "Flush DNS Cache"),
+            TrayItem::action("maint_purge_ram", "Purge Inactive RAM"),
+        ],
+    )
+    .enabled(prefs.enabled_features.system || prefs.enabled_features.apps);
+
+    vec![
+        TrayItem::action("status_line", format_tray_status_line(data)).enabled(false),
+        TrayItem::Separator,
+        TrayItem::action(
+            "show",
+            if window_visible {
+                "Hide StatPulse"
+            } else {
+                "Show StatPulse"
+            },
+        ),
+        TrayItem::Separator,
+        thermal_submenu,
+        layout_submenu,
+        style_submenu,
+        TrayItem::check(
+            "toggle_traffic_light",
+            "Traffic Light Menu Bar",
+            prefs.traffic_light_menu_bar,
+        ),
+        TrayItem::Separator,
+        awake_submenu,
+        switches_submenu,
+        maint_submenu,
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit StatPulse"),
+    ]
+}
+
+pub fn default_tray_icon() -> TrayIcon {
+    const SIZE: u32 = 36;
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring = (1.5 - (dist - 10.5).abs()).clamp(0.0, 1.0);
+            let dot = (3.5 - dist).clamp(0.0, 1.0);
+            let alpha = (ring.max(dot) * 255.0).round() as u8;
+            let idx = ((y * SIZE + x) * 4) as usize;
+            pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, pixels)
+        .point_size(18.0, 18.0)
+        .template(true)
+}
+
+pub fn presentation_tray_icon(data: &LiveData) -> TrayIcon {
+    let Some(snapshot) = &data.telemetry else {
+        return default_tray_icon();
+    };
+    let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
+    if let Some((rgba, w, h)) = presentation.icon_rgba {
+        if w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize {
+            return TrayIcon::rgba(w, h, rgba)
+                .point_size(w as f32 / 2.0, h as f32 / 2.0)
+                .template(presentation.icon_is_template);
+        }
+    }
+    default_tray_icon()
+}
+
+fn fnv1a_icon(rgba: &[u8], w: u32, h: u32, template: bool) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in w
+        .to_le_bytes()
+        .into_iter()
+        .chain(h.to_le_bytes())
+        .chain([u8::from(template)])
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for &b in rgba {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 || hash == u64::MAX {
+        1
+    } else {
+        hash
+    }
+}
+
+pub fn sync_tray_presentation(
+    tray: &Tray,
+    data: &LiveData,
+    window_visible: bool,
+    last_icon_hash: &AtomicU64,
+    last_title: &Mutex<Option<String>>,
+) {
+    let Some(snapshot) = &data.telemetry else {
+        return;
+    };
+    let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
+    let tray_title = if data.awake.keep_awake_active {
+        if presentation.title.is_empty() {
+            "☕".to_string()
+        } else {
+            format!("{} ☕", presentation.title)
+        }
+    } else {
+        presentation.title
+    };
+
+    let title_changed = {
+        let mut prev = last_title.lock().unwrap();
+        if prev.as_deref() == Some(tray_title.as_str()) {
+            false
+        } else {
+            *prev = Some(tray_title.clone());
+            true
+        }
+    };
+    if title_changed {
+        tray.set_title(tray_title);
+    }
+
+    if let Some((rgba, width, height)) = presentation.icon_rgba {
+        if width > 0 && height > 0 && rgba.len() == (width * height * 4) as usize {
+            let hash = fnv1a_icon(&rgba, width, height, presentation.icon_is_template);
+            if last_icon_hash.swap(hash, Ordering::SeqCst) != hash {
+                let icon = TrayIcon::rgba(width, height, rgba)
+                    .point_size(width as f32 / 2.0, height as f32 / 2.0)
+                    .template(presentation.icon_is_template);
+                let _ = tray.set_icon(icon);
+            }
+        }
+    } else {
+        let hash = fnv1a_icon(&[], 0, 0, true);
+        if last_icon_hash.swap(hash, Ordering::SeqCst) != hash {
+            let _ = tray.set_icon(default_tray_icon());
+        }
+    }
+
+    tray.set_menu(build_tray_menu(data, window_visible));
+}
+
+pub fn build_tray(
+    runtime: &Arc<StatPulseRuntime>,
+    app_handle: AppHandle<AppState>,
+    tray_slot: &Arc<Mutex<Option<Tray>>>,
+) -> Result<Tray, rune::TrayError> {
+    let initial = runtime.snapshot_live();
+    let spec = TraySpec::new(
+        statpulse_core::BUNDLE_ID,
+        menu_bar::format_temperature(
+            initial.cpu_celsius(),
+            initial.preferences.temperature_unit,
+        ),
+        presentation_tray_icon(&initial),
+    )
+    .tooltip("StatPulse — macOS System, Developer & Thermal Monitor")
+    .menu(build_tray_menu(&initial, false));
+
+    let rt = runtime.clone();
+    let app = app_handle.clone();
+    let slot = tray_slot.clone();
+    Tray::new(spec, move |event| {
+        handle_tray_event(event, &rt, &app, &slot);
+    })
+}
+
+pub fn handle_tray_event(
+    event: TrayEvent,
+    runtime: &Arc<StatPulseRuntime>,
+    app_handle: &AppHandle<AppState>,
+    tray_slot: &Arc<Mutex<Option<Tray>>>,
+) {
+    match event {
+        TrayEvent::Activate { .. } => {
+            toggle_popover_window(runtime, app_handle, tray_slot);
+        }
+        TrayEvent::MenuOpened => {
+            let data = runtime.snapshot_live();
+            let visible = runtime.window_visible.load(Ordering::Relaxed);
+            if let Ok(guard) = tray_slot.lock() {
+                if let Some(tray) = guard.as_ref() {
+                    tray.set_menu(build_tray_menu(&data, visible));
+                }
+            }
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "quit" => {
+                runtime.shutdown();
+                app_handle.quit();
+            }
+            "show" => {
+                toggle_popover_window(runtime, app_handle, tray_slot);
+            }
+            "policy_system_auto" | "policy_quiet" | "policy_performance" | "policy_custom" => {
+                let mode = match id.as_str() {
+                    "policy_system_auto" => ThermalPolicyMode::SystemAuto,
+                    "policy_quiet" => ThermalPolicyMode::Quiet,
+                    "policy_performance" => ThermalPolicyMode::Performance,
+                    _ => ThermalPolicyMode::Custom,
+                };
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    let _ = rt.select_thermal_mode(mode);
+                });
+            }
+            "fan_dust_blast" => {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    let _ = rt.start_dust_blast();
+                });
+            }
+            "fan_dust_blast_stop" => {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    rt.cancel_dust_blast();
+                });
+            }
+            "awake_indefinite" | "awake_30m" | "awake_1h" | "awake_2h" | "awake_off" => {
+                let rt = runtime.clone();
+                let id_owned = id.clone();
+                std::thread::spawn(move || {
+                    let live = rt.snapshot_live();
+                    let is_indef = live.awake.keep_awake_active
+                        && live.awake.duration_seconds.is_none()
+                        && live.awake.auto_rule_reason.is_none();
+                    let (enabled, secs) = match id_owned.as_str() {
+                        "awake_indefinite" => (!is_indef, None),
+                        "awake_30m" => (true, Some(1800)),
+                        "awake_1h" => (true, Some(3600)),
+                        "awake_2h" => (true, Some(7200)),
+                        _ => (false, None),
+                    };
+                    rt.set_keep_awake(enabled, secs);
+                });
+            }
+            "awake_rule_ac" | "awake_rule_ports" | "awake_rule_ai" => {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    rt.toggle_keep_awake_rule(&id);
+                });
+            }
+            "toggle_dark_mode"
+            | "toggle_hidden_files"
+            | "toggle_desktop_icons"
+            | "clear_clipboard"
+            | "empty_trash" => {
+                if let Some(switch_id) = QuickSwitchId::from_id(&id) {
+                    let rt = runtime.clone();
+                    std::thread::spawn(move || {
+                        rt.execute_quick_switch(switch_id);
+                    });
+                }
+            }
+            "maint_cleanup_orphans" | "maint_flush_dns" | "maint_purge_ram" => {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    rt.run_maintenance(&id);
+                });
+            }
+            "layout_comfortable" | "layout_compact" | "layout_dynamic_island" => {
+                let density = match id.as_str() {
+                    "layout_compact" => LayoutDensity::Compact,
+                    "layout_dynamic_island" => LayoutDensity::DynamicIsland,
+                    _ => LayoutDensity::Comfortable,
+                };
+                let rt = runtime.clone();
+                let app = app_handle.clone();
+                std::thread::spawn(move || {
+                    let _ = rt.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
+                        value: density,
+                    });
+                    let (w, h) = layout_window_size(density);
+                    app.update(move |_, tx| {
+                        tx.resize_window((w, h));
+                    });
+                });
+            }
+            "toggle_traffic_light" => {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    let current = rt.snapshot_live().preferences.traffic_light_menu_bar;
+                    let _ = rt.apply_preference(
+                        ApplicationPreferenceChange::SetTrafficLightMenuBar { value: !current },
+                    );
+                });
+            }
+            _ => {
+                if let Some((_, _, style)) = MENU_BAR_STYLES.iter().find(|(k, _, _)| *k == id) {
+                    let style = *style;
+                    let rt = runtime.clone();
+                    std::thread::spawn(move || {
+                        let _ = rt.apply_preference(
+                            ApplicationPreferenceChange::SetMenuBarStyle { value: style },
+                        );
+                    });
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn toggle_popover_window(
+    runtime: &Arc<StatPulseRuntime>,
+    app_handle: &AppHandle<AppState>,
+    tray_slot: &Arc<Mutex<Option<Tray>>>,
+) {
+    let currently_visible = app_handle.is_visible();
+    if currently_visible {
+        runtime.window_visible.store(false, Ordering::SeqCst);
+        if let Ok(guard) = tray_slot.lock() {
+            if let Some(tray) = guard.as_ref() {
+                tray.set_highlighted(false);
+            }
+        }
+        app_handle.hide();
+    } else {
+        runtime.window_visible.store(true, Ordering::SeqCst);
+        if let Ok(guard) = tray_slot.lock() {
+            if let Some(tray) = guard.as_ref() {
+                tray.set_highlighted(true);
+                if let Some([tx, ty, tw, th]) = tray.rect() {
+                    let density = runtime.snapshot_live().preferences.layout_density;
+                    let (win_w, _) = layout_window_size(density);
+                    // Position centered below the tray button in physical pixels (approx 2x scale fallback
+                    // if scale isn't directly queried here; Phase 4 refines multi-display positioning).
+                    let scale = rune::primary_display_scale().unwrap_or(2.0).max(1.0);
+                    let phys_w = (win_w * scale).round() as i32;
+                    let x = tx + (tw - phys_w) / 2;
+                    let y = ty + th + (6.0 * scale).round() as i32;
+                    app_handle.set_position((x.max(0), y.max(0)));
+                }
+            }
+        }
+        app_handle.open();
+        let rt = runtime.clone();
+        std::thread::spawn(move || {
+            rt.refresh_now();
+        });
+    }
+}
+
+/// Ensures `Availability` stays cleanly used across builds without dead warnings.
+pub fn _has_telemetry(data: &LiveData) -> bool {
+    matches!(
+        &data.telemetry,
+        Some(snap) if matches!(snap.temperatures, Availability::Available { .. })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::headless_fixture;
+
+    fn collect_ids(items: &[TrayItem], out: &mut Vec<String>) {
+        for item in items {
+            match item {
+                TrayItem::Action { id, .. } | TrayItem::Check { id, .. } => out.push(id.clone()),
+                TrayItem::Submenu { items, .. } => collect_ids(items, out),
+                TrayItem::KeyEquivalent { item, .. } => {
+                    collect_ids(std::slice::from_ref(item.as_ref()), out);
+                }
+                TrayItem::Separator | _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn tray_menu_contains_all_13_styles_and_core_submenus() {
+        let data = headless_fixture();
+        let menu = build_tray_menu(&data, true);
+        let mut ids = Vec::new();
+        collect_ids(&menu, &mut ids);
+
+        assert!(ids.contains(&"show".to_string()));
+        assert!(ids.contains(&"quit".to_string()));
+        assert!(ids.contains(&"policy_system_auto".to_string()));
+        assert!(ids.contains(&"policy_quiet".to_string()));
+        assert!(ids.contains(&"policy_performance".to_string()));
+        assert!(ids.contains(&"policy_custom".to_string()));
+        assert!(ids.contains(&"fan_dust_blast".to_string()));
+        assert!(ids.contains(&"layout_comfortable".to_string()));
+        assert!(ids.contains(&"layout_compact".to_string()));
+        assert!(ids.contains(&"layout_dynamic_island".to_string()));
+        assert!(ids.contains(&"toggle_traffic_light".to_string()));
+        assert!(ids.contains(&"awake_indefinite".to_string()));
+        assert!(ids.contains(&"toggle_dark_mode".to_string()));
+        assert!(ids.contains(&"maint_flush_dns".to_string()));
+
+        assert_eq!(MENU_BAR_STYLES.len(), 13);
+        for (id, _, _) in MENU_BAR_STYLES {
+            assert!(ids.contains(&(*id).to_string()), "missing style {id}");
+        }
+    }
+}

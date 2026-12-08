@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn info_plist_declares_bluetooth_usage_description() {
-        let raw = include_str!("../../Info.plist");
+        let raw = include_str!("../../../../src-tauri/Info.plist");
         let val = plist::Value::from_reader_xml(raw.as_bytes()).expect("valid Info.plist XML");
         let dict = val.as_dictionary().expect("Info.plist root dictionary");
         let desc = dict

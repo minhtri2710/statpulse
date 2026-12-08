@@ -17,14 +17,14 @@ pub struct SleepAssertion {
 
 /// One observation of the outside world for rule evaluation: only enabled
 /// rules cause an OS probe, and the port count stays unenriched.
-pub(crate) struct RuleConditions {
-    pub(crate) on_ac: bool,
-    pub(crate) dev_ports: usize,
-    pub(crate) ai_active: bool,
+pub struct RuleConditions {
+    pub on_ac: bool,
+    pub dev_ports: usize,
+    pub ai_active: bool,
 }
 
 impl RuleConditions {
-    pub(crate) fn observe(rules: &KeepAwakeRules) -> Self {
+    pub fn observe(rules: &KeepAwakeRules) -> Self {
         Self {
             on_ac: rules.while_on_ac && is_ac_power_connected(),
             dev_ports: if rules.while_ports_active {
@@ -248,7 +248,7 @@ impl KeepAwakeManager {
 
     /// Atomically applies an intent to the stored rules and returns the
     /// committed value, so probes always observe what actually won.
-    pub(crate) fn change_rules(
+    pub fn change_rules(
         &mut self,
         change: impl FnOnce(&mut KeepAwakeRules),
     ) -> KeepAwakeRules {
@@ -256,7 +256,7 @@ impl KeepAwakeManager {
         self.rules
     }
 
-    pub(crate) fn desired_auto_reason(&self, conditions: &RuleConditions) -> Option<&'static str> {
+    pub fn desired_auto_reason(&self, conditions: &RuleConditions) -> Option<&'static str> {
         if self.rules.while_ai_agents_active && conditions.ai_active {
             Some("Auto: AI agent working")
         } else if self.rules.while_ports_active && conditions.dev_ports > 0 {
@@ -268,7 +268,7 @@ impl KeepAwakeManager {
         }
     }
 
-    pub(crate) fn evaluate_rules(&mut self, conditions: RuleConditions) -> Result<(), String> {
+    pub fn evaluate_rules(&mut self, conditions: RuleConditions) -> Result<(), String> {
         self.refresh();
         if self.manual_override && self.child.is_some() {
             return Ok(());
@@ -306,12 +306,12 @@ impl KeepAwakeManager {
 
     /// Indefinite manual hold check for the tray toggle: refreshes local
     /// bookkeeping only, never a pmset query on the menu event thread.
-    pub(crate) fn is_indefinite(&mut self) -> bool {
+    pub fn is_indefinite(&mut self) -> bool {
         self.refresh();
         self.child.is_some() && self.duration_seconds.is_none() && self.auto_rule_reason.is_none()
     }
 
-    pub(crate) fn is_active_fast(&mut self) -> bool {
+    pub fn is_active_fast(&mut self) -> bool {
         self.refresh();
         self.child.is_some()
     }
@@ -349,7 +349,7 @@ impl Drop for KeepAwakeManager {
 /// Commits a rule intent to the manager before paying for OS probes, then
 /// evaluates only if the committed rules still stand — a stale observation
 /// can never overwrite a newer commit. Returns the authoritative status.
-pub(crate) fn apply_rule_change(
+pub fn apply_rule_change(
     state: &Mutex<KeepAwakeManager>,
     change: impl FnOnce(&mut KeepAwakeRules),
 ) -> Result<AwakeStatus, String> {
