@@ -9,13 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Notify};
-use ts_rs::TS;
 
 const APPROVAL_TIMEOUT_SECS: u64 = 115;
 const STALE_SESSION_MS: u64 = 2 * 3_600 * 1_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentApprovalRequest {
     pub id: String,
     pub source: String,
@@ -23,12 +21,10 @@ pub struct AgentApprovalRequest {
     pub tool_name: String,
     pub summary: String,
     pub cwd: Option<String>,
-    #[ts(type = "number")]
     pub requested_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentHookSessionState {
     pub session_id: String,
     pub source: String,
@@ -36,12 +32,10 @@ pub struct AgentHookSessionState {
     pub last_tool: Option<String>,
     pub last_event: String,
     pub cwd: Option<String>,
-    #[ts(type = "number")]
     pub updated_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentHookStatus {
     pub server_running: bool,
     pub socket_path: String,

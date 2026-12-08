@@ -14,18 +14,17 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
 done
-MANIFEST=src-tauri/Cargo.toml
-TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
+TARGET_DIR="$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
 
 time_builds() { # label, cargo args...
   local label="$1"; shift
-  cargo build --manifest-path "$MANIFEST" "$@" >/dev/null 2>&1 # warm
+  cargo build --locked --workspace "$@" >/dev/null 2>&1 # warm
   local times=()
   for _ in $(seq 1 "$RUNS"); do
-    touch src-tauri/src/lib.rs
+    touch crates/statpulse-rune/src/main.rs
     local s e
     s=$(python3 -c 'import time;print(time.time())')
-    cargo build --manifest-path "$MANIFEST" "$@" >/dev/null 2>&1
+    cargo build --locked --workspace "$@" >/dev/null 2>&1
     e=$(python3 -c 'import time;print(time.time())')
     times+=("$(python3 -c "print(round($e-$s,1))")")
   done
@@ -37,11 +36,9 @@ EOF
 }
 
 time_builds "release rebuild (--release --bins)" --release --bins
-SIZE=$(stat -f%z "$TARGET_DIR/release/statpulse")
-echo "size statpulse (release): $SIZE bytes"
-# fan-actuation-daemon needs the daemon-bin feature
-cargo build --manifest-path "$MANIFEST" --release --features daemon-bin --bin fan-actuation-daemon >/dev/null 2>&1 || true
-[ -f "$TARGET_DIR/release/fan-actuation-daemon" ] && echo "size fan-actuation-daemon (release): $(stat -f%z "$TARGET_DIR/release/fan-actuation-daemon") bytes"
+SIZE=$(stat -f%z "$TARGET_DIR/release/statpulse-rune")
+echo "size statpulse-rune (release): $SIZE bytes"
+echo "size fan-actuation-daemon (release): $(stat -f%z "$TARGET_DIR/release/fan-actuation-daemon") bytes"
 if [ "$SKIP_DEV" -eq 0 ]; then
   time_builds "dev rebuild (--bins)" --bins
 fi

@@ -583,7 +583,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "statpulse-mcp",
-                    "version": env!("STATPULSE_VERSION")
+                    "version": crate::APP_VERSION
                 }
             }
         })),

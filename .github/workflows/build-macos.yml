@@ -16,12 +16,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,36 +23,11 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 'src-tauri -> target'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build Web Frontend & Tauri macOS App
+      - name: Build and verify universal Rune app and package release assets
+        id: package
         env:
           APPLE_SIGNING_IDENTITY: "-"
-        run: |
-          npx tauri build --target universal-apple-darwin
-
-      - name: Verify Bundle
-        run: |
-          scripts/verify-fan-actuation-bundle.sh src-tauri/target/universal-apple-darwin/release/bundle/macos/StatPulse.app
-
-      - name: Package App (.app.tar.gz & .dmg)
-        id: package
-        run: |
-          version=$(node -p "require('./package.json').version")
-          if [[ ${GITHUB_REF_TYPE:-} == tag && $GITHUB_REF_NAME != "v$version" ]]; then
-            echo "Release tag and version differ" >&2
-            exit 1
-          fi
-          bundle=src-tauri/target/universal-apple-darwin/release/bundle
-          dmg="$bundle/dmg/StatPulse_${version}_universal.dmg"
-          [[ -f "$dmg" && ! -L "$dmg" && -s "$dmg" ]] || { echo "Missing or invalid DMG: $dmg" >&2; exit 1; }
-          archive="$bundle/macos/StatPulse-macOS-Universal.app.tar.gz"
-          tar -czf "$archive" -C "$bundle/macos" StatPulse.app
-          printf 'dmg=%s\narchive=%s\n' "$dmg" "$archive" >> "$GITHUB_OUTPUT"
+        run: scripts/build-rune-dmg.sh --universal
 
       - name: Upload Build Artifacts (.app.tar.gz & .dmg)
         uses: actions/upload-artifact@v4

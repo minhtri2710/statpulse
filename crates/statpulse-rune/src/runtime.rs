@@ -1,6 +1,7 @@
 use crate::island::{self, IslandAlert};
 use crate::navigation::{AppTab, TabCounts};
 use crate::shell::AppState;
+use crate::shortcuts;
 use crate::theme::layout_window_size;
 use crate::tray;
 use rune::{AppHandle, OverlayHandle, Tray};
@@ -39,7 +40,8 @@ use statpulse_core::system_extras::{
     UsbDeviceItem, UserScriptCommand, WifiDiagnostics,
 };
 use statpulse_core::telemetry_history::{
-    HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryStore,
+    HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryPayload,
+    TelemetryHistoryStore,
 };
 use statpulse_core::thermal_policy::adapters::ProductionFanActuation;
 use statpulse_core::thermal_policy::contract::{
@@ -939,13 +941,96 @@ fn update_awake_rules(
     awake.lock().unwrap().status()
 }
 
+struct RuntimeHistory {
+    path: std::path::PathBuf,
+    state: Mutex<(HistoryWrites, TelemetryHistoryStore)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum HistoryWrites {
+    Active,
+    Updating,
+    AwaitingHandoff,
+    Closed,
+}
+
+impl RuntimeHistory {
+    fn new(path: std::path::PathBuf, awaiting_handoff: bool) -> Self {
+        let (writes, persist_path) = if awaiting_handoff {
+            (HistoryWrites::AwaitingHandoff, None)
+        } else {
+            (HistoryWrites::Active, Some(path.clone()))
+        };
+        Self {
+            path,
+            state: Mutex::new((writes, TelemetryHistoryStore::new(persist_path))),
+        }
+    }
+
+    fn accept_handoff(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.0 == HistoryWrites::AwaitingHandoff {
+            *state = (
+                HistoryWrites::Active,
+                TelemetryHistoryStore::new(Some(self.path.clone())),
+            );
+        }
+    }
+
+    fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
+        self.state.lock().unwrap().1.get_payload(window)
+    }
+
+    fn record_sample(&self, sample: HistorySample) {
+        let state = self.state.lock().unwrap();
+        if matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating) {
+            state.1.record_sample(sample);
+        }
+    }
+
+    fn toggle_recording(&self, start: bool) -> Option<TelemetryHistoryPayload> {
+        let state = self.state.lock().unwrap();
+        matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating)
+            .then(|| state.1.toggle_recording(start, None))
+    }
+
+    fn begin_update(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 != HistoryWrites::Active {
+            return Err("an update or shutdown is already in progress".into());
+        }
+        state.0 = HistoryWrites::Updating;
+        Ok(())
+    }
+
+    fn resume_after_failed_update(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.0 == HistoryWrites::Updating {
+            state.0 = HistoryWrites::Active;
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.lock().unwrap().0 == HistoryWrites::Active
+    }
+
+    fn close(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating) {
+            state.1.finish_recording_and_flush()?;
+        }
+        state.0 = HistoryWrites::Closed;
+        Ok(())
+    }
+}
+
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
     preferences: Mutex<PreferencesModule>,
     policy: Mutex<PolicyModule>,
     awake: Mutex<KeepAwakeManager>,
-    history_store: TelemetryHistoryStore,
+    history: RuntimeHistory,
     hooks_state: Arc<AgentHooksState>,
     prometheus: PrometheusServerManager,
     charge_runtime: Mutex<ChargePolicyRuntime>,
@@ -968,7 +1053,7 @@ pub struct StatPulseRuntime {
 }
 
 impl StatPulseRuntime {
-    pub fn initialize() -> Result<Arc<Self>, String> {
+    pub fn initialize(awaiting_history_handoff: bool) -> Result<Arc<Self>, String> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
@@ -982,12 +1067,16 @@ impl StatPulseRuntime {
             .recover(&mut login_item)
             .map_err(|e| format!("configuration import recovery failed: {e}"))?;
 
-        let history_store =
-            TelemetryHistoryStore::new(Some(app_data_dir.join("telemetry-history.json")));
+        let history = RuntimeHistory::new(
+            app_data_dir.join("telemetry-history.json"),
+            awaiting_history_handoff,
+        );
         let hooks_state = Arc::new(AgentHooksState::new(resolve_hook_socket_path(Some(
             &app_data_dir,
         ))));
-        agent_hooks::spawn_hook_server(hooks_state.clone(), tokio.handle());
+        if !awaiting_history_handoff {
+            agent_hooks::spawn_hook_server(hooks_state.clone(), tokio.handle());
+        }
 
         let preferences = ApplicationPreferencesModule::load(profile_files.clone(), login_item)?;
         let initial_prefs = preferences.current();
@@ -1014,7 +1103,7 @@ impl StatPulseRuntime {
 
         let ports_list = ports::list_listening_ports_fast().unwrap_or_default();
         let ports_count = ports_list.len();
-        let initial_payload = history_store.get_payload("2m");
+        let initial_payload = history.get_payload("2m");
         let user_scripts = system_extras::list_user_scripts();
 
         let live = LiveData {
@@ -1046,7 +1135,7 @@ impl StatPulseRuntime {
             preferences: Mutex::new(preferences),
             policy: Mutex::new(policy),
             awake: Mutex::new(awake_mgr),
-            history_store,
+            history,
             hooks_state,
             prometheus,
             charge_runtime: Mutex::new(ChargePolicyRuntime::default()),
@@ -1107,6 +1196,28 @@ impl StatPulseRuntime {
         }
     }
 
+    pub fn present_deep_link(
+        self: &Arc<Self>,
+        navigate: impl FnOnce(&mut AppState) + Send + 'static,
+    ) {
+        if self.layout_density() == LayoutDensity::DynamicIsland
+            && let Some(overlay) = self.island_slot.lock().unwrap().as_ref()
+        {
+            overlay.update(move |state, _| {
+                navigate(state);
+                state.expand_island();
+            });
+        } else if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            app.update(move |state, _| navigate(state));
+            self.window_visible.store(true, Ordering::SeqCst);
+            app.open();
+        } else {
+            return;
+        }
+        let rt = self.clone();
+        std::thread::spawn(move || rt.refresh_now());
+    }
+
     pub fn clear_island_alert(&self) {
         *self.island_alert.lock().unwrap() = None;
         let data = self.snapshot_live();
@@ -1154,6 +1265,7 @@ impl StatPulseRuntime {
     ) {
         *self.app_slot.lock().unwrap() = Some(app_handle.clone());
         *self.tray_slot.lock().unwrap() = Some(tray_slot);
+        shortcuts::attach(self, &self.preferences.lock().unwrap().current());
 
         power_management::register_power_events({
             let runtime = self.clone();
@@ -1233,7 +1345,7 @@ impl StatPulseRuntime {
             None
         };
 
-        self.history_store
+        self.history
             .record_sample(build_history_sample(&snapshot, extras.as_ref()));
 
         if prefs.alerts.enabled {
@@ -1269,7 +1381,6 @@ impl StatPulseRuntime {
         }
 
         let history_window = self.live.lock().unwrap().history_window.clone();
-        let history_payload = self.history_store.get_payload(&history_window);
 
         if tick.is_multiple_of(4) {
             let _pub_guard = self.publication.lock().unwrap();
@@ -1291,6 +1402,7 @@ impl StatPulseRuntime {
 
         {
             let mut live = self.live.lock().unwrap();
+            let history_payload = self.history.get_payload(&history_window);
             live.preferences = prefs;
             live.policy_settings = policy_settings;
             live.fan_actuation_status = snapshot.fan_actuation_status.clone();
@@ -1348,6 +1460,9 @@ impl StatPulseRuntime {
         };
         let previous_layout = previous.layout_density;
         let next_layout = next.layout_density;
+        if shortcuts::changed(&previous, &next) {
+            self.refresh_shortcuts();
+        }
         let layout_changed = previous_layout != next_layout;
         let show_window = crate::workspace::opens_window(
             previous_layout,
@@ -1377,9 +1492,7 @@ impl StatPulseRuntime {
                 live.awake = status;
             }
         }
-        if layout_changed
-            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
-        {
+        if layout_changed && let Some(app) = self.app_slot.lock().unwrap().as_ref() {
             if show_window {
                 self.window_visible.store(true, Ordering::SeqCst);
                 app.open();
@@ -1424,7 +1537,8 @@ impl StatPulseRuntime {
         let id = match result {
             Ok(id) => id,
             Err(err) => {
-                self.live.lock().unwrap().status_message = Some(format!("Dust Blast could not start: {err}"));
+                self.live.lock().unwrap().status_message =
+                    Some(format!("Dust Blast could not start: {err}"));
                 self.push_live_to_ui();
                 return;
             }
@@ -1469,7 +1583,9 @@ impl StatPulseRuntime {
             live.dust_blast_secs = 0;
             live.status_message = Some(match result {
                 Ok(()) => "Dust Blast stopped".into(),
-                Err(err) => format!("Could not restore fan control after stopping Dust Blast: {err}"),
+                Err(err) => {
+                    format!("Could not restore fan control after stopping Dust Blast: {err}")
+                }
             });
         }
         self.push_live_to_ui();
@@ -1502,7 +1618,8 @@ impl StatPulseRuntime {
             "awake_rule_ai" => next.while_ai_agents_active = !next.while_ai_agents_active,
             _ => return,
         }
-        let _ = self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
+        let _ =
+            self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
     }
 
     pub fn execute_quick_switch(&self, id: QuickSwitchId) {
@@ -1540,7 +1657,7 @@ impl StatPulseRuntime {
     }
 
     pub fn set_history_window(&self, window: &str) {
-        let payload = self.history_store.get_payload(window);
+        let payload = self.history.get_payload(window);
         {
             let mut live = self.live.lock().unwrap();
             live.history_window = payload.window;
@@ -1554,7 +1671,9 @@ impl StatPulseRuntime {
 
     pub fn toggle_recording(&self) {
         let active = self.live.lock().unwrap().recording_active;
-        let payload = self.history_store.toggle_recording(!active, None);
+        let Some(payload) = self.history.toggle_recording(!active) else {
+            return;
+        };
         {
             let mut live = self.live.lock().unwrap();
             live.history_comparison = payload.comparison;
@@ -1571,7 +1690,14 @@ impl StatPulseRuntime {
 
     pub fn export_history_csv(&self) {
         let window = self.live.lock().unwrap().history_window.clone();
-        match self.history_store.export_history(&window, "csv") {
+        let result = self
+            .history
+            .state
+            .lock()
+            .unwrap()
+            .1
+            .export_history(&window, "csv");
+        match result {
             Ok(csv) => {
                 copy_to_macos_clipboard(&csv);
                 self.live.lock().unwrap().status_message =
@@ -1725,9 +1851,8 @@ impl StatPulseRuntime {
         let status = client::status();
         let mut live = self.live.lock().unwrap();
         live.fan_actuation_status = status;
-        live.status_message = msg.or_else(|| {
-            Some("Helper bundle resources not found (run from packaged .app)".into())
-        });
+        live.status_message = msg
+            .or_else(|| Some("Helper bundle resources not found (run from packaged .app)".into()));
         drop(live);
         self.push_live_to_ui();
     }
@@ -1744,10 +1869,7 @@ impl StatPulseRuntime {
 
     pub fn set_process_paused(&self, pid: u32, paused: bool) {
         let msg = match system_extras::set_process_paused(pid, paused) {
-            Ok(()) => format!(
-                "{} PID {pid}",
-                if paused { "Paused" } else { "Resumed" }
-            ),
+            Ok(()) => format!("{} PID {pid}", if paused { "Paused" } else { "Resumed" }),
             Err(e) => format!("Signal failed: {e}"),
         };
         self.live.lock().unwrap().status_message = Some(msg);
@@ -1927,8 +2049,13 @@ impl StatPulseRuntime {
                 let next_prefs = reloaded_prefs.current();
                 let next_layout = next_prefs.layout_density;
                 let next_policy = reloaded_policy.current();
-                let previous_layout = self.layout_density();
+                let previous = self.preferences.lock().unwrap().current();
+                let previous_layout = previous.layout_density;
+                let shortcuts_changed = shortcuts::changed(&previous, &next_prefs);
                 *self.preferences.lock().unwrap() = reloaded_prefs;
+                if shortcuts_changed {
+                    self.refresh_shortcuts();
+                }
                 *self.policy.lock().unwrap() = reloaded_policy;
                 let _ = self
                     .telemetry_interval_tx
@@ -2033,6 +2160,28 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
+    pub fn charge_top_up(&self) {
+        let prefs = self.preferences.lock().unwrap().current();
+        if !prefs.enabled_features.devices {
+            return;
+        }
+        let battery = self.live.lock().unwrap().battery().cloned();
+        if let Some(battery) = battery {
+            let mut charge = self.charge_runtime.lock().unwrap();
+            charge.top_up_active = true;
+            charge_policy::enforce_charge_policy(&prefs.charge_limit, &battery, &mut charge);
+        }
+    }
+
+    pub fn change_power_mode(&self, mode: &'static str) {
+        let message = match client::set_power_mode(mode) {
+            Ok(()) => format!("Power mode set to {mode}"),
+            Err(e) => format!("Power mode change failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(message);
+        self.refresh_devices();
+    }
+
     pub fn set_audio_volume(&self, out: Option<u8>, inp: Option<u8>, muted: Option<bool>) {
         match system_extras::set_audio_volume(out, inp, muted) {
             Ok(audio) => {
@@ -2073,7 +2222,8 @@ impl StatPulseRuntime {
                 live.status_message = Some(format!("Switched default {kind} device"));
             }
             Err(e) => {
-                self.live.lock().unwrap().status_message = Some(format!("Audio device failed: {e}"));
+                self.live.lock().unwrap().status_message =
+                    Some(format!("Audio device failed: {e}"));
             }
         }
         self.push_live_to_ui();
@@ -2250,10 +2400,76 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
-    pub fn install_update(&self, version: &str) {
-        if let Err(e) = app_update::install(version) {
-            self.live.lock().unwrap().status_message = Some(format!("Install failed: {e}"));
-            self.push_live_to_ui();
+    pub fn install_update(self: &Arc<Self>, version: String) {
+        let app = self.app_slot.lock().unwrap().clone();
+        let Some(app) = app else {
+            return;
+        };
+        if let Err(error) = self.history.begin_update() {
+            self.show_install_failure(error);
+            return;
+        }
+        shortcuts::clear();
+        let runtime = self.clone();
+        std::thread::spawn(move || {
+            match app_update::install(&version, || {
+                runtime
+                    .history
+                    .close()
+                    .map_err(|error| format!("could not save telemetry history: {error}"))
+            }) {
+                Ok(()) => app.quit(),
+                Err(error) => {
+                    runtime.history.resume_after_failed_update();
+                    runtime.refresh_shortcuts();
+                    runtime.show_install_failure(error);
+                }
+            }
+        });
+    }
+
+    pub fn accept_history_handoff(&self) {
+        self.history.accept_handoff();
+        agent_hooks::spawn_hook_server(self.hooks_state.clone(), self.tokio.handle());
+        let window = self.live.lock().unwrap().history_window.clone();
+        self.set_history_window(&window);
+    }
+
+    fn show_install_failure(&self, error: String) {
+        self.live.lock().unwrap().status_message = Some(format!("Install failed: {error}"));
+        self.push_live_to_ui();
+    }
+
+    fn refresh_shortcuts(&self) {
+        if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            app.update(|state, _| {
+                if let Some(runtime) = &state.runtime
+                    && runtime.history.is_active()
+                {
+                    shortcuts::apply(&runtime.preferences.lock().unwrap().current());
+                }
+            });
+        }
+    }
+
+    pub fn toggle_dashboard_shortcut(self: &Arc<Self>) {
+        if self.layout_density() == LayoutDensity::DynamicIsland {
+            if let Some(overlay) = self.island_slot.lock().unwrap().as_ref() {
+                overlay.update(|state, _| {
+                    if state.island_expanded {
+                        state.collapse_island();
+                    } else {
+                        state.expand_island();
+                        state.trigger_refresh();
+                    }
+                });
+            }
+        } else {
+            let app = self.app_slot.lock().unwrap().clone();
+            let tray_slot = self.tray_slot.lock().unwrap().clone();
+            if let (Some(app), Some(slot)) = (app, tray_slot) {
+                tray::toggle_popover_window(self, &app, &slot);
+            }
         }
     }
 
@@ -2267,6 +2483,9 @@ impl StatPulseRuntime {
     }
 
     pub fn shutdown(&self) {
+        if let Err(error) = self.history.close() {
+            eprintln!("statpulse-rune: could not save telemetry history: {error}");
+        }
         self.awake.lock().unwrap().stop();
         power_management::restore_system_auto();
     }
@@ -2340,6 +2559,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_history_saves_samples_before_the_periodic_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let history = RuntimeHistory::new(path.clone(), false);
+        let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
+        sample.ts_ms = clock::now_unix_ms();
+        history.toggle_recording(true).unwrap();
+        history.record_sample(sample.clone());
+        assert!(!path.exists());
+
+        history.close().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let restored = TelemetryHistoryStore::new(Some(path.clone()));
+        assert_eq!(restored.get_payload("1h").samples.len(), 1);
+        assert_eq!(
+            restored.get_payload("1h").recent_sessions[0].sample_count,
+            1
+        );
+
+        sample.temp += 10.0;
+        history.record_sample(sample);
+        assert_eq!(history.get_payload("2m").samples.len(), 1);
+        history.close().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn update_handoff_preserves_the_replacements_history_and_resumes_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let history = RuntimeHistory::new(path.clone(), false);
+        let replacement = RuntimeHistory::new(path.clone(), true);
+        let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
+        sample.ts_ms = clock::now_unix_ms();
+        history.toggle_recording(true).unwrap();
+        history.record_sample(sample.clone());
+
+        history.begin_update().unwrap();
+        assert!(!history.is_active());
+        let before = history.get_payload("2m");
+        sample.temp += 10.0;
+        history.record_sample(sample.clone());
+        assert!(replacement.toggle_recording(true).is_none());
+        replacement.record_sample(sample.clone());
+        assert!(replacement.get_payload("2m").samples.is_empty());
+        assert!(!path.exists());
+        history.resume_after_failed_update();
+        let after = history.get_payload("2m");
+        assert!(after.recording_active);
+        assert_eq!(
+            after.active_recording_started_ms,
+            before.active_recording_started_ms
+        );
+        assert_eq!(after.active_recording_samples, 2);
+        assert_eq!(after.recent_sessions.len(), before.recent_sessions.len());
+
+        history.begin_update().unwrap();
+        history.close().unwrap();
+        replacement.accept_handoff();
+        let payload = replacement.get_payload("1h");
+        assert_eq!(payload.recent_sessions[0].sample_count, 2);
+        assert!(!payload.recording_active);
+        assert_eq!(payload.samples[0].temp, sample.temp);
+        assert!(history.toggle_recording(true).is_none());
+        sample.temp += 10.0;
+        replacement.record_sample(sample.clone());
+        replacement.close().unwrap();
+        history.close().unwrap();
+        let restored = TelemetryHistoryStore::new(Some(path));
+        assert_eq!(restored.get_payload("1h").samples[0].temp, sample.temp);
+    }
+
+    #[test]
     fn reloaded_preferences_replace_the_keep_awake_managers_rules() {
         let awake = Mutex::new(KeepAwakeManager::with_rules(KeepAwakeRules {
             while_on_ac: true,
@@ -2365,8 +2657,15 @@ mod tests {
         reevaluate_awake_rules(&awake, false, |_| panic!("disabled feature must not probe"));
         reevaluate_awake_rules(&awake, true, |observed_rules| {
             assert_eq!(*observed_rules, rules);
-            awake.lock().unwrap().change_rules(|r| r.while_ports_active = true);
-            RuleConditions { on_ac: true, dev_ports: 0, ai_active: false }
+            awake
+                .lock()
+                .unwrap()
+                .change_rules(|r| r.while_ports_active = true);
+            RuleConditions {
+                on_ac: true,
+                dev_ports: 0,
+                ai_active: false,
+            }
         });
         let mut manager = awake.lock().unwrap();
         assert!(manager.rules().while_ports_active);
@@ -2420,7 +2719,10 @@ mod tests {
         size.remember((600.0, 710.0));
 
         size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::DynamicIsland);
-        assert_eq!(size.for_layout(LayoutDensity::DynamicIsland), (600.0, 710.0));
+        assert_eq!(
+            size.for_layout(LayoutDensity::DynamicIsland),
+            (600.0, 710.0)
+        );
 
         size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::Compact);
         assert_eq!(

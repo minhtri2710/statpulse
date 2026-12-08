@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use ts_rs::TS;
 
 const PORTS_CACHE_TTL: Duration = Duration::from_millis(2500);
 
@@ -51,8 +50,7 @@ pub fn invalidate_ports_cache() {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListeningPort {
     pub port: u16,
     pub pid: u32,

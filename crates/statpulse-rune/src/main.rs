@@ -1,8 +1,10 @@
+mod deep_link;
 mod icons;
 mod island;
 mod navigation;
 mod runtime;
 mod shell;
+mod shortcuts;
 mod theme;
 mod tray;
 mod views;
@@ -15,7 +17,7 @@ use crate::runtime::{StatPulseRuntime, headless_fixture};
 use crate::shell::{AppState, on_key, view};
 use crate::theme::layout_window_size;
 use rune::{App, AppSpec, CloseResponse, ColorScheme, MacWindowOptions, Tray, WindowOptions};
-use statpulse_core::app_update::UpdateOffer;
+use statpulse_core::app_update::{self, UpdateOffer};
 use statpulse_core::application_preferences::contract::LayoutDensity;
 use std::sync::{Arc, Mutex};
 
@@ -49,7 +51,9 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
     ("network-stale", |s| {
         s.active_tab = AppTab::Network;
         let net = &mut s.live.extras.as_mut().unwrap().network;
-        let old_sample = Some(Ok(statpulse_core::clock::now_unix_ms().saturating_sub(120_000)));
+        let old_sample = Some(Ok(
+            statpulse_core::clock::now_unix_ms().saturating_sub(120_000)
+        ));
         net.wifi_sample = old_sample;
         net.tunnel_sample = old_sample;
         net.tailscale_sample = old_sample;
@@ -86,6 +90,7 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
 ];
 
 fn main() {
+    let awaiting_history_handoff = app_update::capture_launch_marker();
     if statpulse_core::mcp::maybe_handle_cli_args() {
         return;
     }
@@ -97,7 +102,7 @@ fn main() {
     let runtime = if use_fixture {
         None
     } else {
-        match StatPulseRuntime::initialize() {
+        match StatPulseRuntime::initialize(awaiting_history_handoff) {
             Ok(rt) => {
                 rt.window_visible
                     .store(open_on_launch, std::sync::atomic::Ordering::SeqCst);
@@ -130,7 +135,12 @@ fn main() {
         min_size: Some((360.0, 480.0)),
         on_key: Some(on_key),
         scenes: SCENES,
-        ..AppSpec::new("StatPulse", initial_size, || AppState::new(None, headless_fixture(), true), view)
+        ..AppSpec::new(
+            "StatPulse",
+            initial_size,
+            || AppState::new(None, headless_fixture(), true),
+            view,
+        )
     })
     .init(move || {
         let mut st = AppState::new(init_rt.clone(), init_live.clone(), use_fixture);
@@ -143,9 +153,9 @@ fn main() {
     .release_gpu_when_closed()
     .wheel_glide(true)
     .trackpad_momentum(true)
+    .on_open_url(deep_link::open)
     .on_window(move |window| {
-        if let Some(rt) = &window_rt
-        {
+        if let Some(rt) = &window_rt {
             let tray_frame = rt.tray_open_frame.lock().unwrap().take();
             #[cfg(target_os = "macos")]
             window_frame::remember(window, tray_frame.is_none());
@@ -193,15 +203,17 @@ fn main() {
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     if let Some(rt) = &runtime {
         let handle = app.handle();
+        let mut tray_ready = false;
         match tray::build_tray(rt, handle.clone(), &tray_slot) {
             Ok(tray) => {
                 *tray_slot.lock().unwrap() = Some(tray);
+                tray_ready = true;
             }
             Err(err) => {
                 eprintln!("statpulse-rune: tray unavailable: {err}");
             }
         }
-        rt.attach_ui(handle, tray_slot.clone());
+        rt.attach_ui(handle.clone(), tray_slot.clone());
         let island_handle = app.overlay(
             island::build_overlay_spec(),
             AppState::new(Some(rt.clone()), initial_live, false),
@@ -214,6 +226,22 @@ fn main() {
                 st.expand_island();
             }
         });
+        if tray_ready {
+            app_update::native_ready();
+            let runtime = rt.clone();
+            handle.update(move |_, _| {
+                std::thread::spawn(
+                    move || match app_update::ui_ready(awaiting_history_handoff) {
+                        Ok(()) if awaiting_history_handoff => runtime.accept_history_handoff(),
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("statpulse-rune: {error}");
+                            std::process::exit(1);
+                        }
+                    },
+                );
+            });
+        }
     }
 
     app.run();
@@ -224,7 +252,11 @@ fn main() {
     drop(tray_slot.lock().unwrap().take());
 }
 
-fn open_normal_window_on_launch(use_fixture: bool, open_on_launch: bool, is_island_mode: bool) -> bool {
+fn open_normal_window_on_launch(
+    use_fixture: bool,
+    open_on_launch: bool,
+    is_island_mode: bool,
+) -> bool {
     use_fixture || (open_on_launch && !is_island_mode)
 }
 

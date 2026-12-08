@@ -19,7 +19,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
     };
 
     let mut power_card = card("dev-power-card", palette)
-        .child(section_head("dev-power-head", "Battery Health & Power", None, palette))
+        .child(section_head(
+            "dev-power-head",
+            "Battery Health & Power",
+            None,
+            palette,
+        ))
         .child(
             row()
                 .key("dev-power-acts")
@@ -59,7 +64,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 )),
         );
 
-    if let Some(status) = Status::telemetry(data, |s| &s.battery, "No battery detected. Desktop Macs may not have one.") {
+    if let Some(status) = Status::telemetry(
+        data,
+        |s| &s.battery,
+        "No battery detected. Desktop Macs may not have one.",
+    ) {
         power_card = power_card.child(status.render("dev-battery-status", palette));
     }
     if let Some(dev) = &data.devices {
@@ -76,8 +85,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             );
         } else if data.battery().is_some() {
             power_card = power_card.child(kv_row(
-                "dev-health-unknown", "Battery Health", "Not reported",
-                palette.text_secondary, palette,
+                "dev-health-unknown",
+                "Battery Health",
+                "Not reported",
+                palette.text_secondary,
+                palette,
             ));
         }
         power_card = power_card
@@ -131,7 +143,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .unwrap_or_else(|| "—".into()),
             )
         } else {
-                if data.battery().is_some() { "On Battery Power" } else { "Not reported" }.into()
+            if data.battery().is_some() {
+                "On Battery Power"
+            } else {
+                "Not reported"
+            }
+            .into()
         };
         power_card = power_card.child(kv_row(
             "dev-charger",
@@ -259,28 +276,20 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                                 .gap(4.0)
                                 .center_y()
                                 .child(
-                                    text(
-                                        bt.rssi
-                                            .map(|r| format!("{r} dBm"))
-                                            .unwrap_or_default(),
-                                    )
-                                    .key(format!("dev-bt-{i}-rssi"))
-                                    .font(text_style(9.5, 400.0, palette))
-                                    .color(palette.text_tertiary),
+                                    text(bt.rssi.map(|r| format!("{r} dBm")).unwrap_or_default())
+                                        .key(format!("dev-bt-{i}-rssi"))
+                                        .font(text_style(9.5, 400.0, palette))
+                                        .color(palette.text_tertiary),
                                 )
                                 .child(
                                     el().key(format!("dev-bt-{i}-st")).child(
-                                        Badge::new(if bt.connected {
-                                            "Connected"
-                                        } else {
-                                            "Idle"
-                                        })
-                                        .variant(if bt.connected {
-                                            BadgeVariant::Success
-                                        } else {
-                                            BadgeVariant::Neutral
-                                        })
-                                        .build(kit),
+                                        Badge::new(if bt.connected { "Connected" } else { "Idle" })
+                                            .variant(if bt.connected {
+                                                BadgeVariant::Success
+                                            } else {
+                                                BadgeVariant::Neutral
+                                            })
+                                            .build(kit),
                                     ),
                                 ),
                         ),

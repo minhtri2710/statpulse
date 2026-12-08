@@ -3306,7 +3306,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "ts-rs",
 ]
 
 [[package]]
@@ -3323,6 +3322,7 @@ dependencies = [
  "serde",
  "serde_json",
  "statpulse-core",
+ "tempfile",
  "tokio",
 ]
 
@@ -3630,28 +3630,6 @@ dependencies = [
  "memchr",
  "nom",
  "petgraph",
-]
-
-[[package]]
-name = "ts-rs"
-version = "12.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756050066659291d47a554a9f558125db17428b073c5ffce1daf5dcb0f7231d8"
-dependencies = [
- "thiserror 2.0.21",
- "ts-rs-macros",
-]
-
-[[package]]
-name = "ts-rs-macros"
-version = "12.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38d90eea51bc7988ef9e674bf80a85ba6804739e535e9cab48e4bb34a8b652aa"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "termcolor",
 ]
 
 [[package]]
@@ -4842,8 +4820,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "sctk-adwaita"
-version = "0.10.1"
-source = "git+https://github.com/anomalyco/rune?rev=14eed39274b322f7fb42c60799d9338245d90a1d#14eed39274b322f7fb42c60799d9338245d90a1d"

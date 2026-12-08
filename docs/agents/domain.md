@@ -19,8 +19,9 @@ Single-context repo:
 ├── docs/adr/
 │   ├── 0002-rust-owned-hardware-telemetry-snapshot.md
 │   └── 0003-rust-owned-thermal-policy.md
-├── src/
-└── src-tauri/
+└── crates/
+    ├── statpulse-core/
+    └── statpulse-rune/
 ```
 
 ## Use the glossary's vocabulary

@@ -1,126 +1,91 @@
 #!/bin/bash
-# StatPulse (Rune UI) macOS .app & .dmg Release Packaging Script
-#
-# Assembles target/release/bundle-rune/macos/StatPulse.app with the native
-# Rune executable and traditional LaunchDaemon fan-actuation resources, verifies
-# it via scripts/verify-fan-actuation-bundle.sh, and builds a compressed DMG at
-# target/release/bundle-rune/dmg/StatPulse_${version}_${arch}-rune.dmg.
-
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$repo_root"
 
-version=$(plutil -extract version raw "$repo_root/package.json")
-cli_name=$(plutil -extract name raw "$repo_root/package.json")
-bundle_id=$(plutil -extract identifier raw "$repo_root/src-tauri/tauri.conf.json")
-product="StatPulse"
-
-host=$(rustc -vV | sed -n 's/^host: //p')
-case "$host" in
-  x86_64-apple-darwin) arch=x64 ;;
-  aarch64-apple-darwin) arch=aarch64 ;;
-  *) echo "Unsupported build host: $host" >&2; exit 1 ;;
+case "${1:---universal}" in
+  --universal) targets=(aarch64-apple-darwin x86_64-apple-darwin); suffix=universal ;;
+  --native)
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    case "$host" in
+      aarch64-apple-darwin) suffix=aarch64 ;;
+      x86_64-apple-darwin) suffix=x64 ;;
+      *) echo "Unsupported build host: $host" >&2; exit 1 ;;
+    esac
+    targets=("$host")
+    ;;
+  *) echo "Usage: $0 [--universal|--native]" >&2; exit 1 ;;
 esac
 
-echo "🦀 Building StatPulse (Rune UI) release binary..."
-cargo build --release --manifest-path "$repo_root/Cargo.toml" -p statpulse-rune
+version=$(cargo pkgid --locked -p statpulse-rune)
+version=${version##*#}
+version=${version##*@}
+if [[ ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_REF_NAME:-} != "v$version" ]]; then
+  echo "Release tag and version differ" >&2
+  exit 1
+fi
 
-echo "🔧 Building fan-actuation-daemon release helper..."
-cargo build --release --manifest-path "$repo_root/src-tauri/Cargo.toml" \
-  --bin fan-actuation-daemon --features daemon-bin
+assets="$repo_root/packaging/macos"
+export MACOSX_DEPLOYMENT_TARGET
+MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw "$assets/Info.plist")
+target_dir=${CARGO_TARGET_DIR:-"$repo_root/target"}
+bundle="$target_dir/release/bundle-rune"
+app="$bundle/macos/StatPulse.app"
+dmg="$bundle/dmg/StatPulse_${version}_${suffix}.dmg"
+archive="$bundle/macos/StatPulse-macOS-Universal.app.tar.gz"
 
-rune_target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-tauri_target_dir="${CARGO_TARGET_DIR:-$repo_root/src-tauri/target}"
-app_bin="$rune_target_dir/release/statpulse-rune"
-daemon_bin="$tauri_target_dir/release/fan-actuation-daemon"
+for target in "${targets[@]}"; do
+  cargo build --locked --release --target "$target" \
+    -p statpulse-rune --bin statpulse-rune \
+    -p statpulse-core --bin fan-actuation-daemon
+done
 
-[ -x "$app_bin" ] || { echo "Missing statpulse-rune binary: $app_bin" >&2; exit 1; }
-[ -x "$daemon_bin" ] || { echo "Missing fan-actuation-daemon binary: $daemon_bin" >&2; exit 1; }
-
-bundle_root="$rune_target_dir/release/bundle-rune"
-macos_dir="$bundle_root/macos"
-dmg_dir="$bundle_root/dmg"
-app="$macos_dir/$product.app"
-dmg="$dmg_dir/${product}_${version}_${arch}-rune.dmg"
+install_binary() {
+  local bin=$1 destination=$2 target
+  local inputs=()
+  for target in "${targets[@]}"; do
+    inputs+=("$target_dir/$target/release/$bin")
+  done
+  if [[ "$suffix" == universal ]]; then
+    lipo -create "${inputs[@]}" -output "$destination"
+    lipo "$destination" -verify_arch arm64 x86_64
+    chmod 755 "$destination"
+  else
+    install -m 755 "${inputs[0]}" "$destination"
+  fi
+}
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fan-actuation" "$dmg_dir"
+resources="$app/Contents/Resources"
+helper="$resources/fan-actuation/fan-actuation-daemon"
+mkdir -p "$app/Contents/MacOS" "$resources/fan-actuation" "$bundle/dmg"
+install_binary statpulse-rune "$app/Contents/MacOS/statpulse"
+install_binary fan-actuation-daemon "$helper"
+install -m 644 "$assets/icon.icns" "$resources/icon.icns"
+install -m 644 "$assets/Info.plist" "$app/Contents/Info.plist"
+plutil -insert CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+install -m 755 "$assets/fan-actuation/install-fan-actuation.sh" "$resources/fan-actuation/"
+install -m 644 "$assets/fan-actuation/"{com.statpulse.fan-actuation.plist,authorize-install.applescript} \
+  "$resources/fan-actuation/"
 
-install -m 755 "$app_bin" "$app/Contents/MacOS/$cli_name"
-cp "$repo_root/src-tauri/icons/icon.icns" "$app/Contents/Resources/icon.icns"
-
-helper_src="$repo_root/src-tauri/bundle/macos/fan-actuation"
-install -m 755 "$daemon_bin" "$app/Contents/Resources/fan-actuation/fan-actuation-daemon"
-install -m 644 "$helper_src/com.statpulse.fan-actuation.plist" \
-  "$app/Contents/Resources/fan-actuation/com.statpulse.fan-actuation.plist"
-install -m 755 "$helper_src/install-fan-actuation.sh" \
-  "$app/Contents/Resources/fan-actuation/install-fan-actuation.sh"
-install -m 644 "$helper_src/authorize-install.applescript" \
-  "$app/Contents/Resources/fan-actuation/authorize-install.applescript"
-
-cat > "$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIdentifier</key>
-    <string>${bundle_id}</string>
-    <key>CFBundleExecutable</key>
-    <string>${cli_name}</string>
-    <key>CFBundleName</key>
-    <string>${product}</string>
-    <key>CFBundleDisplayName</key>
-    <string>${product}</string>
-    <key>CFBundleVersion</key>
-    <string>${version}</string>
-    <key>CFBundleShortVersionString</key>
-    <string>${version}</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleIconFile</key>
-    <string>icon.icns</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSAudioCaptureUsageDescription</key>
-    <string>StatPulse uses Core Audio Process Taps to adjust per-app volume levels and automatically duck music during calls.</string>
-    <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>StatPulse reads connected Bluetooth device status and battery levels for the Devices panel and Dynamic Island alerts.</string>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>com.statpulse.app.deeplink</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>statpulse</string>
-            </array>
-        </dict>
-    </array>
-</dict>
-</plist>
-EOF
-plutil -lint "$app/Contents/Info.plist" >/dev/null
-
-echo "🔏 Signing $app (identity: ${CODESIGN_IDENTITY:--})..."
-codesign --force --deep --sign "${CODESIGN_IDENTITY:--}" "$app"
-
-echo "🔍 Verifying bundle layout and codesign..."
+identity=${APPLE_SIGNING_IDENTITY:-${CODESIGN_IDENTITY:--}}
+codesign --force --sign "$identity" --identifier fan_actuation_daemon "$helper"
+codesign --force --sign "$identity" --options runtime "$app"
 "$repo_root/scripts/verify-fan-actuation-bundle.sh" "$app"
 
-echo "💿 Creating DMG: $dmg..."
 staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/statpulse-rune-dmg.XXXXXX")
 trap 'rm -rf "$staging_dir"' EXIT
-ditto "$app" "$staging_dir/$product.app"
+ditto "$app" "$staging_dir/StatPulse.app"
 ln -s /Applications "$staging_dir/Applications"
-rm -f "$dmg"
-hdiutil create -volname "$product" -srcfolder "$staging_dir" -ov -format UDZO "$dmg" >/dev/null
-
-echo ""
-echo "✅ StatPulse (Rune) package complete!"
-echo "   App: $app"
-echo "   DMG: $dmg"
+hdiutil create -volname StatPulse -srcfolder "$staging_dir" -ov -format UDZO "$dmg"
+[[ -f "$dmg" && ! -L "$dmg" && -s "$dmg" ]]
+if [[ "$suffix" == universal ]]; then
+  tar -czf "$archive" -C "$bundle/macos" StatPulse.app
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    printf 'dmg=%s\narchive=%s\n' "$dmg" "$archive" >> "$GITHUB_OUTPUT"
+  fi
+  printf 'Archive: %s\n' "$archive"
+fi
+printf 'App: %s\nDMG: %s\n' "$app" "$dmg"

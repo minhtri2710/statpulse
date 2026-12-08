@@ -1,6 +1,6 @@
 [package]
 name = "statpulse-rune"
-version = "1.8.3"
+version.workspace = true
 edition = "2024"
 description = "StatPulse native GPU-rendered UI built on Rune"
 
@@ -16,6 +16,9 @@ rune-motion = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

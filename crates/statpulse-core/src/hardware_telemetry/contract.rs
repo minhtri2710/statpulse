@@ -1,41 +1,35 @@
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
-#[ts(export)]
 pub enum Availability<T> {
     Available { value: T },
     NotPresent,
     Unavailable { reason: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TemperatureReading {
     pub key: String,
     pub label: String,
     pub celsius: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TemperatureReadings {
     pub cpu_celsius: Option<f64>,
     pub gpu_celsius: Option<f64>,
     pub sensors: Vec<TemperatureReading>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum FanMode {
     SystemAuto,
     Manual,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FanReading {
     pub id: usize,
     pub label: String,
@@ -46,8 +40,7 @@ pub struct FanReading {
     pub mode: Option<FanMode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BatteryReading {
     pub charge_percent: Option<i32>,
     pub temperature_celsius: Option<f64>,
@@ -56,8 +49,7 @@ pub struct BatteryReading {
     pub power_watts: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessReading {
     pub name: String,
     pub cpu_percent: f64,
@@ -75,9 +67,8 @@ pub struct ProcessReading {
     pub phys_footprint_mb: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum FanActuationStatus {
     NotRegistered,
     Ready,
@@ -88,8 +79,7 @@ fn default_not_present_processes() -> Availability<Vec<ProcessReading>> {
     Availability::NotPresent
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HardwareTelemetrySnapshot {
     pub temperatures: Availability<TemperatureReadings>,
     pub fans: Availability<Vec<FanReading>>,
@@ -97,7 +87,6 @@ pub struct HardwareTelemetrySnapshot {
     #[serde(default = "default_not_present_processes")]
     pub top_processes: Availability<Vec<ProcessReading>>,
     pub fan_actuation_status: FanActuationStatus,
-    #[ts(type = "number")]
     pub captured_at_unix_ms: u64,
 }
 

@@ -97,7 +97,14 @@ fn workspace_uses_aligned_gutters_and_equal_metric_columns() {
 #[cfg(unix)]
 #[test]
 fn dashboard_grids_reflow_with_available_content_width() {
-    let tiles = ["bento-cpu", "bento-gpu", "bento-mem", "bento-fan", "bento-net", "bento-bat"];
+    let tiles = [
+        "bento-cpu",
+        "bento-gpu",
+        "bento-mem",
+        "bento-fan",
+        "bento-net",
+        "bento-bat",
+    ];
     for (scene, widths) in [("home", [1, 2, 3]), ("island-expanded", [2, 2, 3])] {
         for (size, columns) in ["360x1350", "430x1350", "560x1350"].into_iter().zip(widths) {
             let tree = scene_elements_with_args(scene, &["--size", size]);
@@ -106,11 +113,17 @@ fn dashboard_grids_reflow_with_available_content_width() {
             for (i, key) in tiles.iter().enumerate() {
                 let [x, y, w, _] = scene_rect(&tree, key);
                 let expected_x = gx + (i % columns) as f64 * (expected_width + 8.0);
-                assert!((x - expected_x).abs() <= 0.02, "{scene} {size}: {key} in wrong column");
+                assert!(
+                    (x - expected_x).abs() <= 0.02,
+                    "{scene} {size}: {key} in wrong column"
+                );
                 assert!((w - expected_width).abs() <= 0.02 && w >= 144.0);
                 if i >= columns {
                     let [_, prev_y, _, prev_h] = scene_rect(&tree, tiles[i - columns]);
-                    assert!(y >= prev_y + prev_h + 7.98, "{scene} {size}: {key} overlaps previous row");
+                    assert!(
+                        y >= prev_y + prev_h + 7.98,
+                        "{scene} {size}: {key} overlaps previous row"
+                    );
                 }
             }
         }
@@ -118,13 +131,25 @@ fn dashboard_grids_reflow_with_available_content_width() {
 
     for (scene, grid, first, next) in [
         ("system", "sys-silicon-grid", "sp-cpu", "sp-ane"),
-        ("design", "design-look-grid", "design-look-LiquidGlass", "design-look-Classic"),
+        (
+            "design",
+            "design-look-grid",
+            "design-look-LiquidGlass",
+            "design-look-Classic",
+        ),
         ("island-expanded", "di-nav", "di-tab-home", "di-tab-network"),
     ] {
         let narrow = scene_elements_with_args(scene, &["--size", "360x1350"]);
         let wide = scene_elements_with_args(scene, &["--size", "560x1350"]);
-        assert!(scene_rect(&narrow, next)[1] > scene_rect(&narrow, first)[1], "{grid} must wrap");
-        assert_eq!(scene_rect(&wide, next)[1], scene_rect(&wide, first)[1], "{grid} must share a row when wide");
+        assert!(
+            scene_rect(&narrow, next)[1] > scene_rect(&narrow, first)[1],
+            "{grid} must wrap"
+        );
+        assert_eq!(
+            scene_rect(&wide, next)[1],
+            scene_rect(&wide, first)[1],
+            "{grid} must share a row when wide"
+        );
     }
 }
 
@@ -166,43 +191,67 @@ fn thermal_history_title_clears_range_controls_at_minimum_width() {
 #[test]
 fn dashboard_controls_stay_inside_their_rows_at_minimum_width() {
     let cases: &[(&str, &[(&str, &str)])] = &[
-        ("home", &[
-            ("home-util-strip", "home-health-btn"),
-            ("home-hero-top", "home-thermals-badge"),
-        ]),
-        ("ports", &[
-            ("ports-filters-row", "ports-exposed-badge"),
-            ("port-top-5432-3102", "port-ctr-5432"),
-            ("port-top-5432-3102", "port-kill-5432"),
-        ]),
-        ("system", &[
-            ("sys-switches-row-1", "sw-desktop"),
-            ("sys-cont-0", "sys-cont-0-stop"),
-        ]),
+        (
+            "home",
+            &[
+                ("home-util-strip", "home-health-btn"),
+                ("home-hero-top", "home-thermals-badge"),
+            ],
+        ),
+        (
+            "ports",
+            &[
+                ("ports-filters-row", "ports-exposed-badge"),
+                ("port-top-5432-3102", "port-ctr-5432"),
+                ("port-top-5432-3102", "port-kill-5432"),
+            ],
+        ),
+        (
+            "system",
+            &[
+                ("sys-switches-row-1", "sw-desktop"),
+                ("sys-cont-0", "sys-cont-0-stop"),
+            ],
+        ),
         ("devices", &[("dev-charge-steppers", "dev-cap-up")]),
-        ("agents", &[
-            ("appr-req-1-top", "appr-req-1-deny"),
-            ("agents-llm-0", "agents-llm-0-stop"),
-        ]),
-        ("awake", &[
-            ("awake-presets-1", "awake-stop"),
-            ("awake-focus-presets", "focus-stop"),
-            ("awake-assert-0-top", "awake-assert-0-type"),
-        ]),
-        ("settings", &[
-            ("workspace-mode-options", "layout_dynamic_island"),
-            ("set-tab-options", "set-tab-devices"),
-            ("set-al-thresh-row", "set-al-d-up"),
-            ("set-about-profiles", "set-prof-import"),
-        ]),
+        (
+            "agents",
+            &[
+                ("appr-req-1-top", "appr-req-1-deny"),
+                ("agents-llm-0", "agents-llm-0-stop"),
+            ],
+        ),
+        (
+            "awake",
+            &[
+                ("awake-presets-1", "awake-stop"),
+                ("awake-focus-presets", "focus-stop"),
+                ("awake-assert-0-top", "awake-assert-0-type"),
+            ],
+        ),
+        (
+            "settings",
+            &[
+                ("workspace-mode-options", "layout_dynamic_island"),
+                ("set-tab-options", "set-tab-devices"),
+                ("set-al-thresh-row", "set-al-d-up"),
+                ("set-about-profiles", "set-prof-import"),
+            ],
+        ),
     ];
     for &(scene, controls) in cases {
         let tree = scene_elements_with_args(scene, &["--size", "360x650"]);
         for &(row, control) in controls {
             let [rx, ry, rw, rh] = scene_rect(&tree, row);
             let [x, y, w, h] = scene_rect(&tree, control);
-            assert!(x >= rx && x + w <= rx + rw + 0.02, "{control} overflows {row} horizontally");
-            assert!(y >= ry && y + h <= ry + rh + 0.02, "{control} overflows {row} vertically");
+            assert!(
+                x >= rx && x + w <= rx + rw + 0.02,
+                "{control} overflows {row} horizontally"
+            );
+            assert!(
+                y >= ry && y + h <= ry + rh + 0.02,
+                "{control} overflows {row} vertically"
+            );
         }
     }
 }
@@ -213,8 +262,14 @@ fn long_content_stays_readable_at_minimum_width() {
     let assert_inside = |tree: &serde_json::Value, container: &str, item: &str| {
         let [cx, cy, cw, ch] = scene_rect(tree, container);
         let [x, y, w, h] = scene_rect(tree, item);
-        assert!(x >= cx && x + w <= cx + cw + 0.02, "{item} overflows {container} horizontally");
-        assert!(y >= cy && y + h <= cy + ch + 0.02, "{item} overflows {container} vertically");
+        assert!(
+            x >= cx && x + w <= cx + cw + 0.02,
+            "{item} overflows {container} horizontally"
+        );
+        assert!(
+            y >= cy && y + h <= cy + ch + 0.02,
+            "{item} overflows {container} vertically"
+        );
     };
 
     let system = scene_elements_with_args("system", &["--size", "360x1350"]);
@@ -226,19 +281,34 @@ fn long_content_stays_readable_at_minimum_width() {
             .iter()
             .find(|element| element["key"] == key)
             .unwrap();
-        assert_eq!(pill["role"], "status", "{key} should retain the badge's live role");
+        assert_eq!(
+            pill["role"], "status",
+            "{key} should retain the badge's live role"
+        );
         assert_inside(&system, "sys-brew-pkgs", &key);
         assert_inside(&system, &key, &format!("{key}-name"));
     }
     let [_, first_y, _, _] = scene_rect(&system, "sys-brew-pkg-0");
     let [_, last_y, _, last_height] = scene_rect(&system, "sys-brew-pkg-5");
-    assert!(last_y > first_y && last_height > 20.0, "long package names must wrap");
+    assert!(
+        last_y > first_y && last_height > 20.0,
+        "long package names must wrap"
+    );
 
     let apps = scene_elements_with_args("apps", &["--size", "360x650"]);
-    for item in ["apps-name-1", "apps-quit-1", "apps-cnt-1", "apps-paused-1", "apps-stats-1"] {
+    for item in [
+        "apps-name-1",
+        "apps-quit-1",
+        "apps-cnt-1",
+        "apps-paused-1",
+        "apps-stats-1",
+    ] {
         assert_inside(&apps, "apps-row-1-3180", item);
     }
-    assert!(scene_rect(&apps, "apps-stats-1")[3] > 24.0, "process metadata must wrap");
+    assert!(
+        scene_rect(&apps, "apps-stats-1")[3] > 24.0,
+        "process metadata must wrap"
+    );
 
     let agents = scene_elements_with_args("agents", &["--size", "360x650"]);
     let [label_x, _, label_width, label_height] = scene_rect(&agents, "agents-bridge-srv-lbl");
@@ -253,7 +323,10 @@ fn long_content_stays_readable_at_minimum_width() {
         let switch = format!("{key}-sw");
         let [label_x, _, label_width, _] = scene_rect(&settings, &label);
         let [switch_x, ..] = scene_rect(&settings, &switch);
-        assert!(switch_x - (label_x + label_width) >= 7.98, "{key} has no label-to-switch gap");
+        assert!(
+            switch_x - (label_x + label_width) >= 7.98,
+            "{key} has no label-to-switch gap"
+        );
         assert_inside(&settings, key, &switch);
     }
 }
@@ -287,10 +360,17 @@ fn unavailable_and_stale_sources_explain_what_to_do() {
             elements.iter().find(|e| e["key"] == key).unwrap()
         };
         assert_eq!(element("badge")["text"], badge);
-        assert!(element("reason")["text"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            element("reason")["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert_eq!(element("action")["role"], "button");
         if scene == "home-no-smc" {
-            let footer = elements.iter().find(|e| e["key"] == "shell-footer-smc-lbl").unwrap();
+            let footer = elements
+                .iter()
+                .find(|e| e["key"] == "shell-footer-smc-lbl")
+                .unwrap();
             assert_eq!(footer["text"], "SMC: Limited");
         }
     }

@@ -13,7 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MENU_BAR_STYLES: &[(&str, &str, MenuBarStyle)] = &[
-    ("style_compact_text", "Compact Temp", MenuBarStyle::CompactText),
+    (
+        "style_compact_text",
+        "Compact Temp",
+        MenuBarStyle::CompactText,
+    ),
     (
         "style_combined_temp_fan",
         "Temp + Fan RPM",
@@ -97,14 +101,13 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     let prefs = &data.preferences;
     let mode = data.policy_settings.mode.clone();
     let awake = &data.awake;
-    let is_indefinite =
-        awake.keep_awake_active && awake.duration_seconds.is_none() && awake.auto_rule_reason.is_none();
+    let is_indefinite = awake.keep_awake_active
+        && awake.duration_seconds.is_none()
+        && awake.auto_rule_reason.is_none();
 
     let style_items: Vec<TrayItem> = MENU_BAR_STYLES
         .iter()
-        .map(|(id, label, style)| {
-            TrayItem::check(*id, *label, prefs.menu_bar_style == *style)
-        })
+        .map(|(id, label, style)| TrayItem::check(*id, *label, prefs.menu_bar_style == *style))
         .collect();
 
     let thermal_submenu = TrayItem::submenu(
@@ -138,9 +141,9 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
 
     let layout_submenu = TrayItem::submenu(
         workspace::TITLE,
-        workspace::MODES.iter().map(|mode| {
-            TrayItem::check(mode.id, mode.label, prefs.layout_density == mode.density)
-        }),
+        workspace::MODES
+            .iter()
+            .map(|mode| TrayItem::check(mode.id, mode.label, prefs.layout_density == mode.density)),
     );
 
     let style_submenu = TrayItem::submenu("Menu Bar Style", style_items);
@@ -362,10 +365,7 @@ pub fn build_tray(
     initial.preferences.layout_density = runtime.layout_density();
     let spec = TraySpec::new(
         statpulse_core::BUNDLE_ID,
-        menu_bar::format_temperature(
-            initial.cpu_celsius(),
-            initial.preferences.temperature_unit,
-        ),
+        menu_bar::format_temperature(initial.cpu_celsius(), initial.preferences.temperature_unit),
         presentation_tray_icon(&initial),
     )
     .tooltip("StatPulse — macOS System, Developer & Thermal Monitor")
@@ -401,10 +401,7 @@ pub fn handle_tray_event(
             }
         }
         TrayEvent::Menu(id) => match id.as_str() {
-            "quit" => {
-                runtime.shutdown();
-                app_handle.quit();
-            }
+            "quit" => app_handle.quit(),
             "show" => {
                 toggle_popover_window(runtime, app_handle, tray_slot);
             }
@@ -501,9 +498,10 @@ pub fn handle_tray_event(
                 let rt = runtime.clone();
                 std::thread::spawn(move || {
                     let current = rt.snapshot_live().preferences.traffic_light_menu_bar;
-                    let _ = rt.apply_preference(
-                        ApplicationPreferenceChange::SetTrafficLightMenuBar { value: !current },
-                    );
+                    let _ =
+                        rt.apply_preference(ApplicationPreferenceChange::SetTrafficLightMenuBar {
+                            value: !current,
+                        });
                 });
             }
             _ => {
@@ -511,9 +509,9 @@ pub fn handle_tray_event(
                     let style = *style;
                     let rt = runtime.clone();
                     std::thread::spawn(move || {
-                        let _ = rt.apply_preference(
-                            ApplicationPreferenceChange::SetMenuBarStyle { value: style },
-                        );
+                        let _ = rt.apply_preference(ApplicationPreferenceChange::SetMenuBarStyle {
+                            value: style,
+                        });
                     });
                 }
             }
@@ -522,7 +520,7 @@ pub fn handle_tray_event(
     }
 }
 
-fn toggle_popover_window(
+pub(crate) fn toggle_popover_window(
     runtime: &Arc<StatPulseRuntime>,
     app_handle: &AppHandle<AppState>,
     tray_slot: &Arc<Mutex<Option<Tray>>>,
@@ -595,8 +593,7 @@ fn display_bounds_in_points(display: &Display) -> [f64; 4] {
     }
     let (x, y) = display.position;
     let (w, h) = display.size;
-    [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]
-        .map(|value| value / display.scale)
+    [f64::from(x), f64::from(y), f64::from(w), f64::from(h)].map(|value| value / display.scale)
 }
 
 #[derive(Debug, PartialEq)]

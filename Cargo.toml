@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/statpulse-core", "crates/statpulse-rune"]
-exclude = ["src-tauri"]
+
+[workspace.package]
+version = "1.8.3"
 
 [profile.release]
 opt-level = "s"
@@ -20,7 +22,6 @@ opt-level = 2
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }

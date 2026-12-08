@@ -16,8 +16,8 @@ pub mod volume;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use rune::{
-    Color, El, Family, LineCap, Shadow, Shape, ShapeGradient, TextStyle, canvas_with, col, el,
-    row, text,
+    Color, El, Family, LineCap, Shadow, Shape, ShapeGradient, TextStyle, canvas_with, col, el, row,
+    text,
 };
 use rune_motion::motion;
 
@@ -39,7 +39,10 @@ pub fn page(key: &'static str) -> El {
 }
 
 pub fn responsive_grid(key: &'static str, min_tile_width: f32) -> El {
-    el().key(key).w_full().auto_fit_columns(min_tile_width).gap(SPACE_MD)
+    el().key(key)
+        .w_full()
+        .auto_fit_columns(min_tile_width)
+        .gap(SPACE_MD)
 }
 
 pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
@@ -160,7 +163,8 @@ pub fn action_chip(
     };
     let fg = if active { tint } else { palette.text_tertiary };
 
-    row().key(key_s.clone())
+    row()
+        .key(key_s.clone())
         .role("button")
         .label(label.clone())
         .focusable(true)
@@ -168,7 +172,11 @@ pub fn action_chip(
         .px(SPACE_MD)
         .min_h(CONTROL_HEIGHT)
         .center()
-        .radius(if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS })
+        .radius(if palette.pill_buttons {
+            999.0
+        } else {
+            CONTROL_RADIUS
+        })
         .fill(bg)
         .hover(hover_bg)
         .border(1.0, border)
@@ -211,7 +219,13 @@ pub fn progress_bar(
 pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> Shape {
     let valid: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if values.len() < 2 || w <= 2.0 || h <= 2.0 {
-        return Shape::new().line([0.0, h * 0.5], [w, h * 0.5], 1.5, LineCap::Round, accent.alpha(0.35));
+        return Shape::new().line(
+            [0.0, h * 0.5],
+            [w, h * 0.5],
+            1.5,
+            LineCap::Round,
+            accent.alpha(0.35),
+        );
     }
 
     let mut min_v = f32::INFINITY;
@@ -226,13 +240,17 @@ pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> S
     let pad_bot = 2.0;
     let usable_w = (w - pad_x * 2.0).max(1.0);
     let usable_h = (h - pad_top - pad_bot).max(1.0);
-    let points: Vec<_> = values.iter().enumerate().map(|(i, &v)| {
-        v.is_finite().then(|| {
-            let norm = ((v - min_v) / span).clamp(0.0, 1.0);
-            let x = pad_x + (i as f32 / (values.len() - 1) as f32) * usable_w;
-            [x, pad_top + (1.0 - norm) * usable_h]
+    let points: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            v.is_finite().then(|| {
+                let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+                let x = pad_x + (i as f32 / (values.len() - 1) as f32) * usable_w;
+                [x, pad_top + (1.0 - norm) * usable_h]
+            })
         })
-    }).collect();
+        .collect();
     let mut shape = Shape::new();
     for run in points.split(Option::is_none).filter(|run| !run.is_empty()) {
         let pts: Vec<_> = run.iter().copied().flatten().collect();
@@ -240,10 +258,12 @@ pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> S
         if pts.len() >= 2 {
             let mut area = pts.clone();
             area.extend([[last[0], h], [pts[0][0], h]]);
-            shape = shape.fill_gradient(
-                area,
-                ShapeGradient::vertical(accent.alpha(0.28), accent.alpha(0.0)),
-            ).stroke(pts, 1.5, accent);
+            shape = shape
+                .fill_gradient(
+                    area,
+                    ShapeGradient::vertical(accent.alpha(0.28), accent.alpha(0.0)),
+                )
+                .stroke(pts, 1.5, accent);
         }
         shape = shape.rounded_rect([last[0] - 2.0, last[1] - 2.0, 4.0, 4.0], 2.0, accent);
     }
@@ -269,12 +289,7 @@ pub fn mini_sparkline(
             .w_full()
             .h(18.0)
             .items_end()
-            .child(
-                el().w_full()
-                    .h(1.5)
-                    .radius(1.0)
-                    .fill(palette.card_border),
-            );
+            .child(el().w_full().h(1.5).radius(1.0).fill(palette.card_border));
     }
 
     canvas_with(move |[w, h], _scale| build_sparkline_shape(&tail, accent, w, h))
@@ -321,7 +336,12 @@ mod tests {
 
     #[test]
     fn sparkline_keeps_an_empty_span_between_readings() {
-        let gapped = build_sparkline_shape(&[10.0, 12.0, f32::NAN, 11.0, 13.0], Color::WHITE, 100.0, 18.0);
+        let gapped = build_sparkline_shape(
+            &[10.0, 12.0, f32::NAN, 11.0, 13.0],
+            Color::WHITE,
+            100.0,
+            18.0,
+        );
         assert_eq!(gapped.ops.len(), 6, "two independently drawn runs");
         assert!(build_sparkline_shape(&[f32::NAN; 3], Color::WHITE, 100.0, 18.0).is_empty());
     }

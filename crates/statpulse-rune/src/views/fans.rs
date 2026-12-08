@@ -3,9 +3,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{action_chip, card, page, section_head, text_style};
-use rune::{
-    Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text,
-};
+use rune::{Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
 use statpulse_core::menu_bar;
@@ -66,12 +64,23 @@ pub fn build_thermal_curve_shape(
 
     if let Some(cpu) = live_cpu_c {
         let cx = x_for_temp(cpu);
-        shape = shape.line([cx, pad], [cx, pad + plot_h], 1.25, LineCap::Round, warn_col);
+        shape = shape.line(
+            [cx, pad],
+            [cx, pad + plot_h],
+            1.25,
+            LineCap::Round,
+            warn_col,
+        );
     }
     shape
 }
 
-pub fn validate_rule_bounds(low_c: f64, high_c: f64, min_pct: u8, max_pct: u8) -> Result<(), &'static str> {
+pub fn validate_rule_bounds(
+    low_c: f64,
+    high_c: f64,
+    min_pct: u8,
+    max_pct: u8,
+) -> Result<(), &'static str> {
     if !(25.0..=95.0).contains(&low_c) || !(35.0..=105.0).contains(&high_c) || high_c <= low_c {
         return Err("High temp must exceed low temp (25–105°C)");
     }
@@ -108,7 +117,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     };
 
     let policy_card = card("fans-policy-card", palette)
-        .child(section_head("fans-policy-head", "Thermal Policy", Some(blast_btn), palette))
+        .child(section_head(
+            "fans-policy-head",
+            "Thermal Policy",
+            Some(blast_btn),
+            palette,
+        ))
         .child(
             row()
                 .key("fans-policy-row")
@@ -155,18 +169,38 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .w_full()
         .flex_wrap()
         .gap(4.0)
-        .child(action_chip("win-2m", "2m", win == "2m", None, palette, |s| {
-            s.set_history_window("2m")
-        }))
-        .child(action_chip("win-1h", "1h", win == "1h", None, palette, |s| {
-            s.set_history_window("1h")
-        }))
-        .child(action_chip("win-24h", "24h", win == "24h", None, palette, |s| {
-            s.set_history_window("24h")
-        }))
-        .child(action_chip("win-7d", "7d", win == "7d", None, palette, |s| {
-            s.set_history_window("7d")
-        }))
+        .child(action_chip(
+            "win-2m",
+            "2m",
+            win == "2m",
+            None,
+            palette,
+            |s| s.set_history_window("2m"),
+        ))
+        .child(action_chip(
+            "win-1h",
+            "1h",
+            win == "1h",
+            None,
+            palette,
+            |s| s.set_history_window("1h"),
+        ))
+        .child(action_chip(
+            "win-24h",
+            "24h",
+            win == "24h",
+            None,
+            palette,
+            |s| s.set_history_window("24h"),
+        ))
+        .child(action_chip(
+            "win-7d",
+            "7d",
+            win == "7d",
+            None,
+            palette,
+            |s| s.set_history_window("7d"),
+        ))
         .child(action_chip(
             "win-rec",
             if data.recording_active {
@@ -352,7 +386,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let (curve_lo, curve_hi, curve_min_p, curve_max_p) = if s.rule_editor_open {
         (s.rule_low_c, s.rule_high_c, s.rule_min_pct, s.rule_max_pct)
     } else if let Some(r) = preview_rule {
-        (r.low_celsius, r.high_celsius, r.min_fan_percent, r.max_fan_percent)
+        (
+            r.low_celsius,
+            r.high_celsius,
+            r.min_fan_percent,
+            r.max_fan_percent,
+        )
     } else {
         (55.0, 85.0, 25, 100)
     };
@@ -367,7 +406,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             format!("Custom Curves ({})", data.policy_settings.rules.len()),
             Some(action_chip(
                 "fans-rule-new-btn",
-                if s.rule_editor_open { "Close" } else { "+ New Rule" },
+                if s.rule_editor_open {
+                    "Close"
+                } else {
+                    "+ New Rule"
+                },
                 s.rule_editor_open,
                 None,
                 palette,
@@ -444,8 +487,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     if s.rule_editor_open {
         let valid_err =
-            validate_rule_bounds(s.rule_low_c, s.rule_high_c, s.rule_min_pct, s.rule_max_pct)
-                .err();
+            validate_rule_bounds(s.rule_low_c, s.rule_high_c, s.rule_min_pct, s.rule_max_pct).err();
         rules_card = rules_card.child(
             col()
                 .key("fans-rule-editor")
@@ -508,18 +550,48 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             row()
                                 .key("fans-rule-steppers")
                                 .gap(4.0)
-                                .child(action_chip("rule-lo-dn", "Lo-", false, None, palette, |s| {
-                                    s.rule_low_c = (s.rule_low_c - 5.0).max(30.0);
-                                }))
-                                .child(action_chip("rule-lo-up", "Lo+", false, None, palette, |s| {
-                                    s.rule_low_c = (s.rule_low_c + 5.0).min(s.rule_high_c - 5.0);
-                                }))
-                                .child(action_chip("rule-hi-dn", "Hi-", false, None, palette, |s| {
-                                    s.rule_high_c = (s.rule_high_c - 5.0).max(s.rule_low_c + 5.0);
-                                }))
-                                .child(action_chip("rule-hi-up", "Hi+", false, None, palette, |s| {
-                                    s.rule_high_c = (s.rule_high_c + 5.0).min(100.0);
-                                })),
+                                .child(action_chip(
+                                    "rule-lo-dn",
+                                    "Lo-",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_low_c = (s.rule_low_c - 5.0).max(30.0);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-lo-up",
+                                    "Lo+",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_low_c =
+                                            (s.rule_low_c + 5.0).min(s.rule_high_c - 5.0);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-hi-dn",
+                                    "Hi-",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_high_c =
+                                            (s.rule_high_c - 5.0).max(s.rule_low_c + 5.0);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-hi-up",
+                                    "Hi+",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_high_c = (s.rule_high_c + 5.0).min(100.0);
+                                    },
+                                )),
                         ),
                 )
                 .child(
@@ -538,18 +610,47 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             row()
                                 .key("fans-rule-pct-steppers")
                                 .gap(4.0)
-                                .child(action_chip("rule-min-dn", "Min-", false, None, palette, |s| {
-                                    s.rule_min_pct = s.rule_min_pct.saturating_sub(10);
-                                }))
-                                .child(action_chip("rule-min-up", "Min+", false, None, palette, |s| {
-                                    s.rule_min_pct = (s.rule_min_pct + 10).min(s.rule_max_pct);
-                                }))
-                                .child(action_chip("rule-max-dn", "Max-", false, None, palette, |s| {
-                                    s.rule_max_pct = s.rule_max_pct.saturating_sub(10).max(s.rule_min_pct);
-                                }))
-                                .child(action_chip("rule-max-up", "Max+", false, None, palette, |s| {
-                                    s.rule_max_pct = (s.rule_max_pct + 10).min(100);
-                                })),
+                                .child(action_chip(
+                                    "rule-min-dn",
+                                    "Min-",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_min_pct = s.rule_min_pct.saturating_sub(10);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-min-up",
+                                    "Min+",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_min_pct = (s.rule_min_pct + 10).min(s.rule_max_pct);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-max-dn",
+                                    "Max-",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_max_pct =
+                                            s.rule_max_pct.saturating_sub(10).max(s.rule_min_pct);
+                                    },
+                                ))
+                                .child(action_chip(
+                                    "rule-max-up",
+                                    "Max+",
+                                    false,
+                                    None,
+                                    palette,
+                                    |s| {
+                                        s.rule_max_pct = (s.rule_max_pct + 10).min(100);
+                                    },
+                                )),
                         ),
                 )
                 .child(

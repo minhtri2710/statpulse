@@ -11,14 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use ts_rs::TS;
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentSessionItem {
     pub agent_name: String,
     pub primary_pid: u32,
@@ -40,8 +38,7 @@ pub struct AgentSessionItem {
     pub last_tool: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LaunchAgentItem {
     pub label: String,
     pub plist_path: String,
@@ -54,28 +51,24 @@ pub struct LaunchAgentItem {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuickSwitchState {
     pub dark_mode: bool,
     pub show_hidden_files: bool,
     pub show_desktop_icons: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OrphanedProcessItem {
     pub pid: u32,
     pub name: String,
     pub command: String,
     pub cpu_percent: f64,
     pub memory_mb: f64,
-    #[ts(type = "number | null")]
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProcessInspection {
     pub pid: u32,
     pub name: String,
@@ -99,8 +92,7 @@ fn default_ollama_runtime() -> String {
     "Ollama".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OllamaModelItem {
     pub name: String,
     pub id: String,
@@ -111,44 +103,31 @@ pub struct OllamaModelItem {
     pub runtime: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiModelUsageBreakdown {
     pub model: String,
-    #[ts(type = "number")]
     pub tokens_24h: u64,
     pub cost_usd_24h: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiProjectUsageBreakdown {
     pub project: String,
-    #[ts(type = "number")]
     pub tokens_24h: u64,
     pub cost_usd_24h: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiTokenUsageSummary {
-    #[ts(type = "number")]
     #[serde(default)]
     pub window_1h_tokens: u64,
-    #[ts(type = "number")]
     pub window_5h_tokens: u64,
-    #[ts(type = "number")]
     pub window_24h_tokens: u64,
-    #[ts(type = "number")]
     #[serde(default)]
     pub window_7d_tokens: u64,
-    #[ts(type = "number")]
     pub input_tokens_24h: u64,
-    #[ts(type = "number")]
     pub output_tokens_24h: u64,
-    #[ts(type = "number")]
     pub cache_read_tokens_24h: u64,
-    #[ts(type = "number")]
     #[serde(default)]
     pub cache_write_tokens_24h: u64,
     #[serde(default)]
@@ -156,7 +135,6 @@ pub struct AiTokenUsageSummary {
     pub estimated_cost_usd_24h: f64,
     #[serde(default)]
     pub estimated_cost_usd_7d: f64,
-    #[ts(type = "number | null")]
     #[serde(default)]
     pub window_5h_reset_in_secs: Option<u64>,
     pub active_sessions_24h: u32,
@@ -167,19 +145,16 @@ pub struct AiTokenUsageSummary {
     pub by_project: Vec<AiProjectUsageBreakdown>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LlmBenchmarkResult {
     pub model: String,
     pub runtime: String,
     pub tokens: u32,
-    #[ts(type = "number")]
     pub elapsed_ms: u64,
     pub tokens_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitWorktreeItem {
     pub path: String,
     pub branch: String,
@@ -189,8 +164,7 @@ pub struct GitWorktreeItem {
     pub active_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContainerItem {
     pub id: String,
     pub name: String,
@@ -1945,8 +1919,7 @@ pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<String, String
     Ok(format!("Opened in {app_name}"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserScriptCommand {
     pub id: String,
     pub title: String,

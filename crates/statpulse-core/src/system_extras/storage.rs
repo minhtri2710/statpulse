@@ -6,10 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DiskMetrics {
     pub total_gb: f64,
     pub used_gb: f64,
@@ -23,8 +21,7 @@ pub struct DiskMetrics {
     pub purgeable_gb: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RebuildableCacheItem {
     pub id: String,
     pub label: String,
@@ -34,26 +31,22 @@ pub struct RebuildableCacheItem {
     pub age_days: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiskBenchmarkResult {
     pub write_mb_per_sec: f64,
     pub read_mb_per_sec: f64,
     pub test_size_mb: u32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SsdHealthMetrics {
     pub smart_status: String,
-    #[ts(type = "number | null")]
     pub wear_used_percent: Option<u8>,
     pub data_written_tb: Option<f64>,
     pub device_model: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HomebrewOutdatedInfo {
     pub count: u32,
     pub packages: Vec<String>,

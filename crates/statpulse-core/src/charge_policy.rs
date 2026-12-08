@@ -2,10 +2,8 @@ use crate::application_preferences::contract::ChargeLimitPreferences;
 use crate::fan_actuation::client;
 use crate::hardware_telemetry::contract::BatteryReading;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChargeControlState {
     pub supported: bool,
     pub backend: String,

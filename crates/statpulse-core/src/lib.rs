@@ -10,6 +10,8 @@ pub mod hardware_telemetry;
 pub mod macos_bridge;
 pub mod mcp;
 pub mod menu_bar;
+#[cfg(test)]
+mod perf_probe;
 pub mod ports;
 pub mod power_management;
 pub mod proc_info;
@@ -23,8 +25,8 @@ pub mod thermal_policy;
 use fan_actuation::client;
 use hardware_telemetry::contract::HardwareTelemetrySnapshot;
 
-pub const APP_VERSION: &str = env!("STATPULSE_VERSION");
-pub const BUNDLE_ID: &str = env!("STATPULSE_BUNDLE_ID");
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUNDLE_ID: &str = "com.statpulse.app";
 
 pub fn telemetry_snapshot() -> HardwareTelemetrySnapshot {
     hardware_telemetry::capture_now(client::cached_status())

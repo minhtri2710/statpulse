@@ -8,7 +8,8 @@ use rune_kit::{Badge, BadgeVariant, Kit, LineChart};
 
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let Some(extras) = &data.extras else {
-        return card("net-loading", palette).child(Status::Waiting.render("net-source-status", palette));
+        return card("net-loading", palette)
+            .child(Status::Waiting.render("net-source-status", palette));
     };
 
     let net = &extras.network;
@@ -41,21 +42,17 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         )
     };
 
-    let mut status_badges = row()
-        .key("net-badges")
-        .gap(6.0)
-        .center_y()
-        .child(
-            el().key("net-iface-badge").child(
-                Badge::new(interface_label)
-                    .variant(if interface_label != net.interface {
-                        BadgeVariant::Danger
-                    } else {
-                        BadgeVariant::Success
-                    })
-                    .build(kit),
-            ),
-        );
+    let mut status_badges = row().key("net-badges").gap(6.0).center_y().child(
+        el().key("net-iface-badge").child(
+            Badge::new(interface_label)
+                .variant(if interface_label != net.interface {
+                    BadgeVariant::Danger
+                } else {
+                    BadgeVariant::Success
+                })
+                .build(kit),
+        ),
+    );
 
     if net.vpn_active {
         status_badges = status_badges.child(
@@ -73,7 +70,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     let mut summary_card = card("net-summary-card", palette)
-        .child(section_head("net-summary-head", "Network Throughput", Some(speed_btn), palette))
+        .child(section_head(
+            "net-summary-head",
+            "Network Throughput",
+            Some(speed_btn),
+            palette,
+        ))
         .child(
             row()
                 .key("net-stats-row")
@@ -97,7 +99,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             "Local IP / Session Totals",
             format!(
                 "{}  ·  ↓ {:.2} GB / ↑ {:.2} GB",
-                if net.local_ip.is_empty() { "—" } else { &net.local_ip },
+                if net.local_ip.is_empty() {
+                    "—"
+                } else {
+                    &net.local_ip
+                },
                 net.total_rx_gb,
                 net.total_tx_gb
             ),
@@ -122,8 +128,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     // 2. Network history chart (from history_samples)
-    if let Some(status) = Status::sampled(net.counter_sample, "Could not read the network interface counters.")
-        .or_else(|| (net.local_ip == "Offline").then_some(Status::Offline))
+    if let Some(status) = Status::sampled(
+        net.counter_sample,
+        "Could not read the network interface counters.",
+    )
+    .or_else(|| (net.local_ip == "Offline").then_some(Status::Offline))
     {
         summary_card = summary_card.child(status.render("net-source-status", palette));
     }
@@ -144,7 +153,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
         Some(
             card("net-chart-card", palette)
-                .child(section_head("net-chart-head", "Throughput History (KB/s)", None, palette))
+                .child(section_head(
+                    "net-chart-head",
+                    "Throughput History (KB/s)",
+                    None,
+                    palette,
+                ))
                 .child(
                     el().key("net-chart-box").w_full().child(
                         LineChart::new("net-rx-tx-chart")
@@ -176,7 +190,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             .child(kv_row(
                 "net-speed-dl",
                 "Download / Upload",
-                format!("{:.1} Mbps  /  {:.1} Mbps", res.download_mbps, res.upload_mbps),
+                format!(
+                    "{:.1} Mbps  /  {:.1} Mbps",
+                    res.download_mbps, res.upload_mbps
+                ),
                 palette.good,
                 palette,
             ))
@@ -192,14 +209,27 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     // 4. Wi-Fi Diagnostics
     let wifi = &net.wifi;
     let mut wifi_card = card("net-wifi-card", palette)
-        .child(section_head("net-wifi-head", "Wi-Fi Diagnostics", None, palette))
+        .child(section_head(
+            "net-wifi-head",
+            "Wi-Fi Diagnostics",
+            None,
+            palette,
+        ))
         .child(kv_row(
             "net-wifi-phy",
             "Channel / PHY",
             format!(
                 "{} · {}",
-                if wifi.channel.is_empty() { "—" } else { &wifi.channel },
-                if wifi.phy_mode.is_empty() { "—" } else { &wifi.phy_mode }
+                if wifi.channel.is_empty() {
+                    "—"
+                } else {
+                    &wifi.channel
+                },
+                if wifi.phy_mode.is_empty() {
+                    "—"
+                } else {
+                    &wifi.phy_mode
+                }
             ),
             palette.text,
             palette,
@@ -209,9 +239,15 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             "RSSI / Noise / SNR",
             format!(
                 "{} dBm / {} dBm / {} dB",
-                wifi.rssi_dbm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                wifi.noise_dbm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                wifi.snr_db.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+                wifi.rssi_dbm
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                wifi.noise_dbm
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                wifi.snr_db
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into())
             ),
             palette.text,
             palette,
@@ -224,19 +260,25 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 wifi.tx_rate_mbps
                     .map(|r| format!("{r} Mbps"))
                     .unwrap_or_else(|| "—".into()),
-                if wifi.security.is_empty() { "—" } else { &wifi.security }
+                if wifi.security.is_empty() {
+                    "—"
+                } else {
+                    &wifi.security
+                }
             ),
             palette.text_secondary,
             palette,
         ));
 
-    let wifi_status = Status::sampled_with_max_age(
-        net.wifi_sample, "Could not read Wi-Fi diagnostics.", 25_000,
-    ).or_else(|| {
-        (wifi.channel.is_empty() && wifi.phy_mode.is_empty() && wifi.rssi_dbm.is_none()
-            && wifi.tx_rate_mbps.is_none())
-            .then_some(Status::Absent("No active Wi-Fi diagnostics reported."))
-    });
+    let wifi_status =
+        Status::sampled_with_max_age(net.wifi_sample, "Could not read Wi-Fi diagnostics.", 25_000)
+            .or_else(|| {
+                (wifi.channel.is_empty()
+                    && wifi.phy_mode.is_empty()
+                    && wifi.rssi_dbm.is_none()
+                    && wifi.tx_rate_mbps.is_none())
+                .then_some(Status::Absent("No active Wi-Fi diagnostics reported."))
+            });
     if let Some(status) = wifi_status {
         wifi_card = wifi_card.child(status.render("net-wifi-source-status", palette));
     }
@@ -244,7 +286,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     // 5. Tailscale & SSH Tunnels
     let ts = &net.tailscale;
     let mut overlay_card = card("net-overlay-card", palette)
-        .child(section_head("net-overlay-head", "Tailscale & SSH Tunnels", None, palette))
+        .child(section_head(
+            "net-overlay-head",
+            "Tailscale & SSH Tunnels",
+            None,
+            palette,
+        ))
         .child(kv_row(
             "net-ts-status",
             "Tailscale",
@@ -262,22 +309,35 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             } else {
                 "Stopped".into()
             },
-            if ts.running { palette.good } else { palette.text_secondary },
+            if ts.running {
+                palette.good
+            } else {
+                palette.text_secondary
+            },
             palette,
         ));
 
     if let Some(status) = Status::sampled_with_max_age(
-        net.tailscale_sample, "Could not read Tailscale status.", 90_000,
+        net.tailscale_sample,
+        "Could not read Tailscale status.",
+        90_000,
     ) {
         overlay_card = overlay_card.child(status.render("net-tailscale-source-status", palette));
     }
     let tunnel_status = Status::sampled_with_max_age(
-        net.tunnel_sample, "Could not scan running processes for tunnels.", 25_000,
+        net.tunnel_sample,
+        "Could not scan running processes for tunnels.",
+        25_000,
     );
     let has_tunnel_status = tunnel_status.is_some();
     if let Some(status) = tunnel_status {
         overlay_card = overlay_card
-            .child(section_head("net-tunnel-head", "SSH & Other Tunnels", None, palette))
+            .child(section_head(
+                "net-tunnel-head",
+                "SSH & Other Tunnels",
+                None,
+                palette,
+            ))
             .child(status.render("net-tunnel-source-status", palette));
     }
     if net.ssh_tunnels.is_empty() && !has_tunnel_status {

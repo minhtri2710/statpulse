@@ -36,21 +36,28 @@ pub fn remember(handle: &WindowHandle, restore: bool) {
 
 fn fit_frame(frame: NSRect, areas: &[NSRect]) -> Option<NSRect> {
     let overlap = |area: &NSRect| {
-        let w = (frame.origin.x + frame.size.width)
-            .min(area.origin.x + area.size.width)
+        let w = (frame.origin.x + frame.size.width).min(area.origin.x + area.size.width)
             - frame.origin.x.max(area.origin.x);
-        let h = (frame.origin.y + frame.size.height)
-            .min(area.origin.y + area.size.height)
+        let h = (frame.origin.y + frame.size.height).min(area.origin.y + area.size.height)
             - frame.origin.y.max(area.origin.y);
         w.max(0.0) * h.max(0.0)
     };
-    let area = areas.iter().rev().max_by(|a, b| overlap(a).total_cmp(&overlap(b)))?;
+    let area = areas
+        .iter()
+        .rev()
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))?;
     let width = frame.size.width.min(area.size.width);
     let height = frame.size.height.min(area.size.height);
     Some(NSRect::new(
         NSPoint::new(
-            frame.origin.x.clamp(area.origin.x, area.origin.x + area.size.width - width),
-            frame.origin.y.clamp(area.origin.y, area.origin.y + area.size.height - height),
+            frame
+                .origin
+                .x
+                .clamp(area.origin.x, area.origin.x + area.size.width - width),
+            frame
+                .origin
+                .y
+                .clamp(area.origin.y, area.origin.y + area.size.height - height),
         ),
         NSSize::new(width, height),
     ))
@@ -66,7 +73,10 @@ mod tests {
 
     #[test]
     fn restored_frame_fits_the_most_overlapped_visible_screen_or_primary() {
-        let screens = [rect(0.0, 30.0, 1200.0, 800.0), rect(-900.0, 50.0, 900.0, 600.0)];
+        let screens = [
+            rect(0.0, 30.0, 1200.0, 800.0),
+            rect(-900.0, 50.0, 900.0, 600.0),
+        ];
         assert_eq!(
             fit_frame(rect(-850.0, 400.0, 500.0, 550.0), &screens),
             Some(rect(-850.0, 100.0, 500.0, 550.0))

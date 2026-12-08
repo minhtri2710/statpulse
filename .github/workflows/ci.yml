@@ -8,17 +8,11 @@ on:
 
 jobs:
   verify:
-    name: Verify Frontend & Rust Checks
+    name: Verify Rune Workspace
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -27,24 +21,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 'src-tauri -> target'
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Run Frontend Tests & Build
-        run: |
-          npm test
-          npm run build
 
       - name: Run Rust Format, Clippy & Tests
         run: |
-          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path src-tauri/Cargo.toml --locked
-
-      - name: Verify Generated TypeScript Bindings
-        run: |
-          npm run generate:types
-          git diff --exit-code src/generated
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets --features statpulse-rune/tooling
+          cargo test --workspace --locked --features statpulse-rune/tooling

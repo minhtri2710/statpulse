@@ -3,8 +3,8 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{
-    DETAIL_SIZE, SPACE_SM, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page, section_head,
-    text_style,
+    DETAIL_SIZE, SPACE_SM, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page,
+    section_head, text_style,
 };
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
@@ -128,10 +128,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         for item in orphaned.iter().take(4) {
             let pid = item.pid;
             let name = item.name.clone();
-            let port_txt = item
-                .port
-                .map(|p| format!(" :{p}"))
-                .unwrap_or_default();
+            let port_txt = item.port.map(|p| format!(" :{p}")).unwrap_or_default();
             orphan_card = orphan_card.child(
                 row()
                     .key(format!("apps-orphan-{}", item.pid))
@@ -164,7 +161,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 3. Running process list
     let mut list_card = card("apps-list-card", palette);
-    let process_status = Status::telemetry(data, |s| &s.top_processes, "No process sample yet. Press ⌘R to retry.");
+    let process_status = Status::telemetry(
+        data,
+        |s| &s.top_processes,
+        "No process sample yet. Press ⌘R to retry.",
+    );
     let has_status = process_status.is_some();
     if let Some(status) = process_status {
         list_card = list_card.child(status.render("apps-process-status", palette));
@@ -172,11 +173,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     if processes.is_empty() {
         if !has_status || !data.processes().is_empty() {
             list_card = list_card.child(
-            text(if s.apps_search.text.trim().is_empty() {
-                "No processes reported. Press ⌘R to refresh."
-            } else {
-                "No processes match this search. Try another name or clear the search."
-            })
+                text(if s.apps_search.text.trim().is_empty() {
+                    "No processes reported. Press ⌘R to refresh."
+                } else {
+                    "No processes match this search. Try another name or clear the search."
+                })
                 .key("apps-empty-txt")
                 .wrap()
                 .font(text_style(10.5, 400.0, palette))
@@ -321,7 +322,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             .child(kv_row(
                 "insp-arch",
                 "Arch / User / PPID",
-                format!("{} · {} · {} ({})", d.arch, d.user, d.parent_name, d.parent_pid),
+                format!(
+                    "{} · {} · {} ({})",
+                    d.arch, d.user, d.parent_name, d.parent_pid
+                ),
                 palette.text,
                 palette,
             ))

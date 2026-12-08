@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use storage::{count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics};
-use ts_rs::TS;
 
 pub use audio::{
     control_media_playback, is_camera_or_mic_active, list_audio_devices, set_app_audio_volume,
@@ -49,8 +48,7 @@ pub use storage::{
     RebuildableCacheItem, SsdHealthMetrics,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MemoryMetrics {
     pub total_gb: f64,
     pub used_gb: f64,
@@ -65,15 +63,13 @@ pub struct MemoryMetrics {
     pub swap_outs_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SelfCostMetrics {
     pub cpu_percent: f64,
     pub memory_mb: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SystemExtrasSnapshot {
     pub memory: MemoryMetrics,
     pub disk: DiskMetrics,
@@ -82,7 +78,6 @@ pub struct SystemExtrasSnapshot {
     pub network: NetworkSnapshot,
     pub agents: Vec<AgentSessionItem>,
     #[serde(skip)]
-    #[ts(skip)]
     pub agent_sample: Option<Result<u64, ()>>,
     pub audio: AudioSnapshot,
     #[serde(default)]
@@ -365,7 +360,11 @@ pub fn current_enabled_features() -> EnabledFeatures {
 
 // Process-table derived pill data (self cost + agent sessions). The pill path
 // refreshes it in the background instead of spawning `ps` on every poll.
-type PillProcesses = (SelfCostMetrics, Vec<AgentSessionItem>, Option<Result<u64, ()>>);
+type PillProcesses = (
+    SelfCostMetrics,
+    Vec<AgentSessionItem>,
+    Option<Result<u64, ()>>,
+);
 static PILL_PROC_CACHE: SwrCache<PillProcesses> = SwrCache::new();
 
 fn sample_pill_processes() -> PillProcesses {
@@ -380,11 +379,17 @@ fn sample_pill_processes() -> PillProcesses {
     } else {
         Vec::new()
     };
-    (parse_self_cost_rows(&rows, std::process::id()), agents, Some(process_sample(&ps)))
+    (
+        parse_self_cost_rows(&rows, std::process::id()),
+        agents,
+        Some(process_sample(&ps)),
+    )
 }
 
 fn process_sample(raw: &str) -> Result<u64, ()> {
-    (!raw.trim().is_empty()).then(crate::clock::now_unix_ms).ok_or(())
+    (!raw.trim().is_empty())
+        .then(crate::clock::now_unix_ms)
+        .ok_or(())
 }
 
 pub(super) struct SwrCache<T> {

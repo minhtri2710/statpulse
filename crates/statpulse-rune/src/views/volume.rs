@@ -87,7 +87,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 )
                 .child(action_chip(
                     "vol-out-mute",
-                    if muted { "Unmute".into() } else { format!("{out_vol}%") },
+                    if muted {
+                        "Unmute".into()
+                    } else {
+                        format!("{out_vol}%")
+                    },
                     muted,
                     if muted { Some(palette.bad) } else { None },
                     palette,
@@ -175,11 +179,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     "vol-np-head",
                     "Now Playing",
                     Some(
-                        el().key("vol-np-app").child(
-                            Badge::new(&np.app)
-                                .variant(BadgeVariant::Accent)
-                                .build(kit),
-                        ),
+                        el().key("vol-np-app")
+                            .child(Badge::new(&np.app).variant(BadgeVariant::Accent).build(kit)),
                     ),
                     palette,
                 ))
@@ -310,27 +311,30 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 .color(palette.text),
                         )
                         .child(
-                            el().key(format!("vol-app-{idx}-sl")).grow(1.0).min_w(0.0).child(
-                                Slider::new(format!("app-vol-{pid}-{obj}"), pct)
-                                    .range(0.0..=100.0)
-                                    .step(5.0)
-                                    .control_size(ControlSize::Mini)
-                                    .fill()
-                                    .label(app.name.clone())
-                                    .hide_label()
-                                    .value_text(format!("{pct:.0}%"))
-                                    .on_change(move |s: &mut AppState, val, done| {
-                                        if done {
-                                            s.set_app_audio_volume(
-                                                pid,
-                                                obj,
-                                                (val / 100.0).clamp(0.0, 1.0),
-                                                app_muted,
-                                            );
-                                        }
-                                    })
-                                    .build(kit),
-                            ),
+                            el().key(format!("vol-app-{idx}-sl"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    Slider::new(format!("app-vol-{pid}-{obj}"), pct)
+                                        .range(0.0..=100.0)
+                                        .step(5.0)
+                                        .control_size(ControlSize::Mini)
+                                        .fill()
+                                        .label(app.name.clone())
+                                        .hide_label()
+                                        .value_text(format!("{pct:.0}%"))
+                                        .on_change(move |s: &mut AppState, val, done| {
+                                            if done {
+                                                s.set_app_audio_volume(
+                                                    pid,
+                                                    obj,
+                                                    (val / 100.0).clamp(0.0, 1.0),
+                                                    app_muted,
+                                                );
+                                            }
+                                        })
+                                        .build(kit),
+                                ),
                         )
                         .child(action_chip(
                             format!("vol-app-{idx}-mute"),

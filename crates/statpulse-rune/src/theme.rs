@@ -1,8 +1,6 @@
 use rune::Color;
 use rune_motion::srgb_decode;
-use statpulse_core::application_preferences::contract::{
-    ChartPalette, LayoutDensity, PopoverLook,
-};
+use statpulse_core::application_preferences::contract::{ChartPalette, LayoutDensity, PopoverLook};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LookPalette {
@@ -528,15 +526,30 @@ mod tests {
                 p.accent.g.to_bits(),
                 p.accent.b.to_bits(),
             );
-            assert!(fingerprints.insert(fp), "duplicate fingerprint for {look:?}");
+            assert!(
+                fingerprints.insert(fp),
+                "duplicate fingerprint for {look:?}"
+            );
         }
     }
 
     #[test]
     fn traffic_light_look_reacts_to_thermal_load() {
-        let cool = palette_for(PopoverLook::TrafficLight, ChartPalette::Default, ThermalLoad::Cool);
-        let warm = palette_for(PopoverLook::TrafficLight, ChartPalette::Default, ThermalLoad::Warm);
-        let hot = palette_for(PopoverLook::TrafficLight, ChartPalette::Default, ThermalLoad::Hot);
+        let cool = palette_for(
+            PopoverLook::TrafficLight,
+            ChartPalette::Default,
+            ThermalLoad::Cool,
+        );
+        let warm = palette_for(
+            PopoverLook::TrafficLight,
+            ChartPalette::Default,
+            ThermalLoad::Warm,
+        );
+        let hot = palette_for(
+            PopoverLook::TrafficLight,
+            ChartPalette::Default,
+            ThermalLoad::Hot,
+        );
         assert_ne!(cool.accent, warm.accent);
         assert_ne!(warm.accent, hot.accent);
     }

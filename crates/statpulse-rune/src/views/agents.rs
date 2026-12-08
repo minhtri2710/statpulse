@@ -2,7 +2,9 @@ use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{DETAIL_SIZE, SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
+use crate::views::{
+    DETAIL_SIZE, SPACE_MD, action_chip, card, kv_row, page, section_head, text_style,
+};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 
@@ -139,15 +141,20 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .shrink()
                     .wrap_anywhere()
                     .font(text_style(DETAIL_SIZE, 600.0, palette))
-                    .color(if hooks.server_running { palette.good } else { palette.text_secondary }),
+                    .color(if hooks.server_running {
+                        palette.good
+                    } else {
+                        palette.text_secondary
+                    }),
                 ),
         );
     root = root.child(bridge_card);
 
     let Some(extras) = &data.extras else {
-        return root.child(card("agents-sessions-card", palette).child(
-            Status::Waiting.render("agents-source-status", palette),
-        ));
+        return root.child(
+            card("agents-sessions-card", palette)
+                .child(Status::Waiting.render("agents-source-status", palette)),
+        );
     };
 
     // 3. AI Token Usage & Cost
@@ -157,9 +164,8 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             "agents-usage-head",
             "AI Token Usage & Cost",
             usage.latest_model.as_deref().map(|m| {
-                el().key("agents-latest-model").child(
-                    Badge::new(m).variant(BadgeVariant::Accent).build(kit),
-                )
+                el().key("agents-latest-model")
+                    .child(Badge::new(m).variant(BadgeVariant::Accent).build(kit))
             }),
             palette,
         ))
@@ -206,7 +212,10 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         None,
         palette,
     ));
-    let status = Status::sampled(extras.agent_sample, "Could not inspect running processes for AI coding agents.");
+    let status = Status::sampled(
+        extras.agent_sample,
+        "Could not inspect running processes for AI coding agents.",
+    );
     let has_status = status.is_some();
     if let Some(status) = status {
         sessions_card = sessions_card.child(status.render("agents-source-status", palette));
@@ -326,7 +335,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             .gap(4.0)
                             .child(action_chip(
                                 format!("agents-llm-{i}-bench"),
-                                if data.llm_benchmark_running { "..." } else { "Bench" },
+                                if data.llm_benchmark_running {
+                                    "..."
+                                } else {
+                                    "Bench"
+                                },
                                 data.llm_benchmark_running,
                                 Some(palette.accent),
                                 palette,
@@ -354,7 +367,10 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         llm_card = llm_card.child(kv_row(
             "agents-llm-bench-res",
             format!("Benchmark · {}", bench.model),
-            format!("{:.1} tok/s ({} tok in {} ms)", bench.tokens_per_sec, bench.tokens, bench.elapsed_ms),
+            format!(
+                "{:.1} tok/s ({} tok in {} ms)",
+                bench.tokens_per_sec, bench.tokens, bench.elapsed_ms
+            ),
             palette.good,
             palette,
         ));
