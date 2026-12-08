@@ -1,10 +1,7 @@
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::shell::AppState;
 use crate::theme::layout_window_size;
-use rune::{
-    AppHandle, Display, DisplayTarget, OverlayPlacement, Tray, TrayEvent, TrayIcon, TrayItem,
-    TraySpec,
-};
+use rune::{AppHandle, Display, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
 };
@@ -550,11 +547,8 @@ fn toggle_popover_window(
             let size = last_size.unwrap_or_else(|| {
                 layout_window_size(runtime.snapshot_live().preferences.layout_density)
             });
-            let target = display
-                .id
-                .clone()
-                .map_or(DisplayTarget::Primary, DisplayTarget::Id);
-            app_handle.place(target, popover_frame(display, tray_rect, size));
+            *runtime.tray_open_frame.lock().unwrap() =
+                Some(popover_frame(display, tray_rect, size));
             // AppKit restores the saved origin when the autosave name is first assigned.
             app_handle.update_if(|s, _| {
                 s.skip_frame_restore = true;
@@ -609,19 +603,22 @@ fn display_bounds_in_points(display: &Display) -> [f64; 4] {
         .map(|value| value / display.scale)
 }
 
-fn popover_frame(display: &Display, tray: Option<[i32; 4]>, size: (f32, f32)) -> OverlayPlacement {
+#[derive(Debug, PartialEq)]
+pub struct PopoverFrame {
+    pub position: (f64, f64),
+    pub size: (f32, f32),
+}
+
+fn popover_frame(display: &Display, tray: Option<[i32; 4]>, size: (f32, f32)) -> PopoverFrame {
     let ((x, y), (w, h)) = display.work_area();
-    let [screen_x, screen_y, _, _] = display_bounds_in_points(display);
     let to_points = |value| value / display.scale;
     let area = [
-        to_points(f64::from(x)) - screen_x,
-        to_points(f64::from(y)) - screen_y,
+        to_points(f64::from(x)),
+        to_points(f64::from(y)),
         to_points(f64::from(w)),
         to_points(f64::from(h)),
     ];
-    let anchor = tray
-        .and_then(|rect| tray_anchor(display, rect))
-        .map(|(x, y)| (x - screen_x, y - screen_y));
+    let anchor = tray.and_then(|rect| tray_anchor(display, rect));
     fit_popover(area, anchor, size)
 }
 
@@ -629,17 +626,15 @@ fn fit_popover(
     [left, top, usable_w, usable_h]: [f64; 4],
     anchor: Option<(f64, f64)>,
     size: (f32, f32),
-) -> OverlayPlacement {
+) -> PopoverFrame {
     let width = f64::from(size.0).min(usable_w);
     let height = f64::from(size.1).min(usable_h);
     let (anchor_x, anchor_y) = anchor.unwrap_or((left + usable_w / 2.0, top));
     let x = (anchor_x - width / 2.0 - left).clamp(0.0, usable_w - width) + left;
     let y = (anchor_y + 6.0 - top).clamp(0.0, usable_h - height) + top;
-    OverlayPlacement::Rect {
-        x: x as f32,
-        y: y as f32,
-        width: width as f32,
-        height: height as f32,
+    PopoverFrame {
+        position: (x, y),
+        size: (width as f32, height as f32),
     }
 }
 
@@ -665,11 +660,9 @@ mod tests {
         );
         assert_eq!(
             frame,
-            OverlayPlacement::Rect {
-                x: 420.0,
-                y: 78.0,
-                width: 560.0,
-                height: 680.0,
+            PopoverFrame {
+                position: (420.0, 78.0),
+                size: (560.0, 680.0),
             }
         );
     }
@@ -678,11 +671,24 @@ mod tests {
     fn popover_shrinks_to_fit_the_usable_display() {
         assert_eq!(
             fit_popover([72.0, 28.0, 540.0, 600.0], None, (560.0, 680.0)),
-            OverlayPlacement::Rect {
-                x: 72.0,
-                y: 28.0,
-                width: 540.0,
-                height: 600.0,
+            PopoverFrame {
+                position: (72.0, 28.0),
+                size: (540.0, 600.0),
+            }
+        );
+    }
+
+    #[test]
+    fn popover_keeps_negative_desktop_coordinates_on_secondary_display() {
+        assert_eq!(
+            fit_popover(
+                [-1440.0, -272.0, 1440.0, 860.0],
+                Some((-100.0, -272.0)),
+                (560.0, 680.0)
+            ),
+            PopoverFrame {
+                position: (-560.0, -266.0),
+                size: (560.0, 680.0),
             }
         );
     }

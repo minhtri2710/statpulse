@@ -91,6 +91,7 @@ fn main() {
     let initial_size = layout_window_size(initial_live.preferences.layout_density);
 
     let init_rt = runtime.clone();
+    let window_rt = runtime.clone();
     let init_live = initial_live.clone();
     let mut app = App::new(AppSpec {
         min_size: Some((360.0, 480.0)),
@@ -110,6 +111,13 @@ fn main() {
     .release_gpu_when_closed()
     .wheel_glide(true)
     .trackpad_momentum(true)
+    .on_window(move |window| {
+        if let Some(rt) = &window_rt
+            && let Some(frame) = rt.tray_open_frame.lock().unwrap().take()
+        {
+            window.set_outer_frame(frame.position, frame.size);
+        }
+    })
     .on_placement(|s, placement, _| {
         if let Some(rt) = &s.runtime
             && !placement.minimized
