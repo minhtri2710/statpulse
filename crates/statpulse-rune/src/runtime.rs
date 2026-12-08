@@ -1074,7 +1074,9 @@ impl StatPulseRuntime {
         let hooks_state = Arc::new(AgentHooksState::new(resolve_hook_socket_path(Some(
             &app_data_dir,
         ))));
-        agent_hooks::spawn_hook_server(hooks_state.clone(), tokio.handle());
+        if !awaiting_history_handoff {
+            agent_hooks::spawn_hook_server(hooks_state.clone(), tokio.handle());
+        }
 
         let preferences = ApplicationPreferencesModule::load(profile_files.clone(), login_item)?;
         let initial_prefs = preferences.current();
@@ -2428,6 +2430,7 @@ impl StatPulseRuntime {
 
     pub fn accept_history_handoff(&self) {
         self.history.accept_handoff();
+        agent_hooks::spawn_hook_server(self.hooks_state.clone(), self.tokio.handle());
         let window = self.live.lock().unwrap().history_window.clone();
         self.set_history_window(&window);
     }
