@@ -1794,9 +1794,6 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match ev.key {
         Key::Command('q') => {
-            if let Some(rt) = &s.runtime {
-                rt.shutdown();
-            }
             tx.quit();
             true
         }

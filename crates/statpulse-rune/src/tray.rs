@@ -401,10 +401,7 @@ pub fn handle_tray_event(
             }
         }
         TrayEvent::Menu(id) => match id.as_str() {
-            "quit" => {
-                runtime.shutdown();
-                app_handle.quit();
-            }
+            "quit" => app_handle.quit(),
             "show" => {
                 toggle_popover_window(runtime, app_handle, tray_slot);
             }

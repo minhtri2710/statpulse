@@ -39,7 +39,8 @@ use statpulse_core::system_extras::{
     UsbDeviceItem, UserScriptCommand, WifiDiagnostics,
 };
 use statpulse_core::telemetry_history::{
-    HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryStore,
+    HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryPayload,
+    TelemetryHistoryStore,
 };
 use statpulse_core::thermal_policy::adapters::ProductionFanActuation;
 use statpulse_core::thermal_policy::contract::{
@@ -939,13 +940,47 @@ fn update_awake_rules(
     awake.lock().unwrap().status()
 }
 
+struct RuntimeHistory {
+    store: TelemetryHistoryStore,
+    writable: Mutex<bool>,
+}
+
+impl RuntimeHistory {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            store: TelemetryHistoryStore::new(Some(path)),
+            writable: Mutex::new(true),
+        }
+    }
+
+    fn record_sample(&self, sample: HistorySample) {
+        let writable = self.writable.lock().unwrap();
+        if *writable {
+            self.store.record_sample(sample);
+        }
+    }
+
+    fn toggle_recording(&self, start: bool) -> Option<TelemetryHistoryPayload> {
+        let writable = self.writable.lock().unwrap();
+        writable.then(|| self.store.toggle_recording(start, None))
+    }
+
+    fn close(&self) -> Result<(), String> {
+        let mut writable = self.writable.lock().unwrap();
+        if std::mem::replace(&mut *writable, false) {
+            self.store.flush()?;
+        }
+        Ok(())
+    }
+}
+
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
     preferences: Mutex<PreferencesModule>,
     policy: Mutex<PolicyModule>,
     awake: Mutex<KeepAwakeManager>,
-    history_store: TelemetryHistoryStore,
+    history: RuntimeHistory,
     hooks_state: Arc<AgentHooksState>,
     prometheus: PrometheusServerManager,
     charge_runtime: Mutex<ChargePolicyRuntime>,
@@ -982,8 +1017,7 @@ impl StatPulseRuntime {
             .recover(&mut login_item)
             .map_err(|e| format!("configuration import recovery failed: {e}"))?;
 
-        let history_store =
-            TelemetryHistoryStore::new(Some(app_data_dir.join("telemetry-history.json")));
+        let history = RuntimeHistory::new(app_data_dir.join("telemetry-history.json"));
         let hooks_state = Arc::new(AgentHooksState::new(resolve_hook_socket_path(Some(
             &app_data_dir,
         ))));
@@ -1014,7 +1048,7 @@ impl StatPulseRuntime {
 
         let ports_list = ports::list_listening_ports_fast().unwrap_or_default();
         let ports_count = ports_list.len();
-        let initial_payload = history_store.get_payload("2m");
+        let initial_payload = history.store.get_payload("2m");
         let user_scripts = system_extras::list_user_scripts();
 
         let live = LiveData {
@@ -1046,7 +1080,7 @@ impl StatPulseRuntime {
             preferences: Mutex::new(preferences),
             policy: Mutex::new(policy),
             awake: Mutex::new(awake_mgr),
-            history_store,
+            history,
             hooks_state,
             prometheus,
             charge_runtime: Mutex::new(ChargePolicyRuntime::default()),
@@ -1255,7 +1289,7 @@ impl StatPulseRuntime {
             None
         };
 
-        self.history_store
+        self.history
             .record_sample(build_history_sample(&snapshot, extras.as_ref()));
 
         if prefs.alerts.enabled {
@@ -1291,7 +1325,7 @@ impl StatPulseRuntime {
         }
 
         let history_window = self.live.lock().unwrap().history_window.clone();
-        let history_payload = self.history_store.get_payload(&history_window);
+        let history_payload = self.history.store.get_payload(&history_window);
 
         if tick.is_multiple_of(4) {
             let _pub_guard = self.publication.lock().unwrap();
@@ -1564,7 +1598,7 @@ impl StatPulseRuntime {
     }
 
     pub fn set_history_window(&self, window: &str) {
-        let payload = self.history_store.get_payload(window);
+        let payload = self.history.store.get_payload(window);
         {
             let mut live = self.live.lock().unwrap();
             live.history_window = payload.window;
@@ -1578,7 +1612,9 @@ impl StatPulseRuntime {
 
     pub fn toggle_recording(&self) {
         let active = self.live.lock().unwrap().recording_active;
-        let payload = self.history_store.toggle_recording(!active, None);
+        let Some(payload) = self.history.toggle_recording(!active) else {
+            return;
+        };
         {
             let mut live = self.live.lock().unwrap();
             live.history_comparison = payload.comparison;
@@ -1595,7 +1631,7 @@ impl StatPulseRuntime {
 
     pub fn export_history_csv(&self) {
         let window = self.live.lock().unwrap().history_window.clone();
-        match self.history_store.export_history(&window, "csv") {
+        match self.history.store.export_history(&window, "csv") {
             Ok(csv) => {
                 copy_to_macos_clipboard(&csv);
                 self.live.lock().unwrap().status_message =
@@ -2310,6 +2346,9 @@ impl StatPulseRuntime {
     }
 
     pub fn shutdown(&self) {
+        if let Err(error) = self.history.close() {
+            eprintln!("statpulse-rune: could not save telemetry history: {error}");
+        }
         self.awake.lock().unwrap().stop();
         power_management::restore_system_auto();
     }
@@ -2381,6 +2420,28 @@ impl StatPulseRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_history_saves_samples_before_the_periodic_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let history = RuntimeHistory::new(path.clone());
+        let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
+        sample.ts_ms = clock::now_unix_ms();
+        history.record_sample(sample.clone());
+        assert!(!path.exists());
+
+        history.close().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let restored = TelemetryHistoryStore::new(Some(path.clone()));
+        assert_eq!(restored.get_payload("1h").samples.len(), 1);
+
+        sample.temp += 10.0;
+        history.record_sample(sample);
+        assert!(history.store.get_payload("2m").samples.len() == 1);
+        history.close().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
 
     #[test]
     fn reloaded_preferences_replace_the_keep_awake_managers_rules() {
