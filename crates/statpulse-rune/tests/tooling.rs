@@ -130,6 +130,51 @@ fn thermal_history_title_clears_range_controls_at_minimum_width() {
 
 #[cfg(unix)]
 #[test]
+fn dashboard_controls_stay_inside_their_rows_at_minimum_width() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("home", &[
+            ("home-util-strip", "home-health-btn"),
+            ("home-hero-top", "home-thermals-badge"),
+        ]),
+        ("ports", &[
+            ("ports-filters-row", "ports-exposed-badge"),
+            ("port-top-5432-3102", "port-ctr-5432"),
+            ("port-top-5432-3102", "port-kill-5432"),
+        ]),
+        ("system", &[
+            ("sys-switches-row-1", "sw-desktop"),
+            ("sys-cont-0", "sys-cont-0-stop"),
+        ]),
+        ("devices", &[("dev-charge-steppers", "dev-cap-up")]),
+        ("agents", &[
+            ("appr-req-1-top", "appr-req-1-deny"),
+            ("agents-llm-0", "agents-llm-0-stop"),
+        ]),
+        ("awake", &[
+            ("awake-presets-1", "awake-stop"),
+            ("awake-focus-presets", "focus-stop"),
+            ("awake-assert-0-top", "awake-assert-0-type"),
+        ]),
+        ("settings", &[
+            ("workspace-mode-options", "layout_dynamic_island"),
+            ("set-tabs-r-0", "set-tab-devices"),
+            ("set-al-thresh-row", "set-al-d-up"),
+            ("set-about-profiles", "set-prof-import"),
+        ]),
+    ];
+    for &(scene, controls) in cases {
+        let tree = scene_elements_with_args(scene, &["--size", "360x650"]);
+        for &(row, control) in controls {
+            let [rx, ry, rw, rh] = scene_rect(&tree, row);
+            let [x, y, w, h] = scene_rect(&tree, control);
+            assert!(x >= rx && x + w <= rx + rw + 0.02, "{control} overflows {row} horizontally");
+            assert!(y >= ry && y + h <= ry + rh + 0.02, "{control} overflows {row} vertically");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn home_prioritizes_attention_after_current_thermal_status() {
     for scene in ["home", "island-expanded"] {
         let tree = scene_elements(scene);

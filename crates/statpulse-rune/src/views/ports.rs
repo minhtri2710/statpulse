@@ -96,7 +96,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(
             TextInput::new(&s.ports_search)
                 .label("Search ports")
-                .placeholder("Search port, process, project, or container...")
+                .placeholder("Port, process, project, container")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.ports_search)
                 .build(kit),
@@ -105,6 +105,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("ports-filters-row")
                 .w_full()
+                .flex_wrap()
+                .gap(4.0)
                 .justify_between()
                 .center_y()
                 .child(
@@ -175,6 +177,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let probe = data.port_probes.iter().find(|pr| pr.port == p.port);
             let mut badges = row()
                 .key(format!("port-badges-{}", p.port))
+                .shrink()
+                .flex_wrap()
                 .gap(4.0)
                 .center_y()
                 .child(
@@ -274,6 +278,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         row()
                             .key(format!("port-top-{}-{}", p.port, p.pid))
                             .w_full()
+                            .flex_wrap()
+                            .gap(4.0)
                             .justify_between()
                             .center_y()
                             .child(badges)

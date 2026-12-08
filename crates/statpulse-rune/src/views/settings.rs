@@ -46,7 +46,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let launch_at_login = prefs.launch_at_login;
     let mic_shortcut = prefs.mic_mute_shortcut;
 
-    let mut modes = row().key("workspace-mode-options").gap(4.0);
+    let mut modes = row().key("workspace-mode-options").w_full().flex_wrap().gap(4.0);
     for mode in workspace::MODES {
         let selected = prefs.layout_density == mode.density;
         modes = modes.child(
@@ -65,7 +65,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         ))
         .child(modes);
     if prefs.layout_density == LayoutDensity::DynamicIsland {
-        let mut displays = row().key("workspace-display-options").gap(4.0);
+        let mut displays = row().key("workspace-display-options").w_full().flex_wrap().gap(4.0);
         for (key, label, value) in [
             ("isl-pri", "Primary", DynamicIslandDisplayMode::Primary),
             ("isl-cur", "Follow Cursor", DynamicIslandDisplayMode::FollowCursor),
@@ -224,7 +224,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         palette,
     ));
     for (row_idx, chunk) in tab_toggles.chunks(5).enumerate() {
-        let mut r = row().key(format!("set-tabs-r-{row_idx}")).w_full().gap(4.0);
+        let mut r = row().key(format!("set-tabs-r-{row_idx}")).w_full().flex_wrap().gap(4.0);
         for &(label, on, key_id) in chunk {
             let mut next = ef;
             match key_id {
@@ -408,6 +408,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("set-al-thresh-row")
                 .w_full()
+                .flex_wrap()
+                .gap(4.0)
                 .justify_between()
                 .center_y()
                 .child(
@@ -609,6 +611,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("set-about-profiles")
                 .w_full()
+                .flex_wrap()
                 .gap(6.0)
                 .child(action_chip(
                     "set-prof-export",

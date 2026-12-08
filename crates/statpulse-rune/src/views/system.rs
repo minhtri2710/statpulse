@@ -352,6 +352,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("sys-switches-row-1")
                 .w_full()
+                .flex_wrap()
                 .gap(5.0)
                 .child(action_chip(
                     "sw-dark",
@@ -382,6 +383,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("sys-switches-row-2")
                 .w_full()
+                .flex_wrap()
                 .gap(5.0)
                 .child(action_chip(
                     "sw-dns",
@@ -433,6 +435,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 row()
                     .key(format!("sys-cont-{i}"))
                     .w_full()
+                    .flex_wrap()
+                    .gap(4.0)
                     .justify_between()
                     .center_y()
                     .px(8.0)

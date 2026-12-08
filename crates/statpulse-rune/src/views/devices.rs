@@ -18,12 +18,13 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         next
     };
 
-    let mut power_card = card("dev-power-card", palette).child(section_head(
-        "dev-power-head",
-        "Battery Health & Power",
-        Some(
+    let mut power_card = card("dev-power-card", palette)
+        .child(section_head("dev-power-head", "Battery Health & Power", None, palette))
+        .child(
             row()
                 .key("dev-power-acts")
+                .w_full()
+                .flex_wrap()
                 .gap(4.0)
                 .child(
                     el().key("dev-pm-badge").child(
@@ -56,9 +57,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     palette,
                     |s| s.refresh_devices(),
                 )),
-        ),
-        palette,
-    ));
+        );
 
     if let Some(status) = Status::telemetry(data, |s| &s.battery, "No battery detected. Desktop Macs may not have one.") {
         power_card = power_card.child(status.render("dev-battery-status", palette));
@@ -164,6 +163,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         row()
             .key("dev-charge-steppers")
             .w_full()
+            .gap(4.0)
             .justify_between()
             .center_y()
             .child(
@@ -174,6 +174,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     data.preferences.charge_limit.heat_protection_celsius
                 ))
                 .key("dev-charge-info")
+                .shrink()
+                .min_w(0.0)
+                .wrap()
                 .font(text_style(10.0, 500.0, palette))
                 .color(palette.text_secondary),
             )

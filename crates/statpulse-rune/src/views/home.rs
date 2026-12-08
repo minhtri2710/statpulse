@@ -258,6 +258,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let utility_strip = row()
         .key("home-util-strip")
         .w_full()
+        .flex_wrap()
+        .gap(SPACE_SM)
         .justify_between()
         .center_y()
         .child(
@@ -318,6 +320,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("home-hero-top")
                 .w_full()
+                .flex_wrap()
+                .gap(SPACE_SM)
                 .justify_between()
                 .center_y()
                 .child(
