@@ -6,7 +6,7 @@ use rune::{
     Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text,
 };
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
-use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
+use statpulse_core::hardware_telemetry::contract::{Availability, FanActuationStatus, FanMode};
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
 
@@ -226,15 +226,31 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 Some(palette.warn),
                 palette,
                 |s| s.install_fan_actuation_helper(),
-            ),
+            ).help("Install the fan-control helper from the packaged StatPulse app"),
         }),
         palette,
     ));
 
-    if fans.is_empty() {
+    if !matches!(data.fan_actuation_status, FanActuationStatus::Ready) {
         fans_card = fans_card.child(
-            text("No controllable SMC fans reported.")
+            text("Fan controls need the fan-control helper. Open the packaged StatPulse app and choose Install Helper.")
+                .key("fans-helper-next-step")
+                .wrap()
+                .font(text_style(11.0, 400.0, palette))
+                .color(palette.text_secondary),
+        );
+    }
+    if fans.is_empty() {
+        let message = match data.telemetry.as_ref().map(|snapshot| &snapshot.fans) {
+            None => "Waiting for fan readings. Press ⌘R to refresh.",
+            Some(Availability::Unavailable { .. }) =>
+                "Fan readings are unavailable. Press ⌘R to retry.",
+            Some(_) => "No fans detected. This Mac may be fanless.",
+        };
+        fans_card = fans_card.child(
+            text(message)
                 .key("fans-none")
+                .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_secondary),
         );

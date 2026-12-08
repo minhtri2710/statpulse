@@ -175,11 +175,16 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
         .child(section_head(
             "cmd-palette-head",
             format!("Command Palette ({total_hits})"),
-            Some(action_chip("cmd-close", "Esc", false, None, palette, close)),
+            Some(
+                action_chip("cmd-close", "Esc", false, None, palette, close)
+                    .label("Close Command Palette")
+                    .focusable(false),
+            ),
             palette,
         ))
         .child(
             TextInput::new(&s.cmd_query)
+                .autofocus()
                 .label("Command palette query")
                 .placeholder("Jump to tab, preset, look, or action...")
                 .width(None)

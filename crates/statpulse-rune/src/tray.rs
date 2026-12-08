@@ -125,7 +125,7 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
             if data.dust_blast_secs > 0 {
                 TrayItem::action("fan_dust_blast_stop", "Stop Dust Blast")
             } else {
-                TrayItem::action("fan_dust_blast", "Dust Blast (Max Fans 15s)")
+                TrayItem::action("fan_dust_blast", "Dust Blast (Max Fans 15s)…")
             },
         ],
     )
@@ -210,7 +210,7 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     let maint_submenu = TrayItem::submenu(
         "Maintenance",
         [
-            TrayItem::action("maint_cleanup_orphans", "Clean Orphaned Dev Servers"),
+            TrayItem::action("maint_cleanup_orphans", "Clean Orphaned Dev Servers…"),
             TrayItem::action("maint_flush_dns", "Flush DNS Cache"),
             TrayItem::action("maint_purge_ram", "Purge Inactive RAM"),
         ],
@@ -422,10 +422,16 @@ pub fn handle_tray_event(
                     let _ = rt.select_thermal_mode(mode);
                 });
             }
-            "fan_dust_blast" => {
-                let rt = runtime.clone();
-                std::thread::spawn(move || {
-                    let _ = rt.start_dust_blast();
+            "fan_dust_blast" | "maint_cleanup_orphans" => {
+                if !app_handle.is_visible() {
+                    toggle_popover_window(runtime, app_handle, tray_slot);
+                }
+                app_handle.update(move |s, _| {
+                    if id == "fan_dust_blast" {
+                        s.start_dust_blast();
+                    } else {
+                        s.cleanup_orphaned_dev_servers();
+                    }
                 });
             }
             "fan_dust_blast_stop" => {
@@ -470,7 +476,7 @@ pub fn handle_tray_event(
                     });
                 }
             }
-            "maint_cleanup_orphans" | "maint_flush_dns" | "maint_purge_ram" => {
+            "maint_flush_dns" | "maint_purge_ram" => {
                 let rt = runtime.clone();
                 std::thread::spawn(move || {
                     rt.run_maintenance(&id);

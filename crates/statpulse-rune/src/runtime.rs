@@ -1282,7 +1282,7 @@ impl StatPulseRuntime {
         Ok(())
     }
 
-    pub fn start_dust_blast(self: &Arc<Self>) -> Result<(), String> {
+    pub fn start_dust_blast(self: &Arc<Self>) {
         let snapshot = self
             .live
             .lock()
@@ -1290,10 +1290,19 @@ impl StatPulseRuntime {
             .telemetry
             .clone()
             .unwrap_or_else(statpulse_core::telemetry_snapshot);
-        let id = self.policy.lock().unwrap().start_dust_blast(&snapshot)?;
+        let result = self.policy.lock().unwrap().start_dust_blast(&snapshot);
+        let id = match result {
+            Ok(id) => id,
+            Err(err) => {
+                self.live.lock().unwrap().status_message = Some(format!("Dust Blast could not start: {err}"));
+                self.push_live_to_ui();
+                return;
+            }
+        };
         {
             let mut live = self.live.lock().unwrap();
             live.dust_blast_secs = 15;
+            live.status_message = Some("Dust Blast started (15 seconds)".into());
         }
         self.push_live_to_ui();
 
@@ -1310,29 +1319,47 @@ impl StatPulseRuntime {
                 }
                 runtime.push_live_to_ui();
             }
-            let _ = runtime.policy.lock().unwrap().finish_dust_blast(id);
+            let result = runtime.policy.lock().unwrap().finish_dust_blast(id);
             {
                 let mut live = runtime.live.lock().unwrap();
                 live.dust_blast_secs = 0;
+                live.status_message = Some(match result {
+                    Ok(()) => "Dust Blast finished".into(),
+                    Err(err) => format!("Could not restore fan control after Dust Blast: {err}"),
+                });
             }
             runtime.push_live_to_ui();
         });
-        Ok(())
     }
 
     pub fn cancel_dust_blast(&self) {
-        let _ = self.policy.lock().unwrap().cancel_dust_blast();
-        self.live.lock().unwrap().dust_blast_secs = 0;
+        let result = self.policy.lock().unwrap().cancel_dust_blast();
+        {
+            let mut live = self.live.lock().unwrap();
+            live.dust_blast_secs = 0;
+            live.status_message = Some(match result {
+                Ok(()) => "Dust Blast stopped".into(),
+                Err(err) => format!("Could not restore fan control after stopping Dust Blast: {err}"),
+            });
+        }
         self.push_live_to_ui();
     }
 
     pub fn set_keep_awake(&self, enabled: bool, duration_secs: Option<u64>) {
-        let status = {
+        let (status, result) = {
             let mut awake = self.awake.lock().unwrap();
-            let _ = awake.set_keep_awake(enabled, duration_secs);
-            awake.status()
+            let result = awake.set_keep_awake(enabled, duration_secs);
+            (awake.status(), result)
         };
-        self.live.lock().unwrap().awake = status;
+        {
+            let mut live = self.live.lock().unwrap();
+            live.awake = status;
+            live.status_message = Some(match result {
+                Ok(()) if enabled => "Keep Awake started".into(),
+                Ok(()) => "Keep Awake stopped".into(),
+                Err(err) => format!("Keep Awake could not start: {err}"),
+            });
+        }
         self.push_live_to_ui();
     }
 

@@ -136,6 +136,7 @@ pub fn action_chip(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let key_s = key.into();
+    let label = label.into();
     let tint = accent.unwrap_or(palette.accent);
     let bg = if active {
         tint.alpha(0.18)
@@ -155,6 +156,10 @@ pub fn action_chip(
     let fg = if active { tint } else { palette.text_tertiary };
 
     row().key(key_s.clone())
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .focus_ring(2.0, 1.0, palette.text)
         .px(SPACE_MD)
         .min_h(CONTROL_HEIGHT)
         .center()
@@ -166,7 +171,7 @@ pub fn action_chip(
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut AppState| on_press(s))
         .child(
-            text(label.into())
+            text(label)
                 .key(format!("{key_s}-txt"))
                 .font(text_style(CONTROL_LABEL_SIZE, 600.0, palette))
                 .color(fg),

@@ -289,7 +289,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     Some(palette.bad),
                     palette,
                     |s| s.toggle_recording(),
-                ))
+                ).help(if data.recording_active { "Stop telemetry recording" } else { "Record telemetry samples" }))
                 .child(action_chip(
                     "home-csv-btn",
                     "CSV",
@@ -297,7 +297,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     None,
                     palette,
                     |s| s.export_history_csv(),
-                ))
+                ).help("Export telemetry history as CSV"))
                 .child(action_chip(
                     "home-health-btn",
                     "Health",
@@ -305,7 +305,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     Some(palette.accent),
                     palette,
                     |s| s.show_health_report = !s.show_health_report,
-                )),
+                ).help("Show or hide the system health report")),
         );
 
     // 2. Hero Thermal & Segmented Policy Card
@@ -649,7 +649,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         false,
                         None,
                         palette,
-                        |s| s.active_tab = AppTab::Ports,
+                        |s| {
+                            s.active_tab = AppTab::Ports;
+                            s.ports_filter = crate::views::ports::PortsFilter::Exposed;
+                            s.ports_search = rune::TextEdit::default();
+                        },
                     )),
             );
         }
@@ -834,7 +838,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         card("home-ab-cmp", palette)
             .child(section_head(
                 "home-ab-head",
-                format!("A/B: {} vs {}", cmp.current.label, cmp.baseline.label),
+                format!("{} vs {}", cmp.current.label, cmp.baseline.label),
                 Some(
                     text(format!("{}s", cmp.current.duration_secs))
                         .key("home-ab-dur")

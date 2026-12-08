@@ -165,8 +165,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut list_card = card("apps-list-card", palette);
     if processes.is_empty() {
         list_card = list_card.child(
-            text("No matching processes")
+            text(if s.apps_search.text.trim().is_empty() {
+                "No processes reported. Press ⌘R to refresh."
+            } else {
+                "No processes match this search. Try another name or clear the search."
+            })
                 .key("apps-empty-txt")
+                .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_tertiary),
         );

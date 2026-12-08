@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub struct AppState {
+    pending_action: Option<PendingAction>,
     pub runtime: Option<Arc<StatPulseRuntime>>,
     pub live: LiveData,
     pub active_tab: AppTab,
@@ -66,9 +67,16 @@ pub struct AppState {
     pub audio_in_vol: Option<u8>,
 }
 
+enum PendingAction {
+    StopProcess { pid: u32, name: String },
+    CleanOrphans,
+    DustBlast,
+}
+
 impl AppState {
     pub fn new(runtime: Option<Arc<StatPulseRuntime>>, live: LiveData, headless: bool) -> Self {
         Self {
+            pending_action: None,
             runtime,
             live,
             active_tab: AppTab::Home,
@@ -155,9 +163,7 @@ impl AppState {
     }
 
     pub fn start_dust_blast(&mut self) {
-        self.spawn_rt(|rt| {
-            let _ = rt.start_dust_blast();
-        });
+        self.pending_action = Some(PendingAction::DustBlast);
     }
 
     pub fn cancel_dust_blast(&mut self) {
@@ -268,12 +274,22 @@ impl AppState {
     }
 
     pub fn cleanup_orphaned_dev_servers(&mut self) {
-        self.run_maintenance("maint_cleanup_orphans");
+        self.pending_action = Some(PendingAction::CleanOrphans);
     }
 
     pub fn terminate_process(&mut self, pid: u32, name: impl Into<String>) {
-        let name = name.into();
-        self.spawn_rt(move |rt| rt.terminate_process(pid, &name));
+        self.pending_action = Some(PendingAction::StopProcess { pid, name: name.into() });
+    }
+
+    fn confirm_pending_action(&mut self) {
+        match self.pending_action.take() {
+            Some(PendingAction::StopProcess { pid, name }) => {
+                self.spawn_rt(move |rt| rt.terminate_process(pid, &name));
+            }
+            Some(PendingAction::CleanOrphans) => self.run_maintenance("maint_cleanup_orphans"),
+            Some(PendingAction::DustBlast) => self.spawn_rt(|rt| rt.start_dust_blast()),
+            None => {}
+        }
     }
 
     pub fn set_process_paused(&mut self, pid: u32, paused: bool) {
@@ -522,6 +538,8 @@ fn header_icon_button(
         .key(key)
         .role("button")
         .label(a11y_label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, palette.text)
         .help(a11y_label)
         .help_keys(help_keys)
         .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
@@ -642,6 +660,8 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .key(format!("tab-{}", tab.id()))
             .role("tab")
             .label(tab.title())
+            .focusable(true)
+            .focus_ring(2.0, 1.0, palette.text)
             .help(tab.title())
             .size(NAV_RAIL_WIDTH - 2.0 * SPACE_SM, NAV_ROW_HEIGHT)
             .gap(2.0)
@@ -1153,6 +1173,10 @@ pub fn render_island_workspace(s: &AppState) -> El {
         quick_controls = quick_controls.child(
             row()
                 .key("di-media-pp")
+                .role("button")
+                .label(if np.playing { "Pause media" } else { "Play media" })
+                .focusable(true)
+                .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
                 .center()
                 .radius(6.0)
@@ -1176,6 +1200,10 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(
             row()
                 .key("di-mic-toggle")
+                .role("button")
+                .label(if mic_muted { "Unmute microphone" } else { "Mute microphone" })
+                .focusable(true)
+                .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
                 .center()
                 .radius(6.0)
@@ -1238,7 +1266,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
                     s.start_dust_blast();
                 }
             },
-        ))
+        ).help("Run fans at maximum speed for 15 seconds, or stop an active blast"))
         .child(header_icon_button(
             "di-btn-cmd",
             &icons::COMMAND,
@@ -1289,6 +1317,8 @@ pub fn render_island_workspace(s: &AppState) -> El {
                 .key(format!("di-tab-{}", tab.id()))
                 .role("tab")
                 .label(tab.title())
+                .focusable(true)
+                .focus_ring(2.0, 1.0, palette.text)
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
@@ -1425,7 +1455,9 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
         .min_h(0.0)
         .child(render_island_workspace(s));
 
-    let modal_card = if s.cmd_palette_open {
+    let modal_card = if let Some(action) = &s.pending_action {
+        Some(render_action_confirmation(action, &palette))
+    } else if s.cmd_palette_open {
         Some(views::command_palette::render(s, &s.live, &palette, &kit))
     } else if s.update_modal_open {
         render_update_modal(s, &palette)
@@ -1458,6 +1490,53 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
     }
 
     host
+}
+
+fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> El {
+    let (title, message, confirm) = match action {
+        PendingAction::StopProcess { pid, name } => (
+            format!("Stop {name}?"),
+            format!("This sends a termination signal to PID {pid}. Unsaved work may be lost."),
+            "Stop Process",
+        ),
+        PendingAction::CleanOrphans => (
+            "Stop orphaned dev servers?".into(),
+            "Running dev servers detected as orphaned will be stopped. This cannot be undone.".into(),
+            "Stop Servers",
+        ),
+        PendingAction::DustBlast => (
+            "Run Dust Blast?".into(),
+            "Fans will run at maximum speed for 15 seconds. You can stop the blast early.".into(),
+            "Start Dust Blast",
+        ),
+    };
+    views::card("action-confirmation", palette)
+        .role("alertdialog")
+        .label(title.clone())
+        .modal(false, |s: &mut AppState| s.pending_action = None)
+        .child(views::section_head("action-confirmation-title", title, None, palette))
+        .child(
+            text(message)
+                .key("action-confirmation-message")
+                .wrap()
+                .font(text_style(DETAIL_SIZE, 400.0, palette))
+                .color(palette.text),
+        )
+        .child(
+            row()
+                .justify_end()
+                .gap(SPACE_MD)
+                .child(
+                    views::action_chip("action-cancel", "Cancel", false, None, palette, |s| {
+                        s.pending_action = None;
+                    })
+                    .autofocus(),
+                )
+                .child(views::action_chip(
+                    "action-confirm", confirm, true, Some(palette.bad), palette,
+                    AppState::confirm_pending_action,
+                )),
+        )
 }
 
 fn render_update_modal(s: &AppState, palette: &LookPalette) -> Option<El> {
@@ -1556,7 +1635,9 @@ pub fn render_workspace_host(s: &AppState, is_island_host: bool) -> El {
         .min_h(0.0)
         .child(render_workspace(s, is_island_host));
 
-    let modal_card = if s.cmd_palette_open {
+    let modal_card = if let Some(action) = &s.pending_action {
+        Some(render_action_confirmation(action, &palette))
+    } else if s.cmd_palette_open {
         Some(views::command_palette::render(s, &s.live, &palette, &kit))
     } else if s.update_modal_open {
         render_update_modal(s, &palette)
@@ -1620,6 +1701,10 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.pending_action.is_some() && matches!(ev.key, Key::Escape | Key::Command('.')) {
+        s.pending_action = None;
+        return true;
+    }
     match ev.key {
         Key::Command('q') => {
             if let Some(rt) = &s.runtime {
@@ -1643,6 +1728,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('k') | Key::Command('p') => {
             s.cmd_palette_open = !s.cmd_palette_open;
             s.cmd_selected_idx = 0;
+            true
+        }
+        Key::Command(',') => {
+            views::command_palette::close(s);
+            s.active_tab = AppTab::Settings;
             true
         }
         Key::Command('r') => {
@@ -1683,4 +1773,51 @@ pub fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
         s.skip_frame_restore = rune_mac::remember_frame("StatPulseMain");
     }
     false
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    use crate::runtime::headless_fixture;
+    use rune::{App, AppSpec, Env, Mods};
+
+    #[test]
+    fn risky_actions_require_confirmation_in_both_workspaces() {
+        for island_expanded in [false, true] {
+            let size = if island_expanded { (560.0, 680.0) } else { (460.0, 720.0) };
+            let app = App::new(AppSpec {
+                on_key: Some(on_key),
+                ..AppSpec::new("StatPulse", size, || AppState::new(None, headless_fixture(), true), view)
+            }).init(move || {
+                let mut s = AppState::new(None, headless_fixture(), true);
+                s.island_expanded = island_expanded;
+                s
+            });
+            let mut rt = app.headless_runtime(size, Env::default());
+            rt.frame(0.0);
+            rt.click("attn-orp-clean");
+            rt.frame(0.1);
+            assert!(matches!(rt.state.pending_action, Some(PendingAction::CleanOrphans)));
+            assert_eq!(rt.presented_focus_key(), Some("action-cancel"));
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(0.2);
+            assert!(rt.state.pending_action.is_none());
+            assert!(rt.state.window_visible);
+            assert_eq!(rt.state.island_expanded, island_expanded);
+
+            rt.click("attn-exp-open");
+            rt.frame(0.3);
+            assert_eq!(rt.state.active_tab, AppTab::Ports);
+            assert_eq!(rt.state.ports_filter, PortsFilter::Exposed);
+        }
+    }
+
+    #[test]
+    fn command_comma_opens_settings() {
+        let mut state = AppState::new(None, headless_fixture(), true);
+        let mut tx = Tx::default();
+        let event = KeyEvent { key: Key::Command(','), mods: Mods { cmd: true, ..Mods::default() } };
+        assert!(on_key(&mut state, &event, &mut tx));
+        assert_eq!(state.active_tab, AppTab::Settings);
+    }
 }

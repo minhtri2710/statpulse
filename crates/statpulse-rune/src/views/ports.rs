@@ -160,8 +160,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut list_card = card("ports-list-card", palette);
     if filtered.is_empty() {
         list_card = list_card.child(
-            text("No listening ports match the current filter")
+            text(if data.ports.is_empty() {
+                "No listening ports reported. Choose Refresh to check again."
+            } else {
+                "No ports match. Clear the search or choose All to see every listening port."
+            })
                 .key("ports-empty-txt")
+                .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_tertiary),
         );
