@@ -13,8 +13,8 @@ use statpulse_core::app_update::{self, UpdateOffer};
 use statpulse_core::application_preferences::adapters::MacLoginItem;
 use statpulse_core::application_preferences::cadence;
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, ApplicationPreferences, KeepAwakeRules, LayoutDensity,
-    QuickSwitchId,
+    ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences, KeepAwakeRules,
+    LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
 use statpulse_core::awake::{self, AwakeStatus, KeepAwakeManager, SleepAssertion};
@@ -889,6 +889,13 @@ pub fn headless_fixture() -> LiveData {
 type PreferencesModule = ApplicationPreferencesModule<ProfileFiles, MacLoginItem>;
 type PolicyModule = ThermalPolicyState<ProfileFiles, ProductionFanActuation>;
 
+fn periodic_charge_policy_active(
+    prefs: &ChargeLimitPreferences,
+    runtime: &ChargePolicyRuntime,
+) -> bool {
+    prefs.enabled || prefs.heat_protection_enabled || runtime.last_applied_enabled == Some(false)
+}
+
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
@@ -1154,14 +1161,12 @@ impl StatPulseRuntime {
             self.policy.lock().unwrap().current()
         };
 
-        if let Availability::Available { value } = &snapshot.battery {
-            if let Ok(mut charge) = self.charge_runtime.lock() {
-                let _ = charge_policy::evaluate_charge_policy(
-                    &prefs.charge_limit,
-                    &mut charge,
-                    value,
-                );
-            }
+        if prefs.enabled_features.devices
+            && let Availability::Available { value } = &snapshot.battery
+            && let Ok(mut charge) = self.charge_runtime.lock()
+            && periodic_charge_policy_active(&prefs.charge_limit, &charge)
+        {
+            charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
         }
 
         let extras = if win_visible || tick.is_multiple_of(4) {
@@ -2266,6 +2271,25 @@ impl StatPulseRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_charge_policy_runs_for_heat_protection_and_to_release_a_hold() {
+        let mut prefs = ChargeLimitPreferences {
+            enabled: false,
+            heat_protection_enabled: false,
+            ..Default::default()
+        };
+        let mut runtime = ChargePolicyRuntime::default();
+        assert!(!periodic_charge_policy_active(&prefs, &runtime));
+        prefs.enabled = true;
+        assert!(periodic_charge_policy_active(&prefs, &runtime));
+        prefs.enabled = false;
+        prefs.heat_protection_enabled = true;
+        assert!(periodic_charge_policy_active(&prefs, &runtime));
+        prefs.heat_protection_enabled = false;
+        runtime.last_applied_enabled = Some(false);
+        assert!(periodic_charge_policy_active(&prefs, &runtime));
+    }
 
     #[test]
     fn hidden_layout_change_displaces_last_visible_size() {
