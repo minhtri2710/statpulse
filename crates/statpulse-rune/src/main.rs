@@ -125,7 +125,10 @@ fn main() {
             && placement.content_size.0 > 0
             && placement.content_size.1 > 0
         {
-            *rt.normal_window_size.lock().unwrap() = Some(placement.logical_content_size());
+            rt.normal_window_size
+                .lock()
+                .unwrap()
+                .remember(placement.logical_content_size());
         }
         false
     })

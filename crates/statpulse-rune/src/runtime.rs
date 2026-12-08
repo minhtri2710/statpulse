@@ -1,6 +1,7 @@
 use crate::island::{self, IslandAlert};
 use crate::navigation::{AppTab, TabCounts};
 use crate::shell::AppState;
+use crate::theme::layout_window_size;
 use crate::tray;
 use rune::{AppHandle, OverlayHandle, Tray};
 use statpulse_core::agent_hooks::{
@@ -53,6 +54,25 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
+
+#[derive(Default)]
+pub struct NormalWindowSize(Option<(f32, f32)>);
+
+impl NormalWindowSize {
+    pub fn remember(&mut self, size: (f32, f32)) {
+        self.0 = Some(size);
+    }
+
+    fn layout_changed(&mut self, previous: LayoutDensity, next: LayoutDensity) {
+        if previous != next {
+            self.0 = None;
+        }
+    }
+
+    fn for_layout(&self, density: LayoutDensity) -> (f32, f32) {
+        self.0.unwrap_or_else(|| layout_window_size(density))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct LiveData {
@@ -868,7 +888,7 @@ pub struct StatPulseRuntime {
     pub last_tray_icon_hash: AtomicU64,
     pub last_tray_title: Mutex<Option<String>>,
     pub window_visible: AtomicBool,
-    pub normal_window_size: Mutex<Option<(f32, f32)>>,
+    pub normal_window_size: Mutex<NormalWindowSize>,
     pub tray_open_frame: Mutex<Option<tray::PopoverFrame>>,
     pub island_expanded: AtomicBool,
     app_slot: Mutex<Option<AppHandle<AppState>>>,
@@ -969,7 +989,7 @@ impl StatPulseRuntime {
             last_tray_icon_hash: AtomicU64::new(0),
             last_tray_title: Mutex::new(None),
             window_visible: AtomicBool::new(false),
-            normal_window_size: Mutex::new(None),
+            normal_window_size: Mutex::default(),
             tray_open_frame: Mutex::new(None),
             island_expanded: AtomicBool::new(false),
             app_slot: Mutex::new(None),
@@ -984,6 +1004,14 @@ impl StatPulseRuntime {
 
     pub fn snapshot_live(&self) -> LiveData {
         self.live.lock().unwrap().clone()
+    }
+
+    pub fn popover_size(&self) -> (f32, f32) {
+        let live = self.live.lock().unwrap();
+        self.normal_window_size
+            .lock()
+            .unwrap()
+            .for_layout(live.preferences.layout_density)
     }
 
     pub fn set_island_expanded(&self, expanded: bool) {
@@ -1229,6 +1257,10 @@ impl StatPulseRuntime {
 
         {
             let mut live = self.live.lock().unwrap();
+            self.normal_window_size
+                .lock()
+                .unwrap()
+                .layout_changed(live.preferences.layout_density, next.layout_density);
             live.preferences = next;
         }
         self.push_live_to_ui();
@@ -2102,6 +2134,26 @@ impl StatPulseRuntime {
                 state.window_visible = visible;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_layout_change_displaces_last_visible_size() {
+        let mut size = NormalWindowSize::default();
+        size.remember((600.0, 710.0));
+
+        size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::DynamicIsland);
+        assert_eq!(size.for_layout(LayoutDensity::DynamicIsland), (600.0, 710.0));
+
+        size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::Compact);
+        assert_eq!(
+            size.for_layout(LayoutDensity::Compact),
+            layout_window_size(LayoutDensity::Compact)
+        );
     }
 }
 

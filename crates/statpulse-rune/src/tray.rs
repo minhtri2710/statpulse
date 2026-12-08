@@ -485,13 +485,16 @@ pub fn handle_tray_event(
                 let rt = runtime.clone();
                 let app = app_handle.clone();
                 std::thread::spawn(move || {
-                    let _ = rt.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                        value: density,
-                    });
-                    let (w, h) = layout_window_size(density);
-                    app.update(move |_, tx| {
-                        tx.resize_window((w, h));
-                    });
+                    if rt
+                        .apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
+                            value: density,
+                        })
+                        .is_ok()
+                    {
+                        app.update(move |_, tx| {
+                            tx.resize_window(layout_window_size(density));
+                        });
+                    }
                 });
             }
             "toggle_traffic_light" => {
@@ -543,10 +546,7 @@ fn toggle_popover_window(
         });
         let displays = rune::displays();
         if let Some(display) = tray_display(&displays, tray_rect) {
-            let last_size = *runtime.normal_window_size.lock().unwrap();
-            let size = last_size.unwrap_or_else(|| {
-                layout_window_size(runtime.snapshot_live().preferences.layout_density)
-            });
+            let size = runtime.popover_size();
             *runtime.tray_open_frame.lock().unwrap() =
                 Some(popover_frame(display, tray_rect, size));
             // AppKit restores the saved origin when the autosave name is first assigned.
