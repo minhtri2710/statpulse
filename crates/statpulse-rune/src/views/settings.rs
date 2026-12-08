@@ -226,38 +226,36 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         None,
         palette,
     ));
-    for (row_idx, chunk) in tab_toggles.chunks(5).enumerate() {
-        let mut r = row().key(format!("set-tabs-r-{row_idx}")).w_full().flex_wrap().gap(4.0);
-        for &(label, on, key_id) in chunk {
-            let mut next = ef;
-            match key_id {
-                "fans" => next.fans = !next.fans,
-                "system" => next.system = !next.system,
-                "apps" => next.apps = !next.apps,
-                "network" => next.network = !next.network,
-                "devices" => next.devices = !next.devices,
-                "volume" => next.volume = !next.volume,
-                "ports" => next.ports = !next.ports,
-                "agents" => next.agents = !next.agents,
-                "awake" => next.awake = !next.awake,
-                "design" => next.design = !next.design,
-                _ => {}
-            }
-            r = r.child(action_chip(
-                format!("set-tab-{key_id}"),
-                label,
-                on,
-                Some(palette.accent),
-                palette,
-                move |s| {
-                    s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures {
-                        value: next,
-                    });
-                },
-            ));
+    let mut tab_options = row().key("set-tab-options").w_full().flex_wrap().gap(4.0);
+    for (label, on, key_id) in tab_toggles {
+        let mut next = ef;
+        match key_id {
+            "fans" => next.fans = !next.fans,
+            "system" => next.system = !next.system,
+            "apps" => next.apps = !next.apps,
+            "network" => next.network = !next.network,
+            "devices" => next.devices = !next.devices,
+            "volume" => next.volume = !next.volume,
+            "ports" => next.ports = !next.ports,
+            "agents" => next.agents = !next.agents,
+            "awake" => next.awake = !next.awake,
+            "design" => next.design = !next.design,
+            _ => {}
         }
-        tabs_card = tabs_card.child(r);
+        tab_options = tab_options.child(action_chip(
+            format!("set-tab-{key_id}"),
+            label,
+            on,
+            Some(palette.accent),
+            palette,
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures {
+                    value: next,
+                });
+            },
+        ));
     }
+    tabs_card = tabs_card.child(tab_options);
 
     // 3. Charge Limit Policy
     let cl = prefs.charge_limit;

@@ -38,6 +38,10 @@ pub fn page(key: &'static str) -> El {
     col().key(key).w_full().gap(SPACE_LG)
 }
 
+pub fn responsive_grid(key: &'static str, min_tile_width: f32) -> El {
+    el().key(key).w_full().auto_fit_columns(min_tile_width).gap(SPACE_MD)
+}
+
 pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
     let mut style = TextStyle::new(size, weight);
     if palette.mono_font {

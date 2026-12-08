@@ -2,11 +2,14 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, hex};
 use crate::views::{
-    SPACE_SM, action_chip, card, format_memory_mb, kv_row, progress_bar, page, section_head, text_style,
+    SPACE_SM, action_chip, card, format_memory_mb, kv_row, progress_bar, page, responsive_grid,
+    section_head, text_style,
 };
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 use statpulse_core::application_preferences::contract::QuickSwitchId;
+
+const SILICON_TILE_MIN_WIDTH: f32 = 80.0;
 
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let Some(extras) = &data.extras else {
@@ -213,8 +216,6 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let silicon_chip = |key: &'static str, lbl: &'static str, watts: f64| {
         col()
             .key(key)
-            .grow(1.0)
-            .min_w(0.0)
             .padding(7.0)
             .radius(7.0)
             .fill(palette.surface)
@@ -246,10 +247,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             palette,
         ))
         .child(
-            row()
-                .key("sys-silicon-grid")
-                .w_full()
-                .gap(5.0)
+            responsive_grid("sys-silicon-grid", SILICON_TILE_MIN_WIDTH)
                 .child(silicon_chip("sp-cpu", "CPU", sp.cpu_watts))
                 .child(silicon_chip("sp-gpu", "GPU", sp.gpu_watts))
                 .child(silicon_chip("sp-ane", "ANE", sp.ane_watts))

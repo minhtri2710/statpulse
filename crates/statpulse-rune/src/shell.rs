@@ -1085,6 +1085,8 @@ fn render_footer(s: &AppState, palette: &LookPalette, oled: bool) -> El {
 }
 
 pub fn render_island_workspace(s: &AppState) -> El {
+    const ISLAND_NAV_PILL_MIN_WIDTH: f32 = 80.0;
+
     let prefs = &s.live.preferences;
     let load = ThermalLoad::from_cpu_celsius(s.live.cpu_celsius());
     let palette = palette_for(prefs.popover_look, prefs.chart_palette, load).island_oled();
@@ -1328,83 +1330,77 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(live_activity_pill)
         .child(quick_controls);
 
-    // Horizontal pill navigation (2 tidy rows, full-width cards below)
-    let mut nav_box = col()
+    let mut nav_box = el()
         .key("di-nav")
         .w_full()
+        .auto_fit_columns(ISLAND_NAV_PILL_MIN_WIDTH)
         .px(10.0)
         .py(5.0)
         .gap(4.0)
         .fill(hex(0x000000))
         .border_sides([0.0, 0.0, 1.0, 0.0], rgba(255, 255, 255, 0.06));
-    for (r_idx, chunk) in tabs.chunks(6).enumerate() {
-        let mut r = row().key(format!("di-nav-r-{r_idx}")).w_full().gap(4.0);
-        for &tab in chunk {
-            let is_active = tab == active_tab;
-            let badge = get_tab_badge(tab, counts);
-            let mut pill = row()
-                .key(format!("di-tab-{}", tab.id()))
-                .role("tab")
-                .label(tab.title())
-                .focusable(true)
-                .focus_ring(2.0, 1.0, palette.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .px(7.0)
-                .py(3.5)
-                .center()
-                .radius(999.0)
-                .fill(if is_active {
-                    palette.accent.alpha(0.16)
+    for &tab in &tabs {
+        let is_active = tab == active_tab;
+        let badge = get_tab_badge(tab, counts);
+        let mut pill = row()
+            .key(format!("di-tab-{}", tab.id()))
+            .role("tab")
+            .label(tab.title())
+            .focusable(true)
+            .focus_ring(2.0, 1.0, palette.text)
+            .gap(4.0)
+            .px(7.0)
+            .py(3.5)
+            .center()
+            .radius(999.0)
+            .fill(if is_active {
+                palette.accent.alpha(0.16)
+            } else {
+                rgba(255, 255, 255, 0.04)
+            })
+            .hover(rgba(255, 255, 255, 0.10))
+            .border(
+                1.0,
+                if is_active {
+                    palette.accent.alpha(0.42)
                 } else {
-                    rgba(255, 255, 255, 0.04)
-                })
-                .hover(rgba(255, 255, 255, 0.10))
-                .border(
-                    1.0,
-                    if is_active {
-                        palette.accent.alpha(0.42)
+                    Color::TRANSPARENT
+                },
+            )
+            .motion(motion::SNAPPY)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.active_tab = tab)
+            .child(
+                text(tab.label())
+                    .key(format!("di-tab-{}-lbl", tab.id()))
+                    .font(text_style(9.5, 600.0, &palette))
+                    .color(if is_active {
+                        palette.accent
                     } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .motion(motion::SNAPPY)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut AppState| s.active_tab = tab)
-                .child(
-                    text(tab.label())
-                        .key(format!("di-tab-{}-lbl", tab.id()))
-                        .font(text_style(9.5, 600.0, &palette))
-                        .color(if is_active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        }),
-                );
-            if tab == AppTab::Awake && s.live.awake.keep_awake_active {
-                pill = pill.child(
-                    el().key("di-tab-awake-dot")
-                        .size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(palette.warn),
-                );
-            }
-            if let Some(n) = badge {
-                pill = pill.child(
-                    text(n.to_string())
-                        .key(format!("di-tab-{}-cnt", tab.id()))
-                        .font(text_style(8.5, 700.0, &palette).features("'tnum' 1"))
-                        .color(if is_active {
-                            palette.accent
-                        } else {
-                            palette.text_tertiary
-                        }),
-                );
-            }
-            r = r.child(pill);
+                        palette.text_secondary
+                    }),
+            );
+        if tab == AppTab::Awake && s.live.awake.keep_awake_active {
+            pill = pill.child(
+                el().key("di-tab-awake-dot")
+                    .size(5.0, 5.0)
+                    .radius(2.5)
+                    .fill(palette.warn),
+            );
         }
-        nav_box = nav_box.child(r);
+        if let Some(n) = badge {
+            pill = pill.child(
+                text(n.to_string())
+                    .key(format!("di-tab-{}-cnt", tab.id()))
+                    .font(text_style(8.5, 700.0, &palette).features("'tnum' 1"))
+                    .color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.text_tertiary
+                    }),
+            );
+        }
+        nav_box = nav_box.child(pill);
     }
 
     let inner = match active_tab {

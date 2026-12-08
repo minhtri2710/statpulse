@@ -71,7 +71,7 @@ fn scene_rect(tree: &serde_json::Value, key: &str) -> [f64; 4] {
 #[cfg(unix)]
 #[test]
 fn workspace_uses_aligned_gutters_and_equal_metric_columns() {
-    let tree = scene_elements("home");
+    let tree = scene_elements_with_args("home", &["--size", "560x650"]);
     let rect = |key| scene_rect(&tree, key);
 
     assert_eq!(rect("shell-rail")[2], 64.0);
@@ -91,6 +91,40 @@ fn workspace_uses_aligned_gutters_and_equal_metric_columns() {
         assert_eq!(top_x, bottom_x);
         assert!((top_width - width).abs() < 0.02);
         assert_eq!(top_width, bottom_width);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dashboard_grids_reflow_with_available_content_width() {
+    let tiles = ["bento-cpu", "bento-gpu", "bento-mem", "bento-fan", "bento-net", "bento-bat"];
+    for (scene, widths) in [("home", [1, 2, 3]), ("island-expanded", [2, 2, 3])] {
+        for (size, columns) in ["360x1350", "430x1350", "560x1350"].into_iter().zip(widths) {
+            let tree = scene_elements_with_args(scene, &["--size", size]);
+            let [gx, _, gw, _] = scene_rect(&tree, "home-metrics");
+            let expected_width = (gw - 8.0 * (columns - 1) as f64) / columns as f64;
+            for (i, key) in tiles.iter().enumerate() {
+                let [x, y, w, _] = scene_rect(&tree, key);
+                let expected_x = gx + (i % columns) as f64 * (expected_width + 8.0);
+                assert!((x - expected_x).abs() <= 0.02, "{scene} {size}: {key} in wrong column");
+                assert!((w - expected_width).abs() <= 0.02 && w >= 144.0);
+                if i >= columns {
+                    let [_, prev_y, _, prev_h] = scene_rect(&tree, tiles[i - columns]);
+                    assert!(y >= prev_y + prev_h + 7.98, "{scene} {size}: {key} overlaps previous row");
+                }
+            }
+        }
+    }
+
+    for (scene, grid, first, next) in [
+        ("system", "sys-silicon-grid", "sp-cpu", "sp-ane"),
+        ("design", "design-look-grid", "design-look-LiquidGlass", "design-look-Classic"),
+        ("island-expanded", "di-nav", "di-tab-home", "di-tab-network"),
+    ] {
+        let narrow = scene_elements_with_args(scene, &["--size", "360x1350"]);
+        let wide = scene_elements_with_args(scene, &["--size", "560x1350"]);
+        assert!(scene_rect(&narrow, next)[1] > scene_rect(&narrow, first)[1], "{grid} must wrap");
+        assert_eq!(scene_rect(&wide, next)[1], scene_rect(&wide, first)[1], "{grid} must share a row when wide");
     }
 }
 
@@ -157,7 +191,7 @@ fn dashboard_controls_stay_inside_their_rows_at_minimum_width() {
         ]),
         ("settings", &[
             ("workspace-mode-options", "layout_dynamic_island"),
-            ("set-tabs-r-0", "set-tab-devices"),
+            ("set-tab-options", "set-tab-devices"),
             ("set-al-thresh-row", "set-al-d-up"),
             ("set-about-profiles", "set-prof-import"),
         ]),

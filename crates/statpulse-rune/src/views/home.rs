@@ -5,7 +5,7 @@ use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
     CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card, format_memory_mb,
-    format_rate_bps, kv_row, mini_sparkline, page, progress_bar, section_head, text_style,
+    format_rate_bps, kv_row, mini_sparkline, page, progress_bar, responsive_grid, section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -14,6 +14,9 @@ use statpulse_core::application_preferences::contract::TemperatureUnit;
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode, FanReading};
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
+
+const METRIC_TILE_MIN_WIDTH: f32 = 144.0;
+const COMPARISON_TILE_MIN_WIDTH: f32 = 72.0;
 
 pub fn build_health_diagnosis(data: &LiveData) -> Vec<String> {
     let unit = data.preferences.temperature_unit;
@@ -165,8 +168,6 @@ fn bento_tile(
         .key(key)
         .role("button")
         .label(tag)
-        .grow(1.0)
-        .min_w(0.0)
         .gap(SPACE_SM)
         .padding(SPACE_MD)
         .radius(CONTROL_RADIUS)
@@ -448,10 +449,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .map(|w| format!("{w:.1}W"))
         .unwrap_or_else(|| "Power".into());
 
-    let bento_row_1 = row()
-        .key("home-bento-1")
-        .w_full()
-        .gap(SPACE_MD)
+    let metrics = responsive_grid("home-metrics", METRIC_TILE_MIN_WIDTH)
         .child(bento_tile(
             "bento-cpu",
             "CPU",
@@ -481,12 +479,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             &mem_hist,
             AppTab::System,
             palette,
-        ));
-
-    let bento_row_2 = row()
-        .key("home-bento-2")
-        .w_full()
-        .gap(SPACE_MD)
+        ))
         .child(bento_tile(
             "bento-fan",
             "FANS",
@@ -788,6 +781,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 row()
                     .key(format!("home-proc-{i}"))
                     .w_full()
+                    .flex_wrap()
+                    .gap(SPACE_SM)
                     .justify_between()
                     .center_y()
                     .px(7.0)
@@ -799,6 +794,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .child(
                         text(proc.name.clone())
                             .key(format!("home-proc-{i}-name"))
+                            .shrink()
+                            .wrap_anywhere()
                             .font(text_style(10.5, 500.0, palette))
                             .color(palette.text),
                     )
@@ -834,7 +831,6 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let col_tint = if val > 0.5 { palette.warn } else { palette.good };
             col()
                 .key(key)
-                .grow(1.0)
                 .gap(1.0)
                 .child(
                     text(lbl)
@@ -862,10 +858,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 palette,
             ))
             .child(
-                row()
-                    .key("home-ab-grid")
-                    .w_full()
-                    .gap(6.0)
+                responsive_grid("home-ab-grid", COMPARISON_TILE_MIN_WIDTH)
                     .child(delta_tile("ab-avg-t", "Avg °C", cmp.delta_avg_temp, "°"))
                     .child(delta_tile("ab-pk-t", "Peak °C", cmp.delta_peak_temp, "°"))
                     .child(delta_tile("ab-cpu", "CPU", cmp.delta_avg_cpu, "%"))
@@ -1038,14 +1031,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     if let Some(hc) = health_card {
         root = root.child(hc);
     }
-    root = root.child(
-        col()
-            .key("home-metrics")
-            .w_full()
-            .gap(SPACE_MD)
-            .child(bento_row_1)
-            .child(bento_row_2),
-    );
+    root = root.child(metrics);
     root = root.child(fans_card).child(procs_card);
     if let Some(spec) = spectrum_card {
         root = root.child(spec);
