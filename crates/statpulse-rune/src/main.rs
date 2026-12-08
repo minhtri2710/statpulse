@@ -32,6 +32,12 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
         s.show_health_report = true;
     }),
     ("fans", |s| s.active_tab = AppTab::Fans),
+    ("fans-dust-status", |s| {
+        s.active_tab = AppTab::Fans;
+        s.live.status_message = Some(
+            "Dust Blast could not start: The fan control helper is not registered. Install the helper from the packaged StatPulse app and try again.".into(),
+        );
+    }),
     ("fans-no-helper", |s| {
         s.active_tab = AppTab::Fans;
         s.live.fan_actuation_status =

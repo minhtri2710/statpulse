@@ -974,6 +974,8 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(msg.clone())
                         .key("shell-status-msg")
+                        .grow(1.0)
+                        .min_w(0.0)
                         .wrap()
                         .font(text_style(DETAIL_SIZE, 500.0, &palette))
                         .color(palette.text),
@@ -1444,6 +1446,9 @@ pub fn render_island_workspace(s: &AppState) -> El {
                 .child(
                     text(msg.clone())
                         .key("di-status-msg")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
                         .font(text_style(10.0, 500.0, &palette))
                         .color(palette.text),
                 ),

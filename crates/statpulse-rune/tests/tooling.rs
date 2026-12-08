@@ -37,8 +37,14 @@ fn standalone_scene_reaches_rune_window_validation_without_live_runtime() {
 
 #[cfg(unix)]
 fn scene_elements(scene: &str) -> serde_json::Value {
+    scene_elements_with_args(scene, &[])
+}
+
+#[cfg(unix)]
+fn scene_elements_with_args(scene: &str, args: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_statpulse-rune"))
         .args(["--scene", scene, "--tree", "/dev/stdout"])
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -95,6 +101,17 @@ fn system_storage_label_leaves_space_for_its_value() {
     let [label_x, _, label_width, _] = scene_rect(&tree, "sys-ssd-smart-lbl");
     let [value_x, ..] = scene_rect(&tree, "sys-ssd-smart-val");
     assert!(value_x - label_x - label_width >= 7.98);
+}
+
+#[cfg(unix)]
+#[test]
+fn dust_blast_status_wraps_inside_the_compact_dashboard() {
+    let tree = scene_elements_with_args("fans-dust-status", &["--size", "430x650"]);
+    let [banner_x, _, banner_width, banner_height] = scene_rect(&tree, "shell-status-banner");
+    let [text_x, _, text_width, text_height] = scene_rect(&tree, "shell-status-msg");
+    assert!(text_x >= banner_x && text_x + text_width <= banner_x + banner_width);
+    assert!(banner_x + banner_width <= 430.0);
+    assert!(text_height > 24.0 && text_height < banner_height);
 }
 
 #[cfg(unix)]
