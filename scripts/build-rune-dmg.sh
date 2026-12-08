@@ -49,7 +49,7 @@ install_binary() {
   done
   if [[ "$suffix" == universal ]]; then
     lipo -create "${inputs[@]}" -output "$destination"
-    lipo -verify_arch arm64 x86_64 "$destination"
+    lipo "$destination" -verify_arch arm64 x86_64
     chmod 755 "$destination"
   else
     install -m 755 "${inputs[0]}" "$destination"
