@@ -2213,6 +2213,24 @@ mod tests {
             layout_window_size(LayoutDensity::Compact)
         );
     }
+
+    #[test]
+    fn history_does_not_repeat_cached_rates_after_a_failed_network_read() {
+        let data = headless_fixture();
+        let snapshot = data.telemetry.unwrap();
+        let mut extras = data.extras.unwrap();
+        let good = build_history_sample(&snapshot, Some(&extras));
+        assert!(good.net_down_kbps > 0.0 && good.net_up_kbps > 0.0);
+
+        extras.network.counter_sample = Some(Err(()));
+        let failed = build_history_sample(&snapshot, Some(&extras));
+        assert_eq!((failed.net_down_kbps, failed.net_up_kbps), (0.0, 0.0));
+        assert_eq!(failed.mem_pct, good.mem_pct);
+
+        extras.network.counter_sample = None;
+        let waiting = build_history_sample(&snapshot, Some(&extras));
+        assert_eq!((waiting.net_down_kbps, waiting.net_up_kbps), (0.0, 0.0));
+    }
 }
 
 fn build_history_sample(
@@ -2258,6 +2276,7 @@ fn build_history_sample(
         })
         .unwrap_or(0.0);
     let (net_down_kbps, net_up_kbps) = extras
+        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
         .map(|e| {
             (
                 e.network.rx_bytes_per_sec / 1024.0,
