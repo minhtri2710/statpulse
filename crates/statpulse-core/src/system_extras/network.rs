@@ -635,10 +635,6 @@ pub fn list_app_connections(process_name: &str) -> Result<Vec<AppConnectionItem>
     })
 }
 
-pub fn parse_wifi_profiler_json(raw: &str) -> WifiDiagnostics {
-    wifi_profiler_reading(raw).unwrap_or_default()
-}
-
 fn wifi_profiler_reading(raw: &str) -> Option<WifiDiagnostics> {
     let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     let adapters = val["SPAirPortDataType"].as_array()?;
@@ -729,10 +725,6 @@ fn collect_wifi_diagnostics() -> Sampled<WifiDiagnostics> {
             .unwrap_or_default();
         sampled(wifi_profiler_reading(&raw))
     })
-}
-
-pub fn parse_tailscale_json(raw: &str) -> TailscaleStatus {
-    tailscale_reading(raw).unwrap_or_default()
 }
 
 fn tailscale_reading(raw: &str) -> Option<TailscaleStatus> {
@@ -1128,7 +1120,7 @@ IPNExtens 772 me 8u IPv4 0x3 0t0 UDP *:41641
                 }]
             }]
         }"#;
-        let wifi = parse_wifi_profiler_json(wifi_json);
+        let wifi = wifi_profiler_reading(wifi_json).unwrap();
         assert_eq!(wifi.tx_rate_mbps, Some(866));
         assert_eq!(wifi.rssi_dbm, Some(-43));
         assert_eq!(wifi.noise_dbm, Some(-88));
@@ -1142,7 +1134,7 @@ IPNExtens 772 me 8u IPv4 0x3 0t0 UDP *:41641
                 "k2": { "HostName": "localhost", "DNSName": "beos-phone.taila6e3f9.ts.net.", "Online": true, "TailscaleIPs": ["100.85.225.78"] }
             }
         }"#;
-        let ts = parse_tailscale_json(ts_json);
+        let ts = tailscale_reading(ts_json).unwrap();
         assert!(ts.running);
         assert_eq!(ts.tailscale_ip.as_deref(), Some("100.93.250.37"));
         assert_eq!(
