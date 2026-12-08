@@ -46,6 +46,9 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
         net.tunnel_sample = old_sample;
         net.tailscale_sample = old_sample;
         net.counter_sample = old_sample;
+        let sample = &mut s.live.history_samples[3];
+        sample.net_down_kbps = None;
+        sample.net_up_kbps = None;
     }),
     ("ports", |s| s.active_tab = AppTab::Ports),
     ("devices", |s| s.active_tab = AppTab::Devices),

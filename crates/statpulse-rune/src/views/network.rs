@@ -276,7 +276,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     );
     let has_tunnel_status = tunnel_status.is_some();
     if let Some(status) = tunnel_status {
-        overlay_card = overlay_card.child(status.render("net-tunnel-source-status", palette));
+        overlay_card = overlay_card
+            .child(section_head("net-tunnel-head", "SSH & Other Tunnels", None, palette))
+            .child(status.render("net-tunnel-source-status", palette));
     }
     if net.ssh_tunnels.is_empty() && !has_tunnel_status {
         overlay_card = overlay_card.child(
