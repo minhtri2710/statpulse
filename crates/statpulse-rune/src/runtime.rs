@@ -1169,7 +1169,9 @@ impl StatPulseRuntime {
             charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
         }
 
-        let extras = if win_visible || tick.is_multiple_of(4) {
+        let extras = if win_visible {
+            Some(system_extras::collect_system_extras())
+        } else if tick.is_multiple_of(4) {
             Some(system_extras::collect_pill_extras())
         } else {
             system_extras::latest_cached_snapshot()
