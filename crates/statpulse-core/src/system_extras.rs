@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use storage::{count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics};
-use ts_rs::TS;
 
 pub use audio::{
     control_media_playback, is_camera_or_mic_active, list_audio_devices, set_app_audio_volume,
@@ -49,8 +48,7 @@ pub use storage::{
     RebuildableCacheItem, SsdHealthMetrics,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MemoryMetrics {
     pub total_gb: f64,
     pub used_gb: f64,
@@ -65,15 +63,13 @@ pub struct MemoryMetrics {
     pub swap_outs_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SelfCostMetrics {
     pub cpu_percent: f64,
     pub memory_mb: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SystemExtrasSnapshot {
     pub memory: MemoryMetrics,
     pub disk: DiskMetrics,
@@ -82,7 +78,6 @@ pub struct SystemExtrasSnapshot {
     pub network: NetworkSnapshot,
     pub agents: Vec<AgentSessionItem>,
     #[serde(skip)]
-    #[ts(skip)]
     pub agent_sample: Option<Result<u64, ()>>,
     pub audio: AudioSnapshot,
     #[serde(default)]

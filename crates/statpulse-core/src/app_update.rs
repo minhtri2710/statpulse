@@ -13,8 +13,8 @@ use std::time::Duration;
 
 const RELEASE_API_URL: &str = "https://api.github.com/repos/minhtri2710/statpulse/releases/latest";
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/minhtri2710/statpulse/releases/download";
-const EXPECTED_IDENTIFIER: &str = env!("STATPULSE_BUNDLE_ID");
-const CURRENT_VERSION: &str = env!("STATPULSE_VERSION");
+const EXPECTED_IDENTIFIER: &str = crate::BUNDLE_ID;
+const CURRENT_VERSION: &str = crate::APP_VERSION;
 const MAX_RELEASE_BYTES: u64 = 2_097_152;
 const MAX_DMG_BYTES: u64 = 536_870_912;
 const DOWNLOAD_TIMEOUT_SECS: &str = "600";
@@ -564,8 +564,7 @@ pub fn discard(version: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug, serde::Serialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct UpdateOffer {
     pub version: String,
     pub name: String,
@@ -868,8 +867,7 @@ pub fn install(version: &str) -> Result<(), String> {
 
 // Two-phase startup acknowledgement for the update handshake: the ready
 // byte is sent exactly once, only after native setup completed AND the UI
-// mounted, in either arrival order. Tauri entry points stay as thin
-// adapters over these calls.
+// mounted, in either arrival order.
 
 // Set when this process was launched as an update payload; the marker is
 // captured before any spawned child can inherit it.
@@ -908,8 +906,7 @@ pub fn native_ready() {
     startup_ready(STARTUP_NATIVE_READY);
 }
 
-/// Invoked once by the UI after React has committed; proves the updated app
-/// reached a running UI to the parent waiting on the handshake socket.
+/// Invoked on the UI event loop to confirm startup to the updating process.
 pub fn ui_ready() {
     startup_ready(STARTUP_UI_READY);
 }

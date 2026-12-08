@@ -9,10 +9,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use ts_rs::TS;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ConfigurationBundle {
     pub version: u32,
     pub preferences: ApplicationPreferences,
@@ -23,7 +21,7 @@ pub fn default_macos_app_data_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME environment variable is unset")?;
     Ok(PathBuf::from(home)
         .join("Library/Application Support")
-        .join(env!("STATPULSE_BUNDLE_ID")))
+        .join(crate::BUNDLE_ID))
 }
 
 pub const PREFERENCES_FILE: &str = "application-preferences.json";

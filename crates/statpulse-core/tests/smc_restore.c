@@ -1,5 +1,5 @@
 /*
- * Native regression fixture for src-tauri/src/smc/smc.c fan restore logic.
+ * Native regression fixture for src/smc/smc.c fan restore logic.
  *
  * Compiled with -DIOConnectCallStructMethod=statpulse_fixture_smc so every SMC
  * transport call is answered by the synthetic firmware model below. No IOKit

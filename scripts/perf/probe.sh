@@ -9,7 +9,7 @@ trap 'rm -f "$OUT"' EXIT
 
 for i in $(seq 1 "$RUNS"); do
   echo "== probe run $i/$RUNS" >&2
-  cargo test --release --manifest-path src-tauri/Cargo.toml --lib perf_probe::scenario \
+  cargo test --locked --release -p statpulse-core --lib perf_probe::scenario \
     -- --ignored --nocapture --test-threads=1 2>/dev/null | sed -n 's/.*PERF_JSON //p' >>"$OUT"
 done
 

@@ -1,20 +1,5 @@
 fn main() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../../package.json")).expect("valid package.json");
-    let version = manifest["version"].as_str().expect("package.json version");
-    println!("cargo:rerun-if-changed=../../package.json");
-    println!("cargo:rustc-env=STATPULSE_VERSION={version}");
-
-    let identifier = std::fs::read_to_string("../../src-tauri/tauri.conf.json")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|cfg| cfg["identifier"].as_str().map(str::to_string))
-        .unwrap_or_else(|| "com.statpulse.app".to_string());
-    println!("cargo:rerun-if-changed=../../src-tauri/tauri.conf.json");
-    println!("cargo:rustc-env=STATPULSE_BUNDLE_ID={identifier}");
-
-    #[cfg(target_os = "macos")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("src/smc/smc.c")
             .file("src/power_events.m")

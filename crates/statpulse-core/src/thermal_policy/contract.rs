@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum ThermalPolicyMode {
     #[default]
     SystemAuto,
@@ -34,9 +32,8 @@ impl ThermalPolicyMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
 pub enum ThermalTarget {
     Hottest,
     Cpu,
@@ -44,8 +41,7 @@ pub enum ThermalTarget {
     SensorKey { key: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThermalRule {
     pub id: String,
     pub name: String,
@@ -57,8 +53,7 @@ pub struct ThermalRule {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ThermalPolicySettings {
     pub mode: ThermalPolicyMode,
     pub rules: Vec<ThermalRule>,

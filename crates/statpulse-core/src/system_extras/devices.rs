@@ -2,10 +2,8 @@ use crate::proc_info::{cmd_stdout, round1};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BluetoothDeviceItem {
     pub name: String,
     pub device_type: String,
@@ -14,15 +12,13 @@ pub struct BluetoothDeviceItem {
     pub rssi: Option<i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsbDeviceItem {
     pub name: String,
     pub depth: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChargerAdapterInfo {
     pub connected: bool,
     pub watts: Option<u32>,
@@ -31,24 +27,18 @@ pub struct ChargerAdapterInfo {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BatteryHealthVitals {
-    #[ts(type = "number | null")]
     pub design_capacity_mah: Option<u32>,
-    #[ts(type = "number | null")]
     pub nominal_capacity_mah: Option<u32>,
-    #[ts(type = "number | null")]
     pub raw_max_capacity_mah: Option<u32>,
     pub health_percent: Option<u8>,
     pub voltage_v: Option<f64>,
     pub amperage_ma: Option<i32>,
-    #[ts(type = "number | null")]
     pub time_remaining_min: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DevicesSnapshot {
     pub bluetooth: Vec<BluetoothDeviceItem>,
     pub usb: Vec<UsbDeviceItem>,
@@ -57,8 +47,7 @@ pub struct DevicesSnapshot {
     pub battery_health: BatteryHealthVitals,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SiliconPowerBreakdown {
     pub cpu_watts: f64,
     pub gpu_watts: f64,
@@ -607,10 +596,14 @@ mod tests {
     }
 
     #[test]
-    fn info_plist_declares_bluetooth_usage_description() {
-        let raw = include_str!("../../../../src-tauri/Info.plist");
+    fn info_plist_matches_the_app_identity_and_declares_bluetooth_use() {
+        let raw = include_str!("../../../../packaging/macos/Info.plist");
         let val = plist::Value::from_reader_xml(raw.as_bytes()).expect("valid Info.plist XML");
         let dict = val.as_dictionary().expect("Info.plist root dictionary");
+        assert_eq!(
+            dict.get("CFBundleIdentifier").and_then(plist::Value::as_string),
+            Some(crate::BUNDLE_ID)
+        );
         let desc = dict
             .get("NSBluetoothAlwaysUsageDescription")
             .and_then(|v| v.as_string())

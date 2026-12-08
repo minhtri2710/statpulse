@@ -7,33 +7,27 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppNetworkUsage {
     pub name: String,
     pub rx_bytes_per_sec: f64,
     pub tx_bytes_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WifiDiagnostics {
     pub channel: String,
     pub phy_mode: String,
     pub security: String,
-    #[ts(type = "number | null")]
     pub tx_rate_mbps: Option<u32>,
-    #[ts(type = "number | null")]
     pub mcs_index: Option<u32>,
     pub rssi_dbm: Option<i32>,
     pub noise_dbm: Option<i32>,
     pub snr_db: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TailscaleStatus {
     pub installed: bool,
     pub running: bool,
@@ -43,8 +37,7 @@ pub struct TailscaleStatus {
     pub online_peers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshTunnelItem {
     pub pid: u32,
     pub kind: String,
@@ -52,20 +45,15 @@ pub struct SshTunnelItem {
     pub target: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkSnapshot {
     #[serde(skip)]
-    #[ts(skip)]
     pub counter_sample: Option<Result<u64, ()>>,
     #[serde(skip)]
-    #[ts(skip)]
     pub wifi_sample: Option<Result<u64, ()>>,
     #[serde(skip)]
-    #[ts(skip)]
     pub tailscale_sample: Option<Result<u64, ()>>,
     #[serde(skip)]
-    #[ts(skip)]
     pub tunnel_sample: Option<Result<u64, ()>>,
     pub interface: String,
     pub local_ip: String,
@@ -90,8 +78,7 @@ pub struct NetworkSnapshot {
     pub custom_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpeedTestResult {
     pub download_mbps: f64,
     pub upload_mbps: f64,
@@ -99,17 +86,14 @@ pub struct SpeedTestResult {
     pub interface: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortHttpProbe {
     pub port: u16,
-    #[ts(type = "number | null")]
     pub status_code: Option<u16>,
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConnectionItem {
     pub protocol: String,
     pub local_endpoint: String,

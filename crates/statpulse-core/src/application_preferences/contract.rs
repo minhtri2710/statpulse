@@ -1,10 +1,8 @@
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 pub const SUPPORTED_TELEMETRY_INTERVALS_MS: [u32; 3] = [1_000, 1_500, 2_500];
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeepAwakeRules {
     #[serde(default)]
     pub while_on_ac: bool,
@@ -20,18 +18,16 @@ impl KeepAwakeRules {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum TemperatureUnit {
     #[default]
     Celsius,
     Fahrenheit,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum MenuBarStyle {
     #[default]
     CompactText,
@@ -49,9 +45,8 @@ pub enum MenuBarStyle {
     BatteryIcon,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum ChartPalette {
     #[default]
     Default,
@@ -59,9 +54,8 @@ pub enum ChartPalette {
     Monochrome,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum PopoverLook {
     #[default]
     LiquidGlass,
@@ -84,9 +78,8 @@ pub enum PopoverLook {
     Dracula,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum LayoutDensity {
     #[default]
     Comfortable,
@@ -94,9 +87,8 @@ pub enum LayoutDensity {
     DynamicIsland,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum DynamicIslandDisplayMode {
     #[default]
     Primary,
@@ -104,8 +96,7 @@ pub enum DynamicIslandDisplayMode {
     AllDisplays,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CustomShortcutBinding {
     /// Carbon virtual key code (kVK_ANSI_*, kVK_F1..F20, kVK_Space, etc., 0..=127)
     pub key_code: u16,
@@ -115,9 +106,8 @@ pub struct CustomShortcutBinding {
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum GlobalShortcutPreset {
     Disabled,
     #[default]
@@ -126,8 +116,7 @@ pub enum GlobalShortcutPreset {
     Custom,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AlertPreferences {
     pub enabled: bool,
     #[serde(default)]
@@ -143,7 +132,6 @@ pub struct AlertPreferences {
     #[serde(default = "default_true")]
     pub notify_agent_runaway: bool,
     #[serde(default)]
-    #[ts(type = "number")]
     pub ai_5h_token_quota: u64,
 }
 
@@ -169,8 +157,7 @@ impl Default for AlertPreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChargeLimitPreferences {
     #[serde(default)]
     pub enabled: bool,
@@ -215,8 +202,7 @@ fn default_prometheus_port() -> u16 {
     9108
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutoThermalTriggers {
     pub performance_on_heavy_load: bool,
     pub quiet_on_battery: bool,
@@ -238,9 +224,8 @@ pub fn is_valid_workspace_root_name(root: &str) -> bool {
         && !root.contains('\0')
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum QuickSwitchId {
     ToggleDarkMode,
     ToggleHiddenFiles,
@@ -272,8 +257,7 @@ impl QuickSwitchId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EnabledFeatures {
     #[serde(default = "default_true")]
     pub fans: bool,
@@ -332,8 +316,7 @@ impl EnabledFeatures {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApplicationPreferences {
     pub temperature_unit: TemperatureUnit,
     pub telemetry_interval_ms: u32,
@@ -434,9 +417,8 @@ impl ApplicationPreferences {
 }
 
 #[allow(clippy::enum_variant_names)]
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
 pub enum ApplicationPreferenceChange {
     SetTemperatureUnit {
         value: TemperatureUnit,

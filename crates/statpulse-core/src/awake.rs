@@ -4,10 +4,8 @@ use std::collections::HashSet;
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SleepAssertion {
     pub pid: u32,
     pub process_name: String,
@@ -43,14 +41,11 @@ impl RuleConditions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AwakeStatus {
     pub keep_awake_active: bool,
-    #[ts(type = "number | null")]
     #[serde(default)]
     pub duration_seconds: Option<u64>,
-    #[ts(type = "number | null")]
     pub remaining_seconds: Option<u64>,
     pub assertions: Vec<SleepAssertion>,
     #[serde(default)]

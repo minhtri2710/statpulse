@@ -4,10 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioDeviceItem {
     pub id: u32,
     pub name: String,
@@ -17,8 +15,7 @@ pub struct AudioDeviceItem {
     pub is_default_input: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NowPlayingItem {
     pub app: String,
     pub title: String,
@@ -26,8 +23,7 @@ pub struct NowPlayingItem {
     pub playing: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppAudioItem {
     pub pid: u32,
     pub object_id: u32,
@@ -36,8 +32,7 @@ pub struct AppAudioItem {
     pub muted: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AudioSnapshot {
     pub output_volume: u8,
     pub input_volume: u8,

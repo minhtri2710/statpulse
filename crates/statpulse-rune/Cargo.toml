@@ -1,6 +1,6 @@
 [package]
 name = "statpulse-rune"
-version = "1.8.3"
+version.workspace = true
 edition = "2024"
 description = "StatPulse native GPU-rendered UI built on Rune"
 

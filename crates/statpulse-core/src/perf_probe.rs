@@ -1,7 +1,7 @@
 //! Opt-in host performance probe. Every test is `#[ignore]`d so it never runs in CI.
 //!
 //! ```text
-//! cargo test --release --manifest-path src-tauri/Cargo.toml --lib perf_probe \
+//! cargo test --locked --release -p statpulse-core --lib perf_probe \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
 //!

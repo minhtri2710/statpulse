@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use ts_rs::TS;
 
 const LIVE_WINDOW_MS: u64 = 120_000;
 const LIVE_MAX_SAMPLES: usize = 180;
@@ -18,10 +17,8 @@ const MAX_RECORDED_SESSIONS: usize = 10;
 const MAX_ACTIVE_RECORDING_SAMPLES: usize = 36_000;
 const PERSIST_EVERY_SAMPLES: u64 = 30;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistorySample {
-    #[ts(type = "number")]
     pub ts_ms: u64,
     pub temp: f64,
     pub cpu: f64,
@@ -33,18 +30,13 @@ pub struct HistorySample {
     pub net_up_kbps: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecordedSessionSummary {
     pub id: String,
     pub label: String,
-    #[ts(type = "number")]
     pub started_at_ms: u64,
-    #[ts(type = "number")]
     pub ended_at_ms: u64,
-    #[ts(type = "number")]
     pub duration_secs: u64,
-    #[ts(type = "number")]
     pub sample_count: usize,
     pub avg_temp: f64,
     pub peak_temp: f64,
@@ -53,8 +45,7 @@ pub struct RecordedSessionSummary {
     pub avg_fan_rpm: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionComparison {
     pub current: RecordedSessionSummary,
     pub baseline: RecordedSessionSummary,
@@ -65,15 +56,12 @@ pub struct SessionComparison {
     pub delta_avg_fan_rpm: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryHistoryPayload {
     pub window: String,
     pub samples: Vec<HistorySample>,
     pub recording_active: bool,
-    #[ts(type = "number | null")]
     pub active_recording_started_ms: Option<u64>,
-    #[ts(type = "number")]
     pub active_recording_samples: usize,
     pub recent_sessions: Vec<RecordedSessionSummary>,
     pub comparison: Option<SessionComparison>,
