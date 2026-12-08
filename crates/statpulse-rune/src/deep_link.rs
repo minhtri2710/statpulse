@@ -25,7 +25,9 @@ fn parse(raw: &str) -> Option<Action> {
             .into_iter()
             .find(|tab| tab.id() == arg)
             .map(Action::Open),
-        "fan" => ThermalPolicyMode::parse_preset_arg(arg).ok().map(Action::Fan),
+        "fan" => ThermalPolicyMode::parse_preset_arg(arg)
+            .ok()
+            .map(Action::Fan),
         "dust-blast" => Some(Action::DustBlast),
         "awake" => match arg.to_ascii_lowercase().as_str() {
             "off" | "0" => Some(Action::Awake(false, None)),
@@ -58,7 +60,8 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
             if let Some(target) = state.live.ports.iter().find(|item| item.port == port) {
                 state.terminate_process(target.pid, target.process_name.clone());
             } else {
-                state.live.status_message = Some(format!("No listening process found on port {port}."));
+                state.live.status_message =
+                    Some(format!("No listening process found on port {port}."));
             }
         }),
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),
@@ -69,7 +72,11 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
 }
 
 fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
-    let enabled = state.live.preferences.enabled_features.is_tab_enabled(tab.id());
+    let enabled = state
+        .live
+        .preferences
+        .enabled_features
+        .is_tab_enabled(tab.id());
     let navigate = move |state: &mut AppState| {
         state.active_tab = if enabled { tab } else { AppTab::Home };
         if enabled {
@@ -91,7 +98,10 @@ mod tests {
     fn parses_legacy_statpulse_urls() {
         for (path, expected) in [
             ("open/ports", Action::Open(AppTab::Ports)),
-            ("fan/performance", Action::Fan(ThermalPolicyMode::Performance)),
+            (
+                "fan/performance",
+                Action::Fan(ThermalPolicyMode::Performance),
+            ),
             ("dust-blast", Action::DustBlast),
             ("awake/1h", Action::Awake(true, Some(3600))),
             ("mic/toggle", Action::Mic),

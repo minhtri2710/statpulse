@@ -134,8 +134,16 @@ impl From<PersistedSample> for HistorySample {
             fan_rpm: sample.fan_rpm,
             sys_power: sample.sys_power,
             gpu_pct: sample.gpu_pct,
-            net_down_kbps: if sample.net_down_missing { None } else { sample.net_down_kbps },
-            net_up_kbps: if sample.net_up_missing { None } else { sample.net_up_kbps },
+            net_down_kbps: if sample.net_down_missing {
+                None
+            } else {
+                sample.net_down_kbps
+            },
+            net_up_kbps: if sample.net_up_missing {
+                None
+            } else {
+                sample.net_up_kbps
+            },
         }
     }
 }
@@ -459,7 +467,11 @@ fn build_payload(inner: &HistoryInner, window: &str) -> TelemetryHistoryPayload 
 fn snapshot_persisted(inner: &HistoryInner) -> PersistedTelemetryHistory {
     PersistedTelemetryHistory {
         buckets_1h: inner.buckets_1h.iter().map(PersistedSample::from).collect(),
-        buckets_24h: inner.buckets_24h.iter().map(PersistedSample::from).collect(),
+        buckets_24h: inner
+            .buckets_24h
+            .iter()
+            .map(PersistedSample::from)
+            .collect(),
         buckets_7d: inner.buckets_7d.iter().map(PersistedSample::from).collect(),
         recent_sessions: inner.recent_sessions.clone(),
     }
@@ -500,7 +512,9 @@ fn format_csv(samples: &[HistorySample]) -> String {
             s.fan_rpm,
             s.sys_power,
             s.gpu_pct,
-            s.net_down_kbps.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            s.net_down_kbps
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default(),
             s.net_up_kbps.map(|v| format!("{v:.1}")).unwrap_or_default()
         ));
     }
@@ -620,7 +634,10 @@ mod tests {
         idle.net_up_kbps = Some(0.0);
         for reading in [&missing, &idle] {
             let json = serde_json::to_string(reading).unwrap();
-            assert_eq!(serde_json::from_str::<HistorySample>(&json).unwrap(), *reading);
+            assert_eq!(
+                serde_json::from_str::<HistorySample>(&json).unwrap(),
+                *reading
+            );
         }
         assert!(format_csv(&[missing.clone()]).ends_with(",,\n"));
         assert!(format_csv(&[idle.clone()]).ends_with(",0.0,0.0\n"));
@@ -686,8 +703,15 @@ mod tests {
             "buckets_7d": [&sample],
             "recent_sessions": old.recent_sessions,
         });
-        let error = serde_json::from_value::<LegacyHistory>(interim.clone()).err().unwrap();
-        assert!(error.to_string().contains("invalid type: null, expected f64"), "{error}");
+        let error = serde_json::from_value::<LegacyHistory>(interim.clone())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid type: null, expected f64"),
+            "{error}"
+        );
         let decoded: PersistedTelemetryHistory = serde_json::from_value(interim).unwrap();
         assert_eq!(HistorySample::from(decoded.buckets_1h[0].clone()), sample);
     }

@@ -50,7 +50,9 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
     ("network-stale", |s| {
         s.active_tab = AppTab::Network;
         let net = &mut s.live.extras.as_mut().unwrap().network;
-        let old_sample = Some(Ok(statpulse_core::clock::now_unix_ms().saturating_sub(120_000)));
+        let old_sample = Some(Ok(
+            statpulse_core::clock::now_unix_ms().saturating_sub(120_000)
+        ));
         net.wifi_sample = old_sample;
         net.tunnel_sample = old_sample;
         net.tailscale_sample = old_sample;
@@ -132,7 +134,12 @@ fn main() {
         min_size: Some((360.0, 480.0)),
         on_key: Some(on_key),
         scenes: SCENES,
-        ..AppSpec::new("StatPulse", initial_size, || AppState::new(None, headless_fixture(), true), view)
+        ..AppSpec::new(
+            "StatPulse",
+            initial_size,
+            || AppState::new(None, headless_fixture(), true),
+            view,
+        )
     })
     .init(move || {
         let mut st = AppState::new(init_rt.clone(), init_live.clone(), use_fixture);
@@ -147,8 +154,7 @@ fn main() {
     .trackpad_momentum(true)
     .on_open_url(deep_link::open)
     .on_window(move |window| {
-        if let Some(rt) = &window_rt
-        {
+        if let Some(rt) = &window_rt {
             let tray_frame = rt.tray_open_frame.lock().unwrap().take();
             #[cfg(target_os = "macos")]
             window_frame::remember(window, tray_frame.is_none());
@@ -233,7 +239,11 @@ fn main() {
     drop(tray_slot.lock().unwrap().take());
 }
 
-fn open_normal_window_on_launch(use_fixture: bool, open_on_launch: bool, is_island_mode: bool) -> bool {
+fn open_normal_window_on_launch(
+    use_fixture: bool,
+    open_on_launch: bool,
+    is_island_mode: bool,
+) -> bool {
     use_fixture || (open_on_launch && !is_island_mode)
 }
 

@@ -7,7 +7,9 @@ use crate::workspace;
 use rune::{El, Key, Shadow, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 use rune_motion::motion;
-use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, LayoutDensity, PopoverLook};
+use statpulse_core::application_preferences::contract::{
+    ApplicationPreferenceChange, LayoutDensity, PopoverLook,
+};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,37 +43,192 @@ pub struct PaletteCommand {
 
 pub fn all_commands() -> Vec<PaletteCommand> {
     vec![
-        PaletteCommand { id: "tab-home", category: "Navigate", label: "Overview / Home", action: PaletteAction::Tab(AppTab::Home) },
-        PaletteCommand { id: "tab-fans", category: "Navigate", label: "Fans & Thermal Curves", action: PaletteAction::Tab(AppTab::Fans) },
-        PaletteCommand { id: "tab-system", category: "Navigate", label: "System, Storage & Caches", action: PaletteAction::Tab(AppTab::System) },
-        PaletteCommand { id: "tab-apps", category: "Navigate", label: "Apps & Process Inspector", action: PaletteAction::Tab(AppTab::Apps) },
-        PaletteCommand { id: "tab-network", category: "Navigate", label: "Network, Wi-Fi & Tunnels", action: PaletteAction::Tab(AppTab::Network) },
-        PaletteCommand { id: "tab-ports", category: "Navigate", label: "Listening Ports & Probes", action: PaletteAction::Tab(AppTab::Ports) },
-        PaletteCommand { id: "tab-devices", category: "Navigate", label: "Devices, Battery & USB", action: PaletteAction::Tab(AppTab::Devices) },
-        PaletteCommand { id: "tab-volume", category: "Navigate", label: "Volume, Mixer & Now Playing", action: PaletteAction::Tab(AppTab::Volume) },
-        PaletteCommand { id: "tab-agents", category: "Navigate", label: "AI Agents, Hooks & LLMs", action: PaletteAction::Tab(AppTab::Agents) },
-        PaletteCommand { id: "tab-awake", category: "Navigate", label: "Keep Awake & Sleep Assertions", action: PaletteAction::Tab(AppTab::Awake) },
-        PaletteCommand { id: "tab-design", category: "Navigate", label: "Design Studio (18 Looks)", action: PaletteAction::Tab(AppTab::Design) },
-        PaletteCommand { id: "tab-settings", category: "Navigate", label: "Settings & Preferences", action: PaletteAction::Tab(AppTab::Settings) },
-        PaletteCommand { id: "th-auto", category: "Thermal", label: "Thermal Policy: System Auto", action: PaletteAction::Thermal(ThermalPolicyMode::SystemAuto) },
-        PaletteCommand { id: "th-quiet", category: "Thermal", label: "Thermal Policy: Quiet", action: PaletteAction::Thermal(ThermalPolicyMode::Quiet) },
-        PaletteCommand { id: "th-perf", category: "Thermal", label: "Thermal Policy: Performance", action: PaletteAction::Thermal(ThermalPolicyMode::Performance) },
-        PaletteCommand { id: "th-blast", category: "Thermal", label: "Run 15s Fan Dust Blast", action: PaletteAction::DustBlast },
-        PaletteCommand { id: "diag-health", category: "Diagnose", label: "Health Report: Why is my Mac acting like this?", action: PaletteAction::ToggleHealthReport },
-        PaletteCommand { id: "diag-csv", category: "Export", label: "Export Telemetry Window as CSV", action: PaletteAction::ExportCsv },
-        PaletteCommand { id: "diag-prof", category: "Export", label: "Export Profile JSON to Desktop", action: PaletteAction::ExportProfile },
-        PaletteCommand { id: "focus-25", category: "Focus", label: "Start 25m Focus Timer", action: PaletteAction::StartFocus(25) },
-        PaletteCommand { id: "focus-stop", category: "Focus", label: "Stop Focus Timer", action: PaletteAction::StopFocus },
-        PaletteCommand { id: "aw-1h", category: "Power", label: "Keep Awake for 1 Hour", action: PaletteAction::Awake1h },
-        PaletteCommand { id: "aw-stop", category: "Power", label: "Stop Keep Awake", action: PaletteAction::AwakeStop },
-        PaletteCommand { id: "sys-dns", category: "System", label: "Flush macOS DNS Cache", action: PaletteAction::FlushDns },
-        PaletteCommand { id: "sys-ram", category: "System", label: "Purge Inactive RAM", action: PaletteAction::PurgeRam },
-        PaletteCommand { id: "sys-orphans", category: "System", label: "Clean Orphaned Dev Servers", action: PaletteAction::CleanOrphans },
-        PaletteCommand { id: "look-glass", category: "Look", label: "Switch Look: Liquid Glass", action: PaletteAction::Look(PopoverLook::LiquidGlass) },
-        PaletteCommand { id: "look-cat", category: "Look", label: "Switch Look: Catppuccin Mocha", action: PaletteAction::Look(PopoverLook::Catppuccin) },
-        PaletteCommand { id: "look-tokyo", category: "Look", label: "Switch Look: Tokyo Night", action: PaletteAction::Look(PopoverLook::TokyoNight) },
-        PaletteCommand { id: "act-refresh", category: "App", label: "Refresh Telemetry Snapshot", action: PaletteAction::Refresh },
-        PaletteCommand { id: "act-update", category: "App", label: "Check for StatPulse Updates", action: PaletteAction::CheckUpdate },
+        PaletteCommand {
+            id: "tab-home",
+            category: "Navigate",
+            label: "Overview / Home",
+            action: PaletteAction::Tab(AppTab::Home),
+        },
+        PaletteCommand {
+            id: "tab-fans",
+            category: "Navigate",
+            label: "Fans & Thermal Curves",
+            action: PaletteAction::Tab(AppTab::Fans),
+        },
+        PaletteCommand {
+            id: "tab-system",
+            category: "Navigate",
+            label: "System, Storage & Caches",
+            action: PaletteAction::Tab(AppTab::System),
+        },
+        PaletteCommand {
+            id: "tab-apps",
+            category: "Navigate",
+            label: "Apps & Process Inspector",
+            action: PaletteAction::Tab(AppTab::Apps),
+        },
+        PaletteCommand {
+            id: "tab-network",
+            category: "Navigate",
+            label: "Network, Wi-Fi & Tunnels",
+            action: PaletteAction::Tab(AppTab::Network),
+        },
+        PaletteCommand {
+            id: "tab-ports",
+            category: "Navigate",
+            label: "Listening Ports & Probes",
+            action: PaletteAction::Tab(AppTab::Ports),
+        },
+        PaletteCommand {
+            id: "tab-devices",
+            category: "Navigate",
+            label: "Devices, Battery & USB",
+            action: PaletteAction::Tab(AppTab::Devices),
+        },
+        PaletteCommand {
+            id: "tab-volume",
+            category: "Navigate",
+            label: "Volume, Mixer & Now Playing",
+            action: PaletteAction::Tab(AppTab::Volume),
+        },
+        PaletteCommand {
+            id: "tab-agents",
+            category: "Navigate",
+            label: "AI Agents, Hooks & LLMs",
+            action: PaletteAction::Tab(AppTab::Agents),
+        },
+        PaletteCommand {
+            id: "tab-awake",
+            category: "Navigate",
+            label: "Keep Awake & Sleep Assertions",
+            action: PaletteAction::Tab(AppTab::Awake),
+        },
+        PaletteCommand {
+            id: "tab-design",
+            category: "Navigate",
+            label: "Design Studio (18 Looks)",
+            action: PaletteAction::Tab(AppTab::Design),
+        },
+        PaletteCommand {
+            id: "tab-settings",
+            category: "Navigate",
+            label: "Settings & Preferences",
+            action: PaletteAction::Tab(AppTab::Settings),
+        },
+        PaletteCommand {
+            id: "th-auto",
+            category: "Thermal",
+            label: "Thermal Policy: System Auto",
+            action: PaletteAction::Thermal(ThermalPolicyMode::SystemAuto),
+        },
+        PaletteCommand {
+            id: "th-quiet",
+            category: "Thermal",
+            label: "Thermal Policy: Quiet",
+            action: PaletteAction::Thermal(ThermalPolicyMode::Quiet),
+        },
+        PaletteCommand {
+            id: "th-perf",
+            category: "Thermal",
+            label: "Thermal Policy: Performance",
+            action: PaletteAction::Thermal(ThermalPolicyMode::Performance),
+        },
+        PaletteCommand {
+            id: "th-blast",
+            category: "Thermal",
+            label: "Run 15s Fan Dust Blast",
+            action: PaletteAction::DustBlast,
+        },
+        PaletteCommand {
+            id: "diag-health",
+            category: "Diagnose",
+            label: "Health Report: Why is my Mac acting like this?",
+            action: PaletteAction::ToggleHealthReport,
+        },
+        PaletteCommand {
+            id: "diag-csv",
+            category: "Export",
+            label: "Export Telemetry Window as CSV",
+            action: PaletteAction::ExportCsv,
+        },
+        PaletteCommand {
+            id: "diag-prof",
+            category: "Export",
+            label: "Export Profile JSON to Desktop",
+            action: PaletteAction::ExportProfile,
+        },
+        PaletteCommand {
+            id: "focus-25",
+            category: "Focus",
+            label: "Start 25m Focus Timer",
+            action: PaletteAction::StartFocus(25),
+        },
+        PaletteCommand {
+            id: "focus-stop",
+            category: "Focus",
+            label: "Stop Focus Timer",
+            action: PaletteAction::StopFocus,
+        },
+        PaletteCommand {
+            id: "aw-1h",
+            category: "Power",
+            label: "Keep Awake for 1 Hour",
+            action: PaletteAction::Awake1h,
+        },
+        PaletteCommand {
+            id: "aw-stop",
+            category: "Power",
+            label: "Stop Keep Awake",
+            action: PaletteAction::AwakeStop,
+        },
+        PaletteCommand {
+            id: "sys-dns",
+            category: "System",
+            label: "Flush macOS DNS Cache",
+            action: PaletteAction::FlushDns,
+        },
+        PaletteCommand {
+            id: "sys-ram",
+            category: "System",
+            label: "Purge Inactive RAM",
+            action: PaletteAction::PurgeRam,
+        },
+        PaletteCommand {
+            id: "sys-orphans",
+            category: "System",
+            label: "Clean Orphaned Dev Servers",
+            action: PaletteAction::CleanOrphans,
+        },
+        PaletteCommand {
+            id: "look-glass",
+            category: "Look",
+            label: "Switch Look: Liquid Glass",
+            action: PaletteAction::Look(PopoverLook::LiquidGlass),
+        },
+        PaletteCommand {
+            id: "look-cat",
+            category: "Look",
+            label: "Switch Look: Catppuccin Mocha",
+            action: PaletteAction::Look(PopoverLook::Catppuccin),
+        },
+        PaletteCommand {
+            id: "look-tokyo",
+            category: "Look",
+            label: "Switch Look: Tokyo Night",
+            action: PaletteAction::Look(PopoverLook::TokyoNight),
+        },
+        PaletteCommand {
+            id: "act-refresh",
+            category: "App",
+            label: "Refresh Telemetry Snapshot",
+            action: PaletteAction::Refresh,
+        },
+        PaletteCommand {
+            id: "act-update",
+            category: "App",
+            label: "Check for StatPulse Updates",
+            action: PaletteAction::CheckUpdate,
+        },
     ]
     .into_iter()
     .chain(workspace::MODES.iter().map(|mode| PaletteCommand {

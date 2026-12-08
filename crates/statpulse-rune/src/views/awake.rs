@@ -110,7 +110,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
 
     // 2. Automatic Keep-Awake Rules
     let rules_card = card("awake-rules-card", palette)
-        .child(section_head("awake-rules-head", "Automatic Rules", None, palette))
+        .child(section_head(
+            "awake-rules-head",
+            "Automatic Rules",
+            None,
+            palette,
+        ))
         .child(
             row()
                 .key("awake-rule-ac-row")

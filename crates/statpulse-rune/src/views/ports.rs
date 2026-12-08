@@ -69,7 +69,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let controls_card = card("ports-controls-card", palette)
         .child(section_head(
             "ports-head",
-            format!("Listening Ports ({} / {} total)", filtered.len(), data.ports.len()),
+            format!(
+                "Listening Ports ({} / {} total)",
+                filtered.len(),
+                data.ports.len()
+            ),
             Some(
                 row()
                     .key("ports-head-actions")
@@ -167,10 +171,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             } else {
                 "No ports match. Clear the search or choose All to see every listening port."
             })
-                .key("ports-empty-txt")
-                .wrap()
-                .font(text_style(10.5, 400.0, palette))
-                .color(palette.text_tertiary),
+            .key("ports-empty-txt")
+            .wrap()
+            .font(text_style(10.5, 400.0, palette))
+            .color(palette.text_tertiary),
         );
     } else {
         for p in filtered.into_iter().take(24) {
@@ -297,9 +301,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         }
     }
 
-    page("ports-root")
-        .child(controls_card)
-        .child(list_card)
+    page("ports-root").child(controls_card).child(list_card)
 }
 
 #[cfg(test)]

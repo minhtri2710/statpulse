@@ -521,10 +521,7 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.system_auto_confirmed = false;
     }
 
-    pub fn update(
-        &mut self,
-        change: ThermalPolicyChange,
-    ) -> Result<ThermalPolicySettings, String> {
+    pub fn update(&mut self, change: ThermalPolicyChange) -> Result<ThermalPolicySettings, String> {
         let restore_system_auto = matches!(
             &change,
             ThermalPolicyChange::SelectMode(ThermalPolicyMode::SystemAuto)

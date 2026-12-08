@@ -4,8 +4,9 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
-    CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card, format_memory_mb,
-    format_rate_bps, kv_row, mini_sparkline, page, progress_bar, responsive_grid, section_head, text_style,
+    CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card,
+    format_memory_mb, format_rate_bps, kv_row, mini_sparkline, page, progress_bar, responsive_grid,
+    section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -249,7 +250,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let gpu_hist: Vec<f32> = samples.iter().map(|h| h.gpu_pct as f32).collect();
     let mem_hist: Vec<f32> = samples.iter().map(|h| h.mem_pct as f32).collect();
     let fan_hist: Vec<f32> = samples.iter().map(|h| h.fan_rpm as f32).collect();
-    let net_hist: Vec<f32> = samples.iter()
+    let net_hist: Vec<f32> = samples
+        .iter()
         .map(|h| h.net_down_kbps.map_or(f32::NAN, |v| v as f32))
         .collect();
     let pwr_hist: Vec<f32> = samples.iter().map(|h| h.sys_power as f32).collect();
@@ -267,55 +269,87 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("home-win-pills")
                 .gap(4.0)
-                .child(action_chip("home-w-2m", "2m", win == "2m", None, palette, |s| {
-                    s.set_history_window("2m")
-                }))
-                .child(action_chip("home-w-1h", "1h", win == "1h", None, palette, |s| {
-                    s.set_history_window("1h")
-                }))
-                .child(action_chip("home-w-24h", "24h", win == "24h", None, palette, |s| {
-                    s.set_history_window("24h")
-                }))
-                .child(action_chip("home-w-7d", "7d", win == "7d", None, palette, |s| {
-                    s.set_history_window("7d")
-                })),
+                .child(action_chip(
+                    "home-w-2m",
+                    "2m",
+                    win == "2m",
+                    None,
+                    palette,
+                    |s| s.set_history_window("2m"),
+                ))
+                .child(action_chip(
+                    "home-w-1h",
+                    "1h",
+                    win == "1h",
+                    None,
+                    palette,
+                    |s| s.set_history_window("1h"),
+                ))
+                .child(action_chip(
+                    "home-w-24h",
+                    "24h",
+                    win == "24h",
+                    None,
+                    palette,
+                    |s| s.set_history_window("24h"),
+                ))
+                .child(action_chip(
+                    "home-w-7d",
+                    "7d",
+                    win == "7d",
+                    None,
+                    palette,
+                    |s| s.set_history_window("7d"),
+                )),
         )
         .child(
             row()
                 .key("home-util-right")
                 .gap(4.0)
-                .child(action_chip(
-                    "home-rec-btn",
-                    if data.recording_active {
-                        format!("● Rec ({})", data.active_recording_samples)
+                .child(
+                    action_chip(
+                        "home-rec-btn",
+                        if data.recording_active {
+                            format!("● Rec ({})", data.active_recording_samples)
+                        } else {
+                            "● Rec".into()
+                        },
+                        data.recording_active,
+                        Some(palette.bad),
+                        palette,
+                        |s| s.toggle_recording(),
+                    )
+                    .help(if data.recording_active {
+                        "Stop telemetry recording"
                     } else {
-                        "● Rec".into()
-                    },
-                    data.recording_active,
-                    Some(palette.bad),
-                    palette,
-                    |s| s.toggle_recording(),
-                ).help(if data.recording_active { "Stop telemetry recording" } else { "Record telemetry samples" }))
-                .child(action_chip(
-                    "home-csv-btn",
-                    "CSV",
-                    false,
-                    None,
-                    palette,
-                    |s| s.export_history_csv(),
-                ).help("Export telemetry history as CSV"))
-                .child(action_chip(
-                    "home-health-btn",
-                    "Health",
-                    s.show_health_report,
-                    Some(palette.accent),
-                    palette,
-                    |s| s.show_health_report = !s.show_health_report,
-                ).help("Show or hide the system health report")),
+                        "Record telemetry samples"
+                    }),
+                )
+                .child(
+                    action_chip("home-csv-btn", "CSV", false, None, palette, |s| {
+                        s.export_history_csv()
+                    })
+                    .help("Export telemetry history as CSV"),
+                )
+                .child(
+                    action_chip(
+                        "home-health-btn",
+                        "Health",
+                        s.show_health_report,
+                        Some(palette.accent),
+                        palette,
+                        |s| s.show_health_report = !s.show_health_report,
+                    )
+                    .help("Show or hide the system health report"),
+                ),
         );
 
     // 2. Hero Thermal & Segmented Policy Card
-    let thermal_status = Status::telemetry(data, |s| &s.temperatures, "No temperature sensors reported.");
+    let thermal_status = Status::telemetry(
+        data,
+        |s| &s.temperatures,
+        "No temperature sensors reported.",
+    );
     let mut hero_card = card("home-thermals", palette)
         .child(
             row()
@@ -423,11 +457,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     // 3. 2x3 Bento Grid with Sparklines
-    let total_cpu_pct = data
-        .processes()
-        .iter()
-        .map(|p| p.cpu_percent)
-        .sum::<f64>();
+    let total_cpu_pct = data.processes().iter().map(|p| p.cpu_percent).sum::<f64>();
     let mem_val = extras
         .map(|e| format!("{:.1}G", e.memory.used_gb))
         .unwrap_or_else(|| "--".into());
@@ -591,10 +621,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .radius(6.0)
                     .fill(palette.surface)
                     .child(
-                        text(format!("CPU at {} · boost cooling", format_temp_value(cpu, unit)))
-                            .key("attn-th-txt")
-                            .font(text_style(10.0, 500.0, palette))
-                            .color(palette.text),
+                        text(format!(
+                            "CPU at {} · boost cooling",
+                            format_temp_value(cpu, unit)
+                        ))
+                        .key("attn-th-txt")
+                        .font(text_style(10.0, 500.0, palette))
+                        .color(palette.text),
                     )
                     .child(action_chip(
                         "attn-th-perf",
@@ -828,7 +861,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let comparison_card = data.history_comparison.as_ref().map(|cmp| {
         let delta_tile = |key: &'static str, lbl: &'static str, val: f64, suffix: &'static str| {
             let sign = if val >= 0.0 { "+" } else { "" };
-            let col_tint = if val > 0.5 { palette.warn } else { palette.good };
+            let col_tint = if val > 0.5 {
+                palette.warn
+            } else {
+                palette.good
+            };
             col()
                 .key(key)
                 .gap(1.0)

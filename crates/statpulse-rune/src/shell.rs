@@ -1,8 +1,6 @@
 use crate::icons;
 use crate::island::{self, IslandAlert};
-use crate::navigation::{
-    AppTab, filter_enabled_tabs, get_tab_badge, resolve_active_tab,
-};
+use crate::navigation::{AppTab, filter_enabled_tabs, get_tab_badge, resolve_active_tab};
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::theme::{LookPalette, ThermalLoad, hex, palette_for, rgba};
 use crate::views;
@@ -18,14 +16,12 @@ use rune::{
 };
 use rune_kit::{Badge, BadgeVariant, Kit};
 use rune_motion::motion;
-use statpulse_core::system_extras::ProcessTarget;
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::hardware_telemetry::contract::Availability;
-use statpulse_core::thermal_policy::contract::{
-    ThermalPolicyMode, ThermalRule, ThermalTarget,
-};
+use statpulse_core::system_extras::ProcessTarget;
+use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -301,7 +297,11 @@ impl AppState {
 
     fn confirm_pending_action(&mut self) {
         match self.pending_action.take() {
-            Some(PendingAction::StopProcess { name, target: Some(target), .. }) => {
+            Some(PendingAction::StopProcess {
+                name,
+                target: Some(target),
+                ..
+            }) => {
                 self.spawn_rt(move |rt| rt.terminate_process(target, &name));
             }
             Some(PendingAction::CleanOrphans) => self.run_maintenance("maint_cleanup_orphans"),
@@ -355,7 +355,9 @@ impl AppState {
     pub fn apply_preference(&mut self, change: ApplicationPreferenceChange) {
         let p = &mut self.live.preferences;
         match &change {
-            ApplicationPreferenceChange::SetTemperatureUnit { value } => p.temperature_unit = *value,
+            ApplicationPreferenceChange::SetTemperatureUnit { value } => {
+                p.temperature_unit = *value
+            }
             ApplicationPreferenceChange::SetTelemetryIntervalMs { value } => {
                 p.telemetry_interval_ms = *value
             }
@@ -559,7 +561,11 @@ fn header_icon_button(
     palette: &LookPalette,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
+    let radius = if palette.pill_buttons {
+        999.0
+    } else {
+        CONTROL_RADIUS
+    };
     row()
         .key(key)
         .role("button")
@@ -638,7 +644,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     for (idx, tab) in tabs.into_iter().enumerate() {
         let is_active = tab == active_tab;
         let badge_count = get_tab_badge(tab, counts);
-        let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
+        let radius = if palette.pill_buttons {
+            999.0
+        } else {
+            CONTROL_RADIUS
+        };
 
         let mut icon_wrap = row()
             .key(format!("rail-{}-ico-wrap", tab.id()))
@@ -716,7 +726,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .child(
                 text(tab.label())
                     .key(format!("tab-{}-lbl", tab.id()))
-                    .font(text_style(LABEL_SIZE, if is_active { 600.0 } else { 500.0 }, &palette))
+                    .font(text_style(
+                        LABEL_SIZE,
+                        if is_active { 600.0 } else { 500.0 },
+                        &palette,
+                    ))
                     .color(if is_active {
                         palette.accent
                     } else {
@@ -819,11 +833,16 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     }
     header_right = header_right
         .child(
-            row().key("btn-cycle-policy")
+            row()
+                .key("btn-cycle-policy")
                 .px(SPACE_MD)
                 .min_h(CONTROL_HEIGHT)
                 .center()
-                .radius(if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS })
+                .radius(if palette.pill_buttons {
+                    999.0
+                } else {
+                    CONTROL_RADIUS
+                })
                 .fill(palette.surface)
                 .hover(palette.surface.brightness(1.25))
                 .border(1.0, palette.border)
@@ -1008,9 +1027,10 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
 }
 
 fn render_footer(s: &AppState, palette: &LookPalette, oled: bool) -> El {
-    let smc_ok = s.live.telemetry.as_ref().is_some_and(|snapshot| {
-        matches!(snapshot.temperatures, Availability::Available { .. })
-    });
+    let smc_ok =
+        s.live.telemetry.as_ref().is_some_and(|snapshot| {
+            matches!(snapshot.temperatures, Availability::Available { .. })
+        });
     let self_cost_txt = s
         .live
         .extras
@@ -1097,7 +1117,9 @@ pub fn render_island_workspace(s: &AppState) -> El {
 
     let extras = s.live.extras.as_ref();
     let cam_busy = extras.is_some_and(|e| e.audio.camera_in_use);
-    let mic_busy = extras.and_then(|e| e.audio.mic_in_use_by.as_ref()).is_some();
+    let mic_busy = extras
+        .and_then(|e| e.audio.mic_in_use_by.as_ref())
+        .is_some();
     let mic_muted = extras.is_some_and(|e| e.audio.input_muted);
     let now_playing = extras.and_then(|e| e.audio.now_playing.as_ref());
     let agents_cnt = s.live.agent_hooks.sessions.len();
@@ -1205,7 +1227,11 @@ pub fn render_island_workspace(s: &AppState) -> El {
             row()
                 .key("di-media-pp")
                 .role("button")
-                .label(if np.playing { "Pause media" } else { "Play media" })
+                .label(if np.playing {
+                    "Pause media"
+                } else {
+                    "Play media"
+                })
                 .focusable(true)
                 .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
@@ -1214,12 +1240,20 @@ pub fn render_island_workspace(s: &AppState) -> El {
                 .fill(palette.surface)
                 .hover(palette.surface.brightness(1.25))
                 .border(1.0, palette.border)
-                .help(if np.playing { "Pause media" } else { "Play media" })
+                .help(if np.playing {
+                    "Pause media"
+                } else {
+                    "Play media"
+                })
                 .cursor(rune::Cursor::Pointer)
                 .on_press(|s: &mut AppState| s.control_media_playback("play_pause"))
                 .child(
                     rune::icon(
-                        if np.playing { &icons::PAUSE } else { &icons::PLAY },
+                        if np.playing {
+                            &icons::PAUSE
+                        } else {
+                            &icons::PLAY
+                        },
                         10.5,
                     )
                     .key("di-media-pp-ico")
@@ -1232,7 +1266,11 @@ pub fn render_island_workspace(s: &AppState) -> El {
             row()
                 .key("di-mic-toggle")
                 .role("button")
-                .label(if mic_muted { "Unmute microphone" } else { "Mute microphone" })
+                .label(if mic_muted {
+                    "Unmute microphone"
+                } else {
+                    "Mute microphone"
+                })
                 .focusable(true)
                 .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
@@ -1257,7 +1295,11 @@ pub fn render_island_workspace(s: &AppState) -> El {
                 .on_press(|s: &mut AppState| s.toggle_mic_mute())
                 .child(
                     rune::icon(
-                        if mic_muted { &icons::MIC_OFF } else { &icons::MIC },
+                        if mic_muted {
+                            &icons::MIC_OFF
+                        } else {
+                            &icons::MIC
+                        },
                         10.5,
                     )
                     .key("di-mic-ico")
@@ -1276,28 +1318,31 @@ pub fn render_island_workspace(s: &AppState) -> El {
             &palette,
             |s| s.cycle_thermal_mode(),
         ))
-        .child(views::action_chip(
-            "di-blast-btn",
-            if s.live.dust_blast_secs > 0 {
-                format!("{}s", s.live.dust_blast_secs)
-            } else {
-                "Blast".into()
-            },
-            s.live.dust_blast_secs > 0,
-            Some(if s.live.dust_blast_secs > 0 {
-                palette.bad
-            } else {
-                palette.accent
-            }),
-            &palette,
-            |s| {
+        .child(
+            views::action_chip(
+                "di-blast-btn",
                 if s.live.dust_blast_secs > 0 {
-                    s.cancel_dust_blast();
+                    format!("{}s", s.live.dust_blast_secs)
                 } else {
-                    s.start_dust_blast();
-                }
-            },
-        ).help("Run fans at maximum speed for 15 seconds, or stop an active blast"))
+                    "Blast".into()
+                },
+                s.live.dust_blast_secs > 0,
+                Some(if s.live.dust_blast_secs > 0 {
+                    palette.bad
+                } else {
+                    palette.accent
+                }),
+                &palette,
+                |s| {
+                    if s.live.dust_blast_secs > 0 {
+                        s.cancel_dust_blast();
+                    } else {
+                        s.start_dust_blast();
+                    }
+                },
+            )
+            .help("Run fans at maximum speed for 15 seconds, or stop an active blast"),
+        )
         .child(header_icon_button(
             "di-btn-cmd",
             &icons::COMMAND,
@@ -1528,7 +1573,8 @@ fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> 
         ),
         PendingAction::CleanOrphans => (
             "Stop orphaned dev servers?".into(),
-            "Running dev servers detected as orphaned will be stopped. This cannot be undone.".into(),
+            "Running dev servers detected as orphaned will be stopped. This cannot be undone."
+                .into(),
             "Stop Servers",
         ),
         PendingAction::DustBlast => (
@@ -1541,7 +1587,12 @@ fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> 
         .role("alertdialog")
         .label(title.clone())
         .modal(false, |s: &mut AppState| s.pending_action = None)
-        .child(views::section_head("action-confirmation-title", title, None, palette))
+        .child(views::section_head(
+            "action-confirmation-title",
+            title,
+            None,
+            palette,
+        ))
         .child(
             text(message)
                 .key("action-confirmation-message")
@@ -1813,11 +1864,21 @@ mod ux_tests {
     #[test]
     fn risky_actions_require_confirmation_in_both_workspaces() {
         for island_expanded in [false, true] {
-            let size = if island_expanded { (560.0, 680.0) } else { (460.0, 720.0) };
+            let size = if island_expanded {
+                (560.0, 680.0)
+            } else {
+                (460.0, 720.0)
+            };
             let app = App::new(AppSpec {
                 on_key: Some(on_key),
-                ..AppSpec::new("StatPulse", size, || AppState::new(None, headless_fixture(), true), view)
-            }).init(move || {
+                ..AppSpec::new(
+                    "StatPulse",
+                    size,
+                    || AppState::new(None, headless_fixture(), true),
+                    view,
+                )
+            })
+            .init(move || {
                 let mut s = AppState::new(None, headless_fixture(), true);
                 s.island_expanded = island_expanded;
                 s
@@ -1827,9 +1888,15 @@ mod ux_tests {
             rt.frame(0.0);
             rt.click("attn-orp-clean");
             rt.frame(0.1);
-            assert!(matches!(rt.state.pending_action, Some(PendingAction::CleanOrphans)));
+            assert!(matches!(
+                rt.state.pending_action,
+                Some(PendingAction::CleanOrphans)
+            ));
             assert_eq!(rt.presented_focus_key(), Some("action-cancel"));
-            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
             rt.frame(0.2);
             assert!(rt.state.pending_action.is_none());
             assert!(rt.state.window_visible);
@@ -1837,12 +1904,21 @@ mod ux_tests {
 
             rt.click("attn-orp-clean");
             rt.frame(0.3);
-            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
             assert!(rt.state.pending_action.is_some());
-            rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
             rt.frame(0.4);
             assert_eq!(rt.presented_focus_key(), Some("action-confirm"));
-            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
             rt.frame(0.5);
             assert!(rt.state.pending_action.is_none());
 
@@ -1857,7 +1933,13 @@ mod ux_tests {
     fn command_comma_opens_settings() {
         let mut state = AppState::new(None, headless_fixture(), true);
         let mut tx = Tx::default();
-        let event = KeyEvent { key: Key::Command(','), mods: Mods { cmd: true, ..Mods::default() } };
+        let event = KeyEvent {
+            key: Key::Command(','),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
         assert!(on_key(&mut state, &event, &mut tx));
         assert_eq!(state.active_tab, AppTab::Settings);
     }

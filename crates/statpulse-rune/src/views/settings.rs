@@ -49,7 +49,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let launch_at_login = prefs.launch_at_login;
     let mic_shortcut = prefs.mic_mute_shortcut;
 
-    let mut modes = row().key("workspace-mode-options").w_full().flex_wrap().gap(4.0);
+    let mut modes = row()
+        .key("workspace-mode-options")
+        .w_full()
+        .flex_wrap()
+        .gap(4.0);
     for mode in workspace::MODES {
         let selected = prefs.layout_density == mode.density;
         modes = modes.child(
@@ -68,11 +72,23 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         ))
         .child(modes);
     if prefs.layout_density == LayoutDensity::DynamicIsland {
-        let mut displays = row().key("workspace-display-options").w_full().flex_wrap().gap(4.0);
+        let mut displays = row()
+            .key("workspace-display-options")
+            .w_full()
+            .flex_wrap()
+            .gap(4.0);
         for (key, label, value) in [
             ("isl-pri", "Primary", DynamicIslandDisplayMode::Primary),
-            ("isl-cur", "Follow Cursor", DynamicIslandDisplayMode::FollowCursor),
-            ("isl-all", "All Displays", DynamicIslandDisplayMode::AllDisplays),
+            (
+                "isl-cur",
+                "Follow Cursor",
+                DynamicIslandDisplayMode::FollowCursor,
+            ),
+            (
+                "isl-all",
+                "All Displays",
+                DynamicIslandDisplayMode::AllDisplays,
+            ),
         ] {
             displays = displays.child(action_chip(
                 key,
@@ -81,7 +97,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 None,
                 palette,
                 move |s| {
-                    s.apply_preference(ApplicationPreferenceChange::SetDynamicIslandDisplay { value });
+                    s.apply_preference(ApplicationPreferenceChange::SetDynamicIslandDisplay {
+                        value,
+                    });
                 },
             ));
         }
@@ -112,7 +130,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     let general_card = card("set-general-card", palette)
-        .child(section_head("set-general-head", "General & Shortcuts", None, palette))
+        .child(section_head(
+            "set-general-head",
+            "General & Shortcuts",
+            None,
+            palette,
+        ))
         .child(
             row()
                 .key("set-cadence-row")
@@ -162,9 +185,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             None,
                             palette,
                             |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetGlobalShortcut {
-                                    value: GlobalShortcutPreset::Disabled,
-                                });
+                                s.apply_preference(
+                                    ApplicationPreferenceChange::SetGlobalShortcut {
+                                        value: GlobalShortcutPreset::Disabled,
+                                    },
+                                );
                             },
                         ))
                         .child(action_chip(
@@ -174,9 +199,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             None,
                             palette,
                             |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetGlobalShortcut {
-                                    value: GlobalShortcutPreset::CmdShiftS,
-                                });
+                                s.apply_preference(
+                                    ApplicationPreferenceChange::SetGlobalShortcut {
+                                        value: GlobalShortcutPreset::CmdShiftS,
+                                    },
+                                );
                             },
                         ))
                         .child(action_chip(
@@ -186,9 +213,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             None,
                             palette,
                             |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetGlobalShortcut {
-                                    value: GlobalShortcutPreset::OptSpace,
-                                });
+                                s.apply_preference(
+                                    ApplicationPreferenceChange::SetGlobalShortcut {
+                                        value: GlobalShortcutPreset::OptSpace,
+                                    },
+                                );
                             },
                         )),
                 ),
@@ -249,9 +278,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             Some(palette.accent),
             palette,
             move |s| {
-                s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures {
-                    value: next,
-                });
+                s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures { value: next });
             },
         ));
     }
@@ -270,19 +297,27 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut cl_up = cl;
     cl_up.limit_percent = (cl_up.limit_percent + 5).min(100);
     let mut cl_heat_dn = cl;
-    cl_heat_dn.heat_protection_celsius = cl_heat_dn.heat_protection_celsius.saturating_sub(2).max(30);
+    cl_heat_dn.heat_protection_celsius =
+        cl_heat_dn.heat_protection_celsius.saturating_sub(2).max(30);
     let mut cl_heat_up = cl;
     cl_heat_up.heat_protection_celsius = (cl_heat_up.heat_protection_celsius + 2).min(45);
 
     let charge_card = card("set-charge-card", palette)
-        .child(section_head("set-charge-head", "Battery Charge Limit", None, palette))
+        .child(section_head(
+            "set-charge-head",
+            "Battery Charge Limit",
+            None,
+            palette,
+        ))
         .child(switch_row(
             "set-cl-en",
             "Enforce SMC battery charge limit",
             cl.enabled,
             palette,
             kit,
-            move |s| s.apply_preference(ApplicationPreferenceChange::SetChargeLimit { value: cl_toggle }),
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit { value: cl_toggle })
+            },
         ))
         .child(
             row()
@@ -300,16 +335,30 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     row()
                         .key("set-cl-pct-btns")
                         .gap(4.0)
-                        .child(action_chip("set-cl-dn", "-5%", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
-                                value: cl_dn,
-                            });
-                        }))
-                        .child(action_chip("set-cl-up", "+5%", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
-                                value: cl_up,
-                            });
-                        })),
+                        .child(action_chip(
+                            "set-cl-dn",
+                            "-5%",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
+                                    value: cl_dn,
+                                });
+                            },
+                        ))
+                        .child(action_chip(
+                            "set-cl-up",
+                            "+5%",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
+                                    value: cl_up,
+                                });
+                            },
+                        )),
                 ),
         )
         .child(switch_row(
@@ -318,7 +367,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             cl.sailing_enabled,
             palette,
             kit,
-            move |s| s.apply_preference(ApplicationPreferenceChange::SetChargeLimit { value: cl_sail }),
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit { value: cl_sail })
+            },
         ))
         .child(
             row()
@@ -338,7 +389,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         .gap(4.0)
                         .child(action_chip(
                             "set-cl-h-tog",
-                            if cl.heat_protection_enabled { "On" } else { "Off" },
+                            if cl.heat_protection_enabled {
+                                "On"
+                            } else {
+                                "Off"
+                            },
                             cl.heat_protection_enabled,
                             None,
                             palette,
@@ -348,16 +403,30 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 });
                             },
                         ))
-                        .child(action_chip("set-cl-h-dn", "-2°", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
-                                value: cl_heat_dn,
-                            });
-                        }))
-                        .child(action_chip("set-cl-h-up", "+2°", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
-                                value: cl_heat_up,
-                            });
-                        })),
+                        .child(action_chip(
+                            "set-cl-h-dn",
+                            "-2°",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
+                                    value: cl_heat_dn,
+                                });
+                            },
+                        ))
+                        .child(action_chip(
+                            "set-cl-h-up",
+                            "+2°",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetChargeLimit {
+                                    value: cl_heat_up,
+                                });
+                            },
+                        )),
                 ),
         );
 
@@ -385,10 +454,22 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     at_quiet.quiet_on_battery = !at_quiet.quiet_on_battery;
 
     let alerts_card = card("set-alerts-card", palette)
-        .child(section_head("set-alerts-head", "Alerts & Auto-Thermal", None, palette))
-        .child(switch_row("set-al-en", "Threshold alert evaluator", al.enabled, palette, kit, move |s| {
-            s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_en });
-        }))
+        .child(section_head(
+            "set-alerts-head",
+            "Alerts & Auto-Thermal",
+            None,
+            palette,
+        ))
+        .child(switch_row(
+            "set-al-en",
+            "Threshold alert evaluator",
+            al.enabled,
+            palette,
+            kit,
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_en });
+            },
+        ))
         .child(switch_row(
             "set-al-nat",
             "macOS native notifications",
@@ -403,7 +484,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             al.notify_agent_runaway,
             palette,
             kit,
-            move |s| s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_runaway }),
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_runaway })
+            },
         ))
         .child(
             row()
@@ -426,18 +509,54 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     row()
                         .key("set-al-thresh-btns")
                         .gap(3.0)
-                        .child(action_chip("set-al-c-dn", "C-", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_cpu_dn });
-                        }))
-                        .child(action_chip("set-al-c-up", "C+", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_cpu_up });
-                        }))
-                        .child(action_chip("set-al-d-dn", "D-", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_disk_dn });
-                        }))
-                        .child(action_chip("set-al-d-up", "D+", false, None, palette, move |s| {
-                            s.apply_preference(ApplicationPreferenceChange::SetAlerts { value: al_disk_up });
-                        })),
+                        .child(action_chip(
+                            "set-al-c-dn",
+                            "C-",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetAlerts {
+                                    value: al_cpu_dn,
+                                });
+                            },
+                        ))
+                        .child(action_chip(
+                            "set-al-c-up",
+                            "C+",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetAlerts {
+                                    value: al_cpu_up,
+                                });
+                            },
+                        ))
+                        .child(action_chip(
+                            "set-al-d-dn",
+                            "D-",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetAlerts {
+                                    value: al_disk_dn,
+                                });
+                            },
+                        ))
+                        .child(action_chip(
+                            "set-al-d-up",
+                            "D+",
+                            false,
+                            None,
+                            palette,
+                            move |s| {
+                                s.apply_preference(ApplicationPreferenceChange::SetAlerts {
+                                    value: al_disk_up,
+                                });
+                            },
+                        )),
                 ),
         )
         .child(switch_row(
@@ -446,7 +565,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             prefs.auto_thermal.performance_on_heavy_load,
             palette,
             kit,
-            move |s| s.apply_preference(ApplicationPreferenceChange::SetAutoThermal { value: at_perf.clone() }),
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetAutoThermal {
+                    value: at_perf.clone(),
+                })
+            },
         ))
         .child(switch_row(
             "set-at-quiet",
@@ -454,14 +577,23 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             prefs.auto_thermal.quiet_on_battery,
             palette,
             kit,
-            move |s| s.apply_preference(ApplicationPreferenceChange::SetAutoThermal { value: at_quiet.clone() }),
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetAutoThermal {
+                    value: at_quiet.clone(),
+                })
+            },
         ));
 
     // 5. Prometheus Exporter & Updates
     let prom_on = prefs.prometheus_exporter_enabled;
     let prom_port = prefs.prometheus_exporter_port;
     let prom_card = card("set-prom-card", palette)
-        .child(section_head("set-prom-head", "Prometheus Exporter", None, palette))
+        .child(section_head(
+            "set-prom-head",
+            "Prometheus Exporter",
+            None,
+            palette,
+        ))
         .child(switch_row(
             "set-prom-en",
             "Expose OpenMetrics endpoint on localhost",
@@ -479,7 +611,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             "set-prom-url",
             "Endpoint",
             format!("http://127.0.0.1:{prom_port}/metrics"),
-            if prom_on { palette.good } else { palette.text_tertiary },
+            if prom_on {
+                palette.good
+            } else {
+                palette.text_tertiary
+            },
             palette,
         ));
 
@@ -521,17 +657,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .gap(6.0)
                 .center_y()
                 .child(
-                    el().key("set-roots-input-wrap")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            TextInput::new(&s.workspace_root_input)
-                                .label("Workspace root path")
-                                .placeholder("~/work or /path/to/repos...")
-                                .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.workspace_root_input)
-                                .build(kit),
-                        ),
+                    el().key("set-roots-input-wrap").grow(1.0).min_w(0.0).child(
+                        TextInput::new(&s.workspace_root_input)
+                            .label("Workspace root path")
+                            .placeholder("~/work or /path/to/repos...")
+                            .width(None)
+                            .on_edit(|s: &mut AppState| &mut s.workspace_root_input)
+                            .build(kit),
+                    ),
                 )
                 .child(action_chip(
                     "set-roots-add-btn",

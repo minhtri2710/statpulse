@@ -2,7 +2,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, hex};
 use crate::views::{
-    SPACE_SM, action_chip, card, format_memory_mb, kv_row, progress_bar, page, responsive_grid,
+    SPACE_SM, action_chip, card, format_memory_mb, kv_row, page, progress_bar, responsive_grid,
     section_head, text_style,
 };
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
@@ -124,7 +124,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(kv_row(
             "sys-mem-swap",
             format!("Pressure: {}", mem.pressure_level),
-            format!("Swap {:.0} MB · {:.1} ins/s", mem.swap_used_mb, mem.page_ins_per_sec),
+            format!(
+                "Swap {:.0} MB · {:.1} ins/s",
+                mem.swap_used_mb, mem.page_ins_per_sec
+            ),
             if mem.pressure_level == "nominal" {
                 palette.good
             } else {
@@ -183,7 +186,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(kv_row(
             "sys-disk-strict",
             "Strict Free / Purgeable",
-            format!("{:.0} GB / {:.1} GB", disk.strict_free_gb, disk.purgeable_gb),
+            format!(
+                "{:.0} GB / {:.1} GB",
+                disk.strict_free_gb, disk.purgeable_gb
+            ),
             palette.text,
             palette,
         ))
@@ -206,7 +212,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         storage_card = storage_card.child(kv_row(
             "sys-nvme-res",
             format!("Benchmark ({} MB)", bench.test_size_mb),
-            format!("W {:.0} MB/s · R {:.0} MB/s", bench.write_mb_per_sec, bench.read_mb_per_sec),
+            format!(
+                "W {:.0} MB/s · R {:.0} MB/s",
+                bench.write_mb_per_sec, bench.read_mb_per_sec
+            ),
             palette.accent,
             palette,
         ));
@@ -256,7 +265,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(kv_row(
             "sys-silicon-clk",
             "E / P / GPU Clocks",
-            format!("{} / {} / {} MHz", sp.e_cluster_mhz, sp.p_cluster_mhz, sp.gpu_mhz),
+            format!(
+                "{} / {} / {} MHz",
+                sp.e_cluster_mhz, sp.p_cluster_mhz, sp.gpu_mhz
+            ),
             palette.text_secondary,
             palette,
         ))
@@ -345,7 +357,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 4. Quick Switches & Maintenance
     let switches_card = card("sys-switches-card", palette)
-        .child(section_head("sys-switches-head", "Quick Switches", None, palette))
+        .child(section_head(
+            "sys-switches-head",
+            "Quick Switches",
+            None,
+            palette,
+        ))
         .child(
             row()
                 .key("sys-switches-row-1")
@@ -470,7 +487,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                     .is_some_and(|(id, _)| id == &c.id),
                                 Some(palette.accent),
                                 palette,
-                                move |s| s.fetch_container_logs(cid_logs.clone(), cname_logs.clone()),
+                                move |s| {
+                                    s.fetch_container_logs(cid_logs.clone(), cname_logs.clone())
+                                },
                             ))
                             .child(action_chip(
                                 format!("sys-cont-{i}-restart"),
@@ -521,7 +540,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                     .cursor(rune::Cursor::Pointer)
                                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
                                         tx.copy(logs_copy.clone());
-                                        s.live.status_message = Some("Copied container logs".into());
+                                        s.live.status_message =
+                                            Some("Copied container logs".into());
                                     })
                                     .child(
                                         text("Copy")
@@ -551,7 +571,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             text(logs)
                                 .key("sys-cont-logs-body")
                                 .wrap()
-                                .font(rune::TextStyle::new(9.0, 400.0).family(rune::Family::SystemMono))
+                                .font(
+                                    rune::TextStyle::new(9.0, 400.0)
+                                        .family(rune::Family::SystemMono),
+                                )
                                 .color(palette.text_secondary),
                         ),
                 ),
@@ -621,7 +644,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     let brew_card = (extras.homebrew_outdated.count > 0).then(|| {
-        let mut pkgs_row = row().key("sys-brew-pkgs").w_full().flex_wrap().gap(SPACE_SM);
+        let mut pkgs_row = row()
+            .key("sys-brew-pkgs")
+            .w_full()
+            .flex_wrap()
+            .gap(SPACE_SM);
         for (i, pkg) in extras.homebrew_outdated.packages.iter().take(6).enumerate() {
             pkgs_row = pkgs_row.child(
                 row()
@@ -641,7 +668,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             .a11y_hidden()
                             .shrink()
                             .wrap_anywhere()
-                            .font(TextStyle { line_height: kit.text_size(11.0), ..kit.ty.small_medium })
+                            .font(TextStyle {
+                                line_height: kit.text_size(11.0),
+                                ..kit.ty.small_medium
+                            })
                             .color(kit.c.warning.fg),
                     ),
             );

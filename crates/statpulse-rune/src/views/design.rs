@@ -47,7 +47,14 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 } else {
                     palette.surface
                 })
-                .border(1.0, if active { palette.accent } else { palette.card_border })
+                .border(
+                    1.0,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.card_border
+                    },
+                )
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
                     s.apply_preference(ApplicationPreferenceChange::SetPopoverLook { value: look });
@@ -93,7 +100,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         if active { 600.0 } else { 500.0 },
                         palette,
                     ))
-                    .color(if active { palette.text } else { palette.text_secondary }),
+                    .color(if active {
+                        palette.text
+                    } else {
+                        palette.text_secondary
+                    }),
                 ),
         );
     }
@@ -102,7 +113,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
     // 2. Menu Bar Style + Traffic Light Menu Bar
     let traffic = prefs.traffic_light_menu_bar;
     let mut tray_card = card("design-tray-card", palette)
-        .child(section_head("design-tray-head", "Menu Bar Style", None, palette))
+        .child(section_head(
+            "design-tray-head",
+            "Menu Bar Style",
+            None,
+            palette,
+        ))
         .child(
             row()
                 .key("design-traffic-row")
@@ -148,7 +164,14 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 } else {
                     palette.surface
                 })
-                .border(1.0, if active { palette.accent } else { palette.card_border })
+                .border(
+                    1.0,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.card_border
+                    },
+                )
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
                     s.apply_preference(ApplicationPreferenceChange::SetMenuBarStyle {
@@ -164,7 +187,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             if active { 600.0 } else { 500.0 },
                             palette,
                         ))
-                        .color(if active { palette.text } else { palette.text_secondary }),
+                        .color(if active {
+                            palette.text
+                        } else {
+                            palette.text_secondary
+                        }),
                 ),
         );
     }

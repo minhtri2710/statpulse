@@ -63,9 +63,7 @@ extern "C" {
 
 /// The caller owns what "restore" means; this module only wires the OS
 /// callback to it.
-pub fn register_power_events(
-    restore: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-) {
+pub fn register_power_events(restore: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
     if let Ok(mut guard) = RESTORE_FN.lock() {
         *guard = Some(Box::new(restore));
     }

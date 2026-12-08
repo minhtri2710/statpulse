@@ -601,7 +601,8 @@ mod tests {
         let val = plist::Value::from_reader_xml(raw.as_bytes()).expect("valid Info.plist XML");
         let dict = val.as_dictionary().expect("Info.plist root dictionary");
         assert_eq!(
-            dict.get("CFBundleIdentifier").and_then(plist::Value::as_string),
+            dict.get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string),
             Some(crate::BUNDLE_ID)
         );
         let desc = dict

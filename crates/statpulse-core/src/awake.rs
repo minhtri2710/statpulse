@@ -243,10 +243,7 @@ impl KeepAwakeManager {
 
     /// Atomically applies an intent to the stored rules and returns the
     /// committed value, so probes always observe what actually won.
-    pub fn change_rules(
-        &mut self,
-        change: impl FnOnce(&mut KeepAwakeRules),
-    ) -> KeepAwakeRules {
+    pub fn change_rules(&mut self, change: impl FnOnce(&mut KeepAwakeRules)) -> KeepAwakeRules {
         change(&mut self.rules);
         self.rules
     }

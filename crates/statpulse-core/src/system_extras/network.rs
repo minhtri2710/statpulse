@@ -781,8 +781,9 @@ fn find_tailscale_bin() -> Option<&'static str> {
 fn collect_tailscale_status() -> Sampled<TailscaleStatus> {
     TAILSCALE_CACHE.get_or_refresh(Duration::from_secs(45), || {
         sampled(match find_tailscale_bin() {
-            Some(bin) => cmd_stdout(bin, &["status", "--json"])
-                .and_then(|raw| tailscale_reading(&raw)),
+            Some(bin) => {
+                cmd_stdout(bin, &["status", "--json"]).and_then(|raw| tailscale_reading(&raw))
+            }
             None => Some(TailscaleStatus::default()),
         })
     })
@@ -898,9 +899,11 @@ pub fn parse_ssh_tunnels(ps_args_raw: &str) -> Vec<SshTunnelItem> {
 
 fn collect_ssh_tunnels() -> Sampled<Vec<SshTunnelItem>> {
     SSH_TUNNELS_CACHE.get_or_refresh(Duration::from_secs(10), || {
-        sampled(crate::macos_bridge::list_tunnel_process_args_native()
-            .or_else(|| cmd_stdout("/bin/ps", &["-axo", "pid=,args="]))
-            .map(|raw| parse_ssh_tunnels(&raw)))
+        sampled(
+            crate::macos_bridge::list_tunnel_process_args_native()
+                .or_else(|| cmd_stdout("/bin/ps", &["-axo", "pid=,args="]))
+                .map(|raw| parse_ssh_tunnels(&raw)),
+        )
     })
 }
 

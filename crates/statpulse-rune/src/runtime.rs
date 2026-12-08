@@ -1399,9 +1399,7 @@ impl StatPulseRuntime {
                 live.awake = status;
             }
         }
-        if layout_changed
-            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
-        {
+        if layout_changed && let Some(app) = self.app_slot.lock().unwrap().as_ref() {
             if show_window {
                 self.window_visible.store(true, Ordering::SeqCst);
                 app.open();
@@ -1446,7 +1444,8 @@ impl StatPulseRuntime {
         let id = match result {
             Ok(id) => id,
             Err(err) => {
-                self.live.lock().unwrap().status_message = Some(format!("Dust Blast could not start: {err}"));
+                self.live.lock().unwrap().status_message =
+                    Some(format!("Dust Blast could not start: {err}"));
                 self.push_live_to_ui();
                 return;
             }
@@ -1491,7 +1490,9 @@ impl StatPulseRuntime {
             live.dust_blast_secs = 0;
             live.status_message = Some(match result {
                 Ok(()) => "Dust Blast stopped".into(),
-                Err(err) => format!("Could not restore fan control after stopping Dust Blast: {err}"),
+                Err(err) => {
+                    format!("Could not restore fan control after stopping Dust Blast: {err}")
+                }
             });
         }
         self.push_live_to_ui();
@@ -1524,7 +1525,8 @@ impl StatPulseRuntime {
             "awake_rule_ai" => next.while_ai_agents_active = !next.while_ai_agents_active,
             _ => return,
         }
-        let _ = self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
+        let _ =
+            self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
     }
 
     pub fn execute_quick_switch(&self, id: QuickSwitchId) {
@@ -1747,9 +1749,8 @@ impl StatPulseRuntime {
         let status = client::status();
         let mut live = self.live.lock().unwrap();
         live.fan_actuation_status = status;
-        live.status_message = msg.or_else(|| {
-            Some("Helper bundle resources not found (run from packaged .app)".into())
-        });
+        live.status_message = msg
+            .or_else(|| Some("Helper bundle resources not found (run from packaged .app)".into()));
         drop(live);
         self.push_live_to_ui();
     }
@@ -1766,10 +1767,7 @@ impl StatPulseRuntime {
 
     pub fn set_process_paused(&self, pid: u32, paused: bool) {
         let msg = match system_extras::set_process_paused(pid, paused) {
-            Ok(()) => format!(
-                "{} PID {pid}",
-                if paused { "Paused" } else { "Resumed" }
-            ),
+            Ok(()) => format!("{} PID {pid}", if paused { "Paused" } else { "Resumed" }),
             Err(e) => format!("Signal failed: {e}"),
         };
         self.live.lock().unwrap().status_message = Some(msg);
@@ -2117,7 +2115,8 @@ impl StatPulseRuntime {
                 live.status_message = Some(format!("Switched default {kind} device"));
             }
             Err(e) => {
-                self.live.lock().unwrap().status_message = Some(format!("Audio device failed: {e}"));
+                self.live.lock().unwrap().status_message =
+                    Some(format!("Audio device failed: {e}"));
             }
         }
         self.push_live_to_ui();
@@ -2409,8 +2408,15 @@ mod tests {
         reevaluate_awake_rules(&awake, false, |_| panic!("disabled feature must not probe"));
         reevaluate_awake_rules(&awake, true, |observed_rules| {
             assert_eq!(*observed_rules, rules);
-            awake.lock().unwrap().change_rules(|r| r.while_ports_active = true);
-            RuleConditions { on_ac: true, dev_ports: 0, ai_active: false }
+            awake
+                .lock()
+                .unwrap()
+                .change_rules(|r| r.while_ports_active = true);
+            RuleConditions {
+                on_ac: true,
+                dev_ports: 0,
+                ai_active: false,
+            }
         });
         let mut manager = awake.lock().unwrap();
         assert!(manager.rules().while_ports_active);
@@ -2464,7 +2470,10 @@ mod tests {
         size.remember((600.0, 710.0));
 
         size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::DynamicIsland);
-        assert_eq!(size.for_layout(LayoutDensity::DynamicIsland), (600.0, 710.0));
+        assert_eq!(
+            size.for_layout(LayoutDensity::DynamicIsland),
+            (600.0, 710.0)
+        );
 
         size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::Compact);
         assert_eq!(

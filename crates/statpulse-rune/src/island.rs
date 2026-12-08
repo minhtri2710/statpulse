@@ -55,9 +55,7 @@ pub fn island_pill_dimensions(
     } else {
         330.0
     };
-    let h = 34.0
-        + if alert_active { 26.0 } else { 0.0 }
-        + if approval_active { 30.0 } else { 0.0 };
+    let h = 34.0 + if alert_active { 26.0 } else { 0.0 } + if approval_active { 30.0 } else { 0.0 };
     (w, h)
 }
 
@@ -144,12 +142,7 @@ fn render_notch_glow(accent: Color) -> El {
     canvas(shape).key("di-notch-glow").size(112.0, 2.5)
 }
 
-fn render_notch_strip(
-    s: &AppState,
-    live: &LiveData,
-    has_notch: bool,
-    palette: &LookPalette,
-) -> El {
+fn render_notch_strip(s: &AppState, live: &LiveData, has_notch: bool, palette: &LookPalette) -> El {
     let cpu = live.cpu_celsius();
     let gpu = live.gpu_celsius();
     let load = ThermalLoad::from_cpu_celsius(cpu);
@@ -159,8 +152,12 @@ fn render_notch_strip(
         ThermalLoad::Hot => palette.bad,
     };
 
-    let cpu_short = cpu.map(|c| format!("{c:.0}")).unwrap_or_else(|| "--".into());
-    let gpu_short = gpu.map(|g| format!("{g:.0}°")).unwrap_or_else(|| "--°".into());
+    let cpu_short = cpu
+        .map(|c| format!("{c:.0}"))
+        .unwrap_or_else(|| "--".into());
+    let gpu_short = gpu
+        .map(|g| format!("{g:.0}°"))
+        .unwrap_or_else(|| "--°".into());
     let fan_txt = if live.dust_blast_secs > 0 {
         format!("Blast {}s", live.dust_blast_secs)
     } else {
@@ -200,14 +197,8 @@ fn render_notch_strip(
         .as_ref()
         .and_then(|e| e.audio.mic_in_use_by.as_ref())
         .is_some();
-    let mic_muted = live
-        .extras
-        .as_ref()
-        .is_some_and(|e| e.audio.input_muted);
-    let cam_busy = live
-        .extras
-        .as_ref()
-        .is_some_and(|e| e.audio.camera_in_use);
+    let mic_muted = live.extras.as_ref().is_some_and(|e| e.audio.input_muted);
+    let cam_busy = live.extras.as_ref().is_some_and(|e| e.audio.camera_in_use);
 
     let mut top_strip = row()
         .key("island-top-strip")
@@ -281,16 +272,12 @@ fn render_notch_strip(
         top_strip = top_strip.child(bridge);
     }
 
-    let mut right_wing = row()
-        .key("island-right-wing")
-        .gap(4.0)
-        .center_y()
-        .child(
-            text(format!("{watts:.1}W {mem_txt} {rx_txt}"))
-                .key("island-metrics")
-                .font(pill_text(9.0, 500.0))
-                .color(palette.text_secondary),
-        );
+    let mut right_wing = row().key("island-right-wing").gap(4.0).center_y().child(
+        text(format!("{watts:.1}W {mem_txt} {rx_txt}"))
+            .key("island-metrics")
+            .font(pill_text(9.0, 500.0))
+            .color(palette.text_secondary),
+    );
 
     if agent_count > 0 {
         right_wing = right_wing.child(
@@ -382,7 +369,10 @@ fn render_notch_strip(
         );
     }
 
-    let _ = (menu_bar::format_temperature(cpu, live.preferences.temperature_unit), s);
+    let _ = (
+        menu_bar::format_temperature(cpu, live.preferences.temperature_unit),
+        s,
+    );
     top_strip.child(right_wing)
 }
 
@@ -476,10 +466,13 @@ fn render_collapsed_extras(
                 .border_sides([1.0, 0.0, 0.0, 0.0], rgba(255, 255, 255, 0.12))
                 .transition(Transition::opacity().combined(Transition::offset(0.0, -4.0)))
                 .child(
-                    text(format!("{} · {}: {}", req.source, req.tool_name, req.summary))
-                        .key("island-approval-txt")
-                        .font(pill_text(9.0, 600.0))
-                        .color(palette.warn),
+                    text(format!(
+                        "{} · {}: {}",
+                        req.source, req.tool_name, req.summary
+                    ))
+                    .key("island-approval-txt")
+                    .font(pill_text(9.0, 600.0))
+                    .color(palette.warn),
                 )
                 .child(
                     row()
@@ -531,8 +524,11 @@ fn render_collapsed_extras(
 fn render_morph_shell(s: &AppState, palette: &LookPalette, interactive: bool) -> El {
     let expanded = s.island_expanded;
     let approval_active = !s.live.agent_hooks.pending_approvals.is_empty();
-    let (base_w, pill_h) =
-        island_pill_dimensions(s.island_has_notch, s.island_alert.is_some(), approval_active);
+    let (base_w, pill_h) = island_pill_dimensions(
+        s.island_has_notch,
+        s.island_alert.is_some(),
+        approval_active,
+    );
 
     let (target_w, target_h, corners) = if expanded {
         (

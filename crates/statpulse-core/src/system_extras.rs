@@ -360,7 +360,11 @@ pub fn current_enabled_features() -> EnabledFeatures {
 
 // Process-table derived pill data (self cost + agent sessions). The pill path
 // refreshes it in the background instead of spawning `ps` on every poll.
-type PillProcesses = (SelfCostMetrics, Vec<AgentSessionItem>, Option<Result<u64, ()>>);
+type PillProcesses = (
+    SelfCostMetrics,
+    Vec<AgentSessionItem>,
+    Option<Result<u64, ()>>,
+);
 static PILL_PROC_CACHE: SwrCache<PillProcesses> = SwrCache::new();
 
 fn sample_pill_processes() -> PillProcesses {
@@ -375,11 +379,17 @@ fn sample_pill_processes() -> PillProcesses {
     } else {
         Vec::new()
     };
-    (parse_self_cost_rows(&rows, std::process::id()), agents, Some(process_sample(&ps)))
+    (
+        parse_self_cost_rows(&rows, std::process::id()),
+        agents,
+        Some(process_sample(&ps)),
+    )
 }
 
 fn process_sample(raw: &str) -> Result<u64, ()> {
-    (!raw.trim().is_empty()).then(crate::clock::now_unix_ms).ok_or(())
+    (!raw.trim().is_empty())
+        .then(crate::clock::now_unix_ms)
+        .ok_or(())
 }
 
 pub(super) struct SwrCache<T> {
