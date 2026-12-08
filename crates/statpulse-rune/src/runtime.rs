@@ -17,7 +17,7 @@ use statpulse_core::application_preferences::contract::{
     LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
-use statpulse_core::awake::{self, AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
+use statpulse_core::awake::{AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
 use statpulse_core::charge_policy::{self, ChargePolicyRuntime};
 use statpulse_core::clock;
 use statpulse_core::fan_actuation::{client, installer};
@@ -912,10 +912,7 @@ fn reevaluate_awake_rules(
     observe: impl FnOnce(&KeepAwakeRules) -> RuleConditions,
 ) {
     let rules = awake.lock().unwrap().rules();
-    if !rules.any_enabled() {
-        return;
-    }
-    let conditions = if enabled {
+    let conditions = if enabled && rules.any_enabled() {
         observe(&rules)
     } else {
         RuleConditions {
@@ -928,6 +925,18 @@ fn reevaluate_awake_rules(
     if manager.rules() == rules {
         let _ = manager.evaluate_rules(conditions);
     }
+}
+
+fn update_awake_rules(
+    awake: &Mutex<KeepAwakeManager>,
+    prefs: &ApplicationPreferences,
+) -> AwakeStatus {
+    awake
+        .lock()
+        .unwrap()
+        .change_rules(|rules| *rules = prefs.keep_awake_rules);
+    reevaluate_awake_rules(awake, prefs.enabled_features.awake, RuleConditions::observe);
+    awake.lock().unwrap().status()
 }
 
 pub struct StatPulseRuntime {
@@ -1263,7 +1272,15 @@ impl StatPulseRuntime {
         let history_payload = self.history_store.get_payload(&history_window);
 
         if tick.is_multiple_of(4) {
-            reevaluate_awake_rules(&self.awake, prefs.enabled_features.awake, RuleConditions::observe);
+            let _pub_guard = self.publication.lock().unwrap();
+            let awake_enabled = self
+                .preferences
+                .lock()
+                .unwrap()
+                .current()
+                .enabled_features
+                .awake;
+            reevaluate_awake_rules(&self.awake, awake_enabled, RuleConditions::observe);
         }
 
         let ports_update = if tick.is_multiple_of(3) {
@@ -1325,8 +1342,11 @@ impl StatPulseRuntime {
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
-        let previous_layout = self.layout_density();
-        let next = self.preferences.lock().unwrap().update(change)?;
+        let (previous, next) = {
+            let mut preferences = self.preferences.lock().unwrap();
+            (preferences.current(), preferences.update(change)?)
+        };
+        let previous_layout = previous.layout_density;
         let next_layout = next.layout_density;
         let layout_changed = previous_layout != next_layout;
         let show_window = crate::workspace::opens_window(
@@ -1342,6 +1362,9 @@ impl StatPulseRuntime {
         );
         system_extras::set_workspace_roots(next.workspace_roots.clone());
         system_extras::set_enabled_features(next.enabled_features);
+        let awake_status = (previous.keep_awake_rules != next.keep_awake_rules
+            || previous.enabled_features.awake != next.enabled_features.awake)
+            .then(|| update_awake_rules(&self.awake, &next));
 
         {
             let mut live = self.live.lock().unwrap();
@@ -1350,6 +1373,9 @@ impl StatPulseRuntime {
                 .unwrap()
                 .layout_changed(live.preferences.layout_density, next.layout_density);
             live.preferences = next;
+            if let Some(status) = awake_status {
+                live.awake = status;
+            }
         }
         if layout_changed
             && let Some(app) = self.app_slot.lock().unwrap().as_ref()
@@ -1477,10 +1503,6 @@ impl StatPulseRuntime {
             _ => return,
         }
         let _ = self.apply_preference(ApplicationPreferenceChange::SetKeepAwakeRules { value: next });
-        if let Ok(status) = awake::apply_rule_change(&self.awake, |r| *r = next) {
-            self.live.lock().unwrap().awake = status;
-            self.push_live_to_ui();
-        }
     }
 
     pub fn execute_quick_switch(&self, id: QuickSwitchId) {
@@ -1893,6 +1915,7 @@ impl StatPulseRuntime {
                     .map_err(|e| format!("invalid bundle JSON: {e}"))
             })
             .and_then(|bundle| {
+                let _pub_guard = self.publication.lock().unwrap();
                 let pf = ProfileFiles::new(self.app_data_dir.clone());
                 let mut login = MacLoginItem::running()?;
                 pf.import(&bundle, &mut login, || {
@@ -1916,9 +1939,11 @@ impl StatPulseRuntime {
                 );
                 system_extras::set_workspace_roots(next_prefs.workspace_roots.clone());
                 system_extras::set_enabled_features(next_prefs.enabled_features);
+                let awake_status = update_awake_rules(&self.awake, &next_prefs);
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
                 live.policy_settings = next_policy;
+                live.awake = awake_status;
                 drop(live);
                 self.sync_tray_click_policy(previous_layout, next_layout);
                 Ok(format!("Imported profile from {}", path.display()))
@@ -2313,6 +2338,22 @@ impl StatPulseRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloaded_preferences_replace_the_keep_awake_managers_rules() {
+        let awake = Mutex::new(KeepAwakeManager::with_rules(KeepAwakeRules {
+            while_on_ac: true,
+            ..Default::default()
+        }));
+        let mut prefs = ApplicationPreferences::default();
+        prefs.enabled_features.awake = false;
+        prefs.keep_awake_rules.while_ports_active = true;
+
+        let status = update_awake_rules(&awake, &prefs);
+        assert_eq!(status.rules, prefs.keep_awake_rules);
+        assert_eq!(awake.lock().unwrap().rules(), prefs.keep_awake_rules);
+        assert!(!status.keep_awake_active);
+    }
 
     #[test]
     fn periodic_awake_observation_skips_disabled_rules_and_discards_stale_conditions() {
