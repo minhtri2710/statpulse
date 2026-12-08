@@ -186,6 +186,13 @@ fn long_content_stays_readable_at_minimum_width() {
     let system = scene_elements_with_args("system", &["--size", "360x1350"]);
     for i in 0..6 {
         let key = format!("sys-brew-pkg-{i}");
+        let pill = system["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|element| element["key"] == key)
+            .unwrap();
+        assert_eq!(pill["role"], "status", "{key} should retain the badge's live role");
         assert_inside(&system, "sys-brew-pkgs", &key);
         assert_inside(&system, &key, &format!("{key}-name"));
     }

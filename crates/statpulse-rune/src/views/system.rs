@@ -628,6 +628,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             pkgs_row = pkgs_row.child(
                 row()
                     .key(format!("sys-brew-pkg-{i}"))
+                    .role("status")
+                    .label(pkg.clone())
                     .shrink()
                     .center_y()
                     .px(SPACE_SM)
@@ -638,6 +640,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .child(
                         text(pkg)
                             .key(format!("sys-brew-pkg-{i}-name"))
+                            .a11y_hidden()
                             .shrink()
                             .wrap_anywhere()
                             .font(TextStyle { line_height: kit.text_size(11.0), ..kit.ty.small_medium })
