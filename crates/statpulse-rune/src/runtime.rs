@@ -1020,6 +1020,10 @@ impl StatPulseRuntime {
             .for_layout(live.preferences.layout_density)
     }
 
+    pub fn layout_density(&self) -> LayoutDensity {
+        self.preferences.lock().unwrap().current().layout_density
+    }
+
     pub fn set_island_expanded(&self, expanded: bool) {
         self.island_expanded.store(expanded, Ordering::SeqCst);
         if !expanded {
@@ -1263,7 +1267,7 @@ impl StatPulseRuntime {
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
-        let previous_layout = self.live.lock().unwrap().preferences.layout_density;
+        let previous_layout = self.layout_density();
         let next = self.preferences.lock().unwrap().update(change)?;
         let next_layout = next.layout_density;
         let layout_changed = previous_layout != next_layout;
@@ -1300,6 +1304,7 @@ impl StatPulseRuntime {
                 app.update(move |_, tx| tx.resize_window(layout_window_size(next_layout)));
             }
         }
+        self.sync_tray_click_policy(previous_layout, next_layout);
         self.push_live_to_ui();
         drop(_pub_guard);
         if show_window {
@@ -1839,7 +1844,9 @@ impl StatPulseRuntime {
                 let reloaded_prefs = ApplicationPreferencesModule::load(pf.clone(), login)?;
                 let reloaded_policy = ThermalPolicyState::load(pf, ProductionFanActuation);
                 let next_prefs = reloaded_prefs.current();
+                let next_layout = next_prefs.layout_density;
                 let next_policy = reloaded_policy.current();
+                let previous_layout = self.layout_density();
                 *self.preferences.lock().unwrap() = reloaded_prefs;
                 *self.policy.lock().unwrap() = reloaded_policy;
                 let _ = self
@@ -1854,6 +1861,8 @@ impl StatPulseRuntime {
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
                 live.policy_settings = next_policy;
+                drop(live);
+                self.sync_tray_click_policy(previous_layout, next_layout);
                 Ok(format!("Imported profile from {}", path.display()))
             }) {
             Ok(ok_msg) => ok_msg,
@@ -2179,8 +2188,45 @@ impl StatPulseRuntime {
         power_management::restore_system_auto();
     }
 
+    fn sync_tray_click_policy(&self, previous: LayoutDensity, next: LayoutDensity) {
+        if tray::menu_on_primary_click(previous) == tray::menu_on_primary_click(next) {
+            return;
+        }
+        // Rune configures the native click policy on creation, which requires the UI thread.
+        if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            let tray_app = app.clone();
+            app.update(move |state, _| {
+                if let Some(runtime) = &state.runtime {
+                    runtime.rebuild_tray(tray_app);
+                }
+            });
+        }
+    }
+
+    fn rebuild_tray(self: &Arc<Self>, app: AppHandle<AppState>) {
+        let Some(slot) = self.tray_slot.lock().unwrap().clone() else {
+            return;
+        };
+        let tray = match tray::build_tray(self, app, &slot) {
+            Ok(tray) => tray,
+            Err(error) => {
+                eprintln!("statpulse-rune: could not update tray click behavior: {error}");
+                return;
+            }
+        };
+        let previous = {
+            let mut guard = slot.lock().unwrap();
+            self.last_tray_icon_hash.store(0, Ordering::SeqCst);
+            *self.last_tray_title.lock().unwrap() = None;
+            guard.replace(tray)
+        };
+        drop(previous);
+        self.push_live_to_ui();
+    }
+
     pub fn push_live_to_ui(&self) {
-        let data = self.snapshot_live();
+        let mut data = self.snapshot_live();
+        data.preferences.layout_density = self.layout_density();
         if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref() {
             if let Ok(guard) = tray_arc.lock() {
                 if let Some(tray_handle) = guard.as_ref() {

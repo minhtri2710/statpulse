@@ -1,9 +1,10 @@
+use crate::navigation::AppTab;
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::shell::AppState;
 use crate::workspace;
 use rune::{AppHandle, Display, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, MenuBarStyle, QuickSwitchId,
+    ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
 };
 use statpulse_core::hardware_telemetry::contract::Availability;
 use statpulse_core::menu_bar;
@@ -58,6 +59,10 @@ pub const MENU_BAR_STYLES: &[(&str, &str, MenuBarStyle)] = &[
         MenuBarStyle::BatteryIcon,
     ),
 ];
+
+pub fn menu_on_primary_click(layout: LayoutDensity) -> bool {
+    layout == LayoutDensity::DynamicIsland
+}
 
 pub fn format_tray_status_line(data: &LiveData) -> String {
     let unit = data.preferences.temperature_unit;
@@ -206,14 +211,18 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     vec![
         TrayItem::action("status_line", format_tray_status_line(data)).enabled(false),
         TrayItem::Separator,
-        TrayItem::action(
-            "show",
-            if window_visible {
-                "Hide StatPulse"
-            } else {
-                "Show StatPulse"
-            },
-        ),
+        if menu_on_primary_click(prefs.layout_density) {
+            TrayItem::action("settings", "Settings…")
+        } else {
+            TrayItem::action(
+                "show",
+                if window_visible {
+                    "Hide StatPulse"
+                } else {
+                    "Show StatPulse"
+                },
+            )
+        },
         TrayItem::Separator,
         thermal_submenu,
         layout_submenu,
@@ -349,7 +358,8 @@ pub fn build_tray(
     app_handle: AppHandle<AppState>,
     tray_slot: &Arc<Mutex<Option<Tray>>>,
 ) -> Result<Tray, rune::TrayError> {
-    let initial = runtime.snapshot_live();
+    let mut initial = runtime.snapshot_live();
+    initial.preferences.layout_density = runtime.layout_density();
     let spec = TraySpec::new(
         statpulse_core::BUNDLE_ID,
         menu_bar::format_temperature(
@@ -359,7 +369,8 @@ pub fn build_tray(
         presentation_tray_icon(&initial),
     )
     .tooltip("StatPulse — macOS System, Developer & Thermal Monitor")
-    .menu(build_tray_menu(&initial, false));
+    .menu_on_primary_click(menu_on_primary_click(initial.preferences.layout_density))
+    .menu(build_tray_menu(&initial, app_handle.is_visible()));
 
     let rt = runtime.clone();
     let app = app_handle.clone();
@@ -376,11 +387,12 @@ pub fn handle_tray_event(
     tray_slot: &Arc<Mutex<Option<Tray>>>,
 ) {
     match event {
-        TrayEvent::Activate { .. } => {
+        TrayEvent::Activate { .. } if !menu_on_primary_click(runtime.layout_density()) => {
             toggle_popover_window(runtime, app_handle, tray_slot);
         }
         TrayEvent::MenuOpened => {
-            let data = runtime.snapshot_live();
+            let mut data = runtime.snapshot_live();
+            data.preferences.layout_density = runtime.layout_density();
             let visible = runtime.window_visible.load(Ordering::Relaxed);
             if let Ok(guard) = tray_slot.lock() {
                 if let Some(tray) = guard.as_ref() {
@@ -395,6 +407,15 @@ pub fn handle_tray_event(
             }
             "show" => {
                 toggle_popover_window(runtime, app_handle, tray_slot);
+            }
+            "settings" => {
+                app_handle.update(|state, _| state.active_tab = AppTab::Settings);
+                if app_handle.is_visible() {
+                    runtime.collapse_island();
+                    app_handle.open();
+                } else {
+                    toggle_popover_window(runtime, app_handle, tray_slot);
+                }
             }
             "policy_system_auto" | "policy_quiet" | "policy_performance" | "policy_custom" => {
                 let mode = match id.as_str() {
@@ -677,6 +698,28 @@ mod tests {
                     collect_ids(std::slice::from_ref(item.as_ref()), out);
                 }
                 TrayItem::Separator | _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn island_primary_click_uses_the_menu_with_explicit_settings_access() {
+        let mut data = headless_fixture();
+        for layout in [
+            LayoutDensity::Comfortable,
+            LayoutDensity::Compact,
+            LayoutDensity::DynamicIsland,
+        ] {
+            data.preferences.layout_density = layout;
+            let island = layout == LayoutDensity::DynamicIsland;
+            assert_eq!(menu_on_primary_click(layout), island);
+            for visible in [false, true] {
+                let mut ids = Vec::new();
+                collect_ids(&build_tray_menu(&data, visible), &mut ids);
+                let has = |id: &str| ids.iter().any(|item| item == id);
+                assert_eq!(has("settings"), island);
+                assert_eq!(has("show"), !island);
+                assert!(has("layout_comfortable") && has("layout_compact") && has("quit"));
             }
         }
     }
