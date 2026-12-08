@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{action_chip, card, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, Switch};
 
@@ -56,6 +56,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             row()
                 .key("awake-presets-1")
                 .w_full()
+                .flex_wrap()
                 .gap(5.0)
                 .child(action_chip(
                     "awake-15m",
@@ -211,6 +212,8 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         row()
                             .key(format!("awake-assert-{i}-top"))
                             .w_full()
+                            .flex_wrap()
+                            .gap(4.0)
                             .justify_between()
                             .center_y()
                             .child(
@@ -230,6 +233,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .child(
                         text(&a.reason)
                             .key(format!("awake-assert-{i}-reason"))
+                            .wrap()
                             .font(text_style(9.5, 400.0, palette))
                             .color(palette.text_secondary),
                     ),
@@ -266,6 +270,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             row()
                 .key("awake-focus-presets")
                 .w_full()
+                .flex_wrap()
                 .gap(5.0)
                 .child(action_chip(
                     "focus-25m",
@@ -301,10 +306,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 )),
         );
 
-    col()
-        .key("awake-root")
-        .w_full()
-        .gap(10.0)
+    page("awake-root")
         .child(presets_card)
         .child(focus_card)
         .child(rules_card)

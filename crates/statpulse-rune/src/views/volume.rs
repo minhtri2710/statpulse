@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{action_chip, card, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, Slider, Switch};
 use statpulse_core::application_preferences::contract::ApplicationPreferenceChange;
@@ -23,7 +23,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let in_muted = audio.input_muted;
     let auto_duck = data.preferences.auto_duck_media_on_call;
 
-    let mut root = col().key("volume-root").w_full().gap(10.0);
+    let mut root = page("volume-root");
 
     // 1. Master Output + Input + Privacy + Auto-duck
     let mut privacy_row = row().key("vol-privacy-row").gap(6.0).center_y();

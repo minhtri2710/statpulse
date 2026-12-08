@@ -31,7 +31,8 @@ pub use developer_tools::{
     set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
     unload_ollama_model, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown,
     AiTokenUsageSummary, ContainerItem, GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult,
-    OllamaModelItem, OrphanedProcessItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
+    OllamaModelItem, OrphanedProcessItem, ProcessInspection, ProcessTarget, QuickSwitchState,
+    UserScriptCommand,
 };
 pub use devices::{
     collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,
@@ -80,6 +81,9 @@ pub struct SystemExtrasSnapshot {
     pub self_cost: SelfCostMetrics,
     pub network: NetworkSnapshot,
     pub agents: Vec<AgentSessionItem>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub agent_sample: Option<Result<u64, ()>>,
     pub audio: AudioSnapshot,
     #[serde(default)]
     pub orphaned_servers: Vec<OrphanedProcessItem>,
@@ -361,9 +365,10 @@ pub fn current_enabled_features() -> EnabledFeatures {
 
 // Process-table derived pill data (self cost + agent sessions). The pill path
 // refreshes it in the background instead of spawning `ps` on every poll.
-static PILL_PROC_CACHE: SwrCache<(SelfCostMetrics, Vec<AgentSessionItem>)> = SwrCache::new();
+type PillProcesses = (SelfCostMetrics, Vec<AgentSessionItem>, Option<Result<u64, ()>>);
+static PILL_PROC_CACHE: SwrCache<PillProcesses> = SwrCache::new();
 
-fn sample_pill_processes() -> (SelfCostMetrics, Vec<AgentSessionItem>) {
+fn sample_pill_processes() -> PillProcesses {
     let ps = crate::proc_info::fresh_shared_ps_snapshot()
         .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
         .or_else(crate::proc_info::shared_ps_snapshot)
@@ -375,7 +380,11 @@ fn sample_pill_processes() -> (SelfCostMetrics, Vec<AgentSessionItem>) {
     } else {
         Vec::new()
     };
-    (parse_self_cost_rows(&rows, std::process::id()), agents)
+    (parse_self_cost_rows(&rows, std::process::id()), agents, Some(process_sample(&ps)))
+}
+
+fn process_sample(raw: &str) -> Result<u64, ()> {
+    (!raw.trim().is_empty()).then(crate::clock::now_unix_ms).ok_or(())
 }
 
 pub(super) struct SwrCache<T> {
@@ -548,6 +557,10 @@ fn default_extras_snapshot(memsize_bytes: u64) -> SystemExtrasSnapshot {
             memory_mb: 0.0,
         },
         network: NetworkSnapshot {
+            counter_sample: None,
+            wifi_sample: None,
+            tailscale_sample: None,
+            tunnel_sample: None,
             interface: "en0".into(),
             local_ip: String::new(),
             vpn_active: false,
@@ -566,6 +579,7 @@ fn default_extras_snapshot(memsize_bytes: u64) -> SystemExtrasSnapshot {
             custom_hosts: Vec::new(),
         },
         agents: Vec::new(),
+        agent_sample: None,
         audio: AudioSnapshot {
             output_volume: 50,
             input_volume: 50,
@@ -646,10 +660,15 @@ fn collect_pill_extras_uncached(
         }
     }
 
-    let (self_cost, agents) =
+    if features.network {
+        network::copy_cached_diagnostics(&mut snap.network);
+    }
+
+    let (self_cost, agents, agent_sample) =
         PILL_PROC_CACHE.get_or_refresh(Duration::from_secs(6), sample_pill_processes);
     snap.self_cost = self_cost;
     snap.agents = if features.agents { agents } else { Vec::new() };
+    snap.agent_sample = if features.agents { agent_sample } else { None };
     if !features.volume {
         snap.audio.camera_in_use = false;
         snap.audio.mic_in_use_by = None;
@@ -952,7 +971,8 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
     } else {
         Vec::new()
     };
-    PILL_PROC_CACHE.store((self_cost.clone(), agents.clone()));
+    let agent_sample = features.agents.then(|| process_sample(&ps_raw));
+    PILL_PROC_CACHE.store((self_cost.clone(), agents.clone(), agent_sample));
 
     SystemExtrasSnapshot {
         memory,
@@ -961,6 +981,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         self_cost,
         network,
         agents,
+        agent_sample,
         audio,
         orphaned_servers,
         thermal_pressure,

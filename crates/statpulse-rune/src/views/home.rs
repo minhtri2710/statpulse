@@ -1,10 +1,11 @@
+use super::source_status::Status;
 use crate::navigation::AppTab;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
-    action_chip, card, format_memory_mb, format_rate_bps, kv_row, mini_sparkline, progress_bar,
-    section_head, text_style,
+    CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card, format_memory_mb,
+    format_rate_bps, kv_row, mini_sparkline, page, progress_bar, responsive_grid, section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -13,6 +14,9 @@ use statpulse_core::application_preferences::contract::TemperatureUnit;
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode, FanReading};
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
+
+const METRIC_TILE_MIN_WIDTH: f32 = 144.0;
+const COMPARISON_TILE_MIN_WIDTH: f32 = 72.0;
 
 pub fn build_health_diagnosis(data: &LiveData) -> Vec<String> {
     let unit = data.preferences.temperature_unit;
@@ -164,11 +168,9 @@ fn bento_tile(
         .key(key)
         .role("button")
         .label(tag)
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .padding(7.5)
-        .radius(8.0)
+        .gap(SPACE_SM)
+        .padding(SPACE_MD)
+        .radius(CONTROL_RADIUS)
         .fill(palette.surface)
         .border(1.0, palette.card_border)
         .hover(palette.surface.brightness(1.18))
@@ -181,23 +183,28 @@ fn bento_tile(
                 .w_full()
                 .justify_between()
                 .center_y()
+                .gap(SPACE_SM)
                 .child(
                     text(tag)
                         .key(format!("{key}-tag"))
-                        .font(text_style(9.0, 700.0, palette))
+                        .font(text_style(LABEL_SIZE, 700.0, palette))
                         .color(palette.text_secondary),
                 )
                 .child(
                     text(sub_right)
                         .key(format!("{key}-sub"))
-                        .font(text_style(9.0, 500.0, palette).features("'tnum' 1"))
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .font(text_style(LABEL_SIZE, 500.0, palette).features("'tnum' 1"))
                         .color(palette.text_tertiary),
                 ),
         )
         .child(
             text(value)
                 .key(format!("{key}-val"))
-                .font(text_style(14.0, 700.0, palette).features("'tnum' 1"))
+                .truncate()
+                .font(text_style(TITLE_SIZE, 700.0, palette).features("'tnum' 1"))
                 .color(accent),
         )
         .child(mini_sparkline(format!("{key}-spk"), spark, accent, palette))
@@ -242,7 +249,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let gpu_hist: Vec<f32> = samples.iter().map(|h| h.gpu_pct as f32).collect();
     let mem_hist: Vec<f32> = samples.iter().map(|h| h.mem_pct as f32).collect();
     let fan_hist: Vec<f32> = samples.iter().map(|h| h.fan_rpm as f32).collect();
-    let net_hist: Vec<f32> = samples.iter().map(|h| h.net_down_kbps as f32).collect();
+    let net_hist: Vec<f32> = samples.iter()
+        .map(|h| h.net_down_kbps.map_or(f32::NAN, |v| v as f32))
+        .collect();
     let pwr_hist: Vec<f32> = samples.iter().map(|h| h.sys_power as f32).collect();
 
     // 1. History window strip + Record
@@ -250,6 +259,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let utility_strip = row()
         .key("home-util-strip")
         .w_full()
+        .flex_wrap()
+        .gap(SPACE_SM)
         .justify_between()
         .center_y()
         .child(
@@ -284,7 +295,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     Some(palette.bad),
                     palette,
                     |s| s.toggle_recording(),
-                ))
+                ).help(if data.recording_active { "Stop telemetry recording" } else { "Record telemetry samples" }))
                 .child(action_chip(
                     "home-csv-btn",
                     "CSV",
@@ -292,7 +303,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     None,
                     palette,
                     |s| s.export_history_csv(),
-                ))
+                ).help("Export telemetry history as CSV"))
                 .child(action_chip(
                     "home-health-btn",
                     "Health",
@@ -300,15 +311,18 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     Some(palette.accent),
                     palette,
                     |s| s.show_health_report = !s.show_health_report,
-                )),
+                ).help("Show or hide the system health report")),
         );
 
     // 2. Hero Thermal & Segmented Policy Card
-    let hero_card = card("home-thermals", palette)
+    let thermal_status = Status::telemetry(data, |s| &s.temperatures, "No temperature sensors reported.");
+    let mut hero_card = card("home-thermals", palette)
         .child(
             row()
                 .key("home-hero-top")
                 .w_full()
+                .flex_wrap()
+                .gap(SPACE_SM)
                 .justify_between()
                 .center_y()
                 .child(
@@ -347,7 +361,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 ),
                         ),
                 )
-                .child(
+                .child(if thermal_status.is_none() {
                     el().key("home-thermals-badge").child(
                         Badge::new(match load {
                             ThermalLoad::Cool => "Nominal",
@@ -360,8 +374,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             ThermalLoad::Hot => BadgeVariant::Danger,
                         })
                         .build(kit),
-                    ),
-                ),
+                    )
+                } else {
+                    el()
+                }),
         )
         .child(
             row()
@@ -402,6 +418,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 )),
         );
 
+    if let Some(status) = thermal_status {
+        hero_card = hero_card.child(status.render("home-temperature-status", palette));
+    }
+
     // 3. 2x3 Bento Grid with Sparklines
     let total_cpu_pct = data
         .processes()
@@ -429,10 +449,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .map(|w| format!("{w:.1}W"))
         .unwrap_or_else(|| "Power".into());
 
-    let bento_row_1 = row()
-        .key("home-bento-1")
-        .w_full()
-        .gap(6.0)
+    let metrics = responsive_grid("home-metrics", METRIC_TILE_MIN_WIDTH)
         .child(bento_tile(
             "bento-cpu",
             "CPU",
@@ -462,12 +479,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             &mem_hist,
             AppTab::System,
             palette,
-        ));
-
-    let bento_row_2 = row()
-        .key("home-bento-2")
-        .w_full()
-        .gap(6.0)
+        ))
         .child(bento_tile(
             "bento-fan",
             "FANS",
@@ -644,7 +656,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         false,
                         None,
                         palette,
-                        |s| s.active_tab = AppTab::Ports,
+                        |s| {
+                            s.active_tab = AppTab::Ports;
+                            s.ports_filter = crate::views::ports::PortsFilter::Exposed;
+                            s.ports_search = rune::TextEdit::default();
+                        },
                     )),
             );
         }
@@ -765,6 +781,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 row()
                     .key(format!("home-proc-{i}"))
                     .w_full()
+                    .flex_wrap()
+                    .gap(SPACE_SM)
                     .justify_between()
                     .center_y()
                     .px(7.0)
@@ -776,6 +794,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .child(
                         text(proc.name.clone())
                             .key(format!("home-proc-{i}-name"))
+                            .shrink()
+                            .wrap_anywhere()
                             .font(text_style(10.5, 500.0, palette))
                             .color(palette.text),
                     )
@@ -811,7 +831,6 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let col_tint = if val > 0.5 { palette.warn } else { palette.good };
             col()
                 .key(key)
-                .grow(1.0)
                 .gap(1.0)
                 .child(
                     text(lbl)
@@ -829,7 +848,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         card("home-ab-cmp", palette)
             .child(section_head(
                 "home-ab-head",
-                format!("A/B: {} vs {}", cmp.current.label, cmp.baseline.label),
+                format!("{} vs {}", cmp.current.label, cmp.baseline.label),
                 Some(
                     text(format!("{}s", cmp.current.duration_secs))
                         .key("home-ab-dur")
@@ -839,10 +858,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 palette,
             ))
             .child(
-                row()
-                    .key("home-ab-grid")
-                    .w_full()
-                    .gap(6.0)
+                responsive_grid("home-ab-grid", COMPARISON_TILE_MIN_WIDTH)
                     .child(delta_tile("ab-avg-t", "Avg °C", cmp.delta_avg_temp, "°"))
                     .child(delta_tile("ab-pk-t", "Peak °C", cmp.delta_peak_temp, "°"))
                     .child(delta_tile("ab-cpu", "CPU", cmp.delta_avg_cpu, "%"))
@@ -1005,22 +1021,17 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             )
     });
 
-    let mut root = col()
-        .key("home-view")
-        .w_full()
-        .gap(7.0)
-        .child(utility_strip)
-        .child(hero_card);
+    let mut root = page("home-view").child(utility_strip).child(hero_card);
+    if let Some(attn) = attention_card {
+        root = root.child(attn);
+    }
     if let Some(cmp_card) = comparison_card {
         root = root.child(cmp_card);
     }
     if let Some(hc) = health_card {
         root = root.child(hc);
     }
-    root = root.child(bento_row_1).child(bento_row_2);
-    if let Some(attn) = attention_card {
-        root = root.child(attn);
-    }
+    root = root.child(metrics);
     root = root.child(fans_card).child(procs_card);
     if let Some(spec) = spectrum_card {
         root = root.child(spec);

@@ -1,6 +1,7 @@
 use crate::island::{self, IslandAlert};
 use crate::navigation::{AppTab, TabCounts};
 use crate::shell::AppState;
+use crate::theme::layout_window_size;
 use crate::tray;
 use rune::{AppHandle, OverlayHandle, Tray};
 use statpulse_core::agent_hooks::{
@@ -53,6 +54,25 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
+
+#[derive(Default)]
+pub struct NormalWindowSize(Option<(f32, f32)>);
+
+impl NormalWindowSize {
+    pub fn remember(&mut self, size: (f32, f32)) {
+        self.0 = Some(size);
+    }
+
+    fn layout_changed(&mut self, previous: LayoutDensity, next: LayoutDensity) {
+        if previous != next {
+            self.0 = None;
+        }
+    }
+
+    fn for_layout(&self, density: LayoutDensity) -> (f32, f32) {
+        self.0.unwrap_or_else(|| layout_window_size(density))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct LiveData {
@@ -219,6 +239,12 @@ impl LiveData {
 
 pub fn headless_fixture() -> LiveData {
     let mut extras = SystemExtrasSnapshot::default();
+    let captured_at = clock::now_unix_ms();
+    extras.network.counter_sample = Some(Ok(captured_at));
+    extras.network.wifi_sample = Some(Ok(captured_at));
+    extras.network.tailscale_sample = Some(Ok(captured_at));
+    extras.network.tunnel_sample = Some(Ok(captured_at));
+    extras.agent_sample = Some(Ok(captured_at));
     extras.memory = MemoryMetrics {
         total_gb: 36.0,
         used_gb: 21.4,
@@ -335,8 +361,19 @@ pub fn headless_fixture() -> LiveData {
     extras.silicon_power.gpu_mhz = 920;
     extras.silicon_power.dram_bw_gbps = 48.6;
     extras.homebrew_outdated = HomebrewOutdatedInfo {
-        count: 2,
-        packages: vec!["ripgrep".into(), "bat".into()],
+        count: 8,
+        packages: [
+            "ripgrep",
+            "bat",
+            "gstreamer",
+            "python@3.13",
+            "aws-session-manager-plugin",
+            "homebrew/cask-versions/microsoft-remote-desktop-beta",
+            "openssl@3",
+            "postgresql@16",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
     };
 
     extras.audio.output_volume = 62;
@@ -571,14 +608,14 @@ pub fn headless_fixture() -> LiveData {
                     phys_footprint_mb: Some(1310.0),
                 },
                 ProcessReading {
-                    name: "rust-analyzer".into(),
+                    name: "com.apple.WebKit.WebContent.Development".into(),
                     cpu_percent: 14.8,
                     memory_mb: 980.0,
-                    process_count: 1,
+                    process_count: 12,
                     primary_pid: 3180,
-                    is_paused: false,
+                    is_paused: true,
                     energy_mw: Some(1150.0),
-                    disk_io_bps: 0.0,
+                    disk_io_bps: 98_765_432.0,
                     phys_footprint_mb: Some(920.0),
                 },
                 ProcessReading {
@@ -606,7 +643,7 @@ pub fn headless_fixture() -> LiveData {
             ],
         },
         fan_actuation_status: FanActuationStatus::Ready,
-        captured_at_unix_ms: 1_760_000_000_000,
+        captured_at_unix_ms: captured_at,
     };
 
     let history_samples = vec![51.0, 53.5, 54.0, 55.2, 56.8, 57.1, 58.4]
@@ -620,8 +657,8 @@ pub fn headless_fixture() -> LiveData {
             fan_rpm: 1650.0 + (i as f64) * 40.0,
             sys_power: 11.5 + (i as f64) * 0.4,
             gpu_pct: 48.0 + (i as f64) * 0.6,
-            net_down_kbps: 420.0,
-            net_up_kbps: 85.0,
+            net_down_kbps: Some(420.0),
+            net_up_kbps: Some(85.0),
         })
         .collect();
 
@@ -748,7 +785,7 @@ pub fn headless_fixture() -> LiveData {
         },
         agent_hooks: AgentHookStatus {
             server_running: true,
-            socket_path: "~/.statpulse/hooks.sock".into(),
+            socket_path: "/Users/development/Library/Application Support/com.statpulse.development/agent-hooks.sock".into(),
             claude_hooks_installed: true,
             pending_approvals: vec![AgentApprovalRequest {
                 id: "req-1".into(),
@@ -868,6 +905,8 @@ pub struct StatPulseRuntime {
     pub last_tray_icon_hash: AtomicU64,
     pub last_tray_title: Mutex<Option<String>>,
     pub window_visible: AtomicBool,
+    pub normal_window_size: Mutex<NormalWindowSize>,
+    pub tray_open_frame: Mutex<Option<tray::PopoverFrame>>,
     pub island_expanded: AtomicBool,
     app_slot: Mutex<Option<AppHandle<AppState>>>,
     tray_slot: Mutex<Option<Arc<Mutex<Option<Tray>>>>>,
@@ -967,6 +1006,8 @@ impl StatPulseRuntime {
             last_tray_icon_hash: AtomicU64::new(0),
             last_tray_title: Mutex::new(None),
             window_visible: AtomicBool::new(false),
+            normal_window_size: Mutex::default(),
+            tray_open_frame: Mutex::new(None),
             island_expanded: AtomicBool::new(false),
             app_slot: Mutex::new(None),
             tray_slot: Mutex::new(None),
@@ -982,6 +1023,18 @@ impl StatPulseRuntime {
         self.live.lock().unwrap().clone()
     }
 
+    pub fn popover_size(&self) -> (f32, f32) {
+        let live = self.live.lock().unwrap();
+        self.normal_window_size
+            .lock()
+            .unwrap()
+            .for_layout(live.preferences.layout_density)
+    }
+
+    pub fn layout_density(&self) -> LayoutDensity {
+        self.preferences.lock().unwrap().current().layout_density
+    }
+
     pub fn set_island_expanded(&self, expanded: bool) {
         self.island_expanded.store(expanded, Ordering::SeqCst);
         if !expanded {
@@ -994,6 +1047,14 @@ impl StatPulseRuntime {
         *self.island_slot.lock().unwrap() = Some(handle);
         let data = self.snapshot_live();
         self.sync_island(&data);
+    }
+
+    pub fn collapse_island(&self) {
+        if self.island_expanded.swap(false, Ordering::SeqCst)
+            && let Some(overlay) = self.island_slot.lock().unwrap().as_ref()
+        {
+            overlay.update(|state, _| state.collapse_island());
+        }
     }
 
     pub fn clear_island_alert(&self) {
@@ -1029,6 +1090,9 @@ impl StatPulseRuntime {
             });
             overlay.show();
         } else {
+            if self.island_expanded.swap(false, Ordering::SeqCst) {
+                overlay.update(|state, _| state.collapse_island());
+            }
             overlay.hide();
         }
     }
@@ -1214,7 +1278,16 @@ impl StatPulseRuntime {
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
+        let previous_layout = self.layout_density();
         let next = self.preferences.lock().unwrap().update(change)?;
+        let next_layout = next.layout_density;
+        let layout_changed = previous_layout != next_layout;
+        let show_window = crate::workspace::opens_window(
+            previous_layout,
+            next_layout,
+            self.island_expanded.load(Ordering::Relaxed),
+            self.window_visible.load(Ordering::Relaxed),
+        );
         let _ = self.telemetry_interval_tx.send(next.telemetry_interval_ms);
         self.prometheus.update(
             next.prometheus_exporter_enabled,
@@ -1225,9 +1298,29 @@ impl StatPulseRuntime {
 
         {
             let mut live = self.live.lock().unwrap();
+            self.normal_window_size
+                .lock()
+                .unwrap()
+                .layout_changed(live.preferences.layout_density, next.layout_density);
             live.preferences = next;
         }
+        if layout_changed
+            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
+        {
+            if show_window {
+                self.window_visible.store(true, Ordering::SeqCst);
+                app.open();
+            }
+            if self.window_visible.load(Ordering::Relaxed) {
+                app.update(move |_, tx| tx.resize_window(layout_window_size(next_layout)));
+            }
+        }
+        self.sync_tray_click_policy(previous_layout, next_layout);
         self.push_live_to_ui();
+        drop(_pub_guard);
+        if show_window {
+            self.refresh_now();
+        }
         Ok(())
     }
 
@@ -1246,7 +1339,7 @@ impl StatPulseRuntime {
         Ok(())
     }
 
-    pub fn start_dust_blast(self: &Arc<Self>) -> Result<(), String> {
+    pub fn start_dust_blast(self: &Arc<Self>) {
         let snapshot = self
             .live
             .lock()
@@ -1254,10 +1347,19 @@ impl StatPulseRuntime {
             .telemetry
             .clone()
             .unwrap_or_else(statpulse_core::telemetry_snapshot);
-        let id = self.policy.lock().unwrap().start_dust_blast(&snapshot)?;
+        let result = self.policy.lock().unwrap().start_dust_blast(&snapshot);
+        let id = match result {
+            Ok(id) => id,
+            Err(err) => {
+                self.live.lock().unwrap().status_message = Some(format!("Dust Blast could not start: {err}"));
+                self.push_live_to_ui();
+                return;
+            }
+        };
         {
             let mut live = self.live.lock().unwrap();
             live.dust_blast_secs = 15;
+            live.status_message = Some("Dust Blast started (15 seconds)".into());
         }
         self.push_live_to_ui();
 
@@ -1274,29 +1376,47 @@ impl StatPulseRuntime {
                 }
                 runtime.push_live_to_ui();
             }
-            let _ = runtime.policy.lock().unwrap().finish_dust_blast(id);
+            let result = runtime.policy.lock().unwrap().finish_dust_blast(id);
             {
                 let mut live = runtime.live.lock().unwrap();
                 live.dust_blast_secs = 0;
+                live.status_message = Some(match result {
+                    Ok(()) => "Dust Blast finished".into(),
+                    Err(err) => format!("Could not restore fan control after Dust Blast: {err}"),
+                });
             }
             runtime.push_live_to_ui();
         });
-        Ok(())
     }
 
     pub fn cancel_dust_blast(&self) {
-        let _ = self.policy.lock().unwrap().cancel_dust_blast();
-        self.live.lock().unwrap().dust_blast_secs = 0;
+        let result = self.policy.lock().unwrap().cancel_dust_blast();
+        {
+            let mut live = self.live.lock().unwrap();
+            live.dust_blast_secs = 0;
+            live.status_message = Some(match result {
+                Ok(()) => "Dust Blast stopped".into(),
+                Err(err) => format!("Could not restore fan control after stopping Dust Blast: {err}"),
+            });
+        }
         self.push_live_to_ui();
     }
 
     pub fn set_keep_awake(&self, enabled: bool, duration_secs: Option<u64>) {
-        let status = {
+        let (status, result) = {
             let mut awake = self.awake.lock().unwrap();
-            let _ = awake.set_keep_awake(enabled, duration_secs);
-            awake.status()
+            let result = awake.set_keep_awake(enabled, duration_secs);
+            (awake.status(), result)
         };
-        self.live.lock().unwrap().awake = status;
+        {
+            let mut live = self.live.lock().unwrap();
+            live.awake = status;
+            live.status_message = Some(match result {
+                Ok(()) if enabled => "Keep Awake started".into(),
+                Ok(()) => "Keep Awake stopped".into(),
+                Err(err) => format!("Keep Awake could not start: {err}"),
+            });
+        }
         self.push_live_to_ui();
     }
 
@@ -1543,8 +1663,9 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
-    pub fn terminate_process(&self, pid: u32, name: &str) {
-        let msg = match system_extras::terminate_user_process(pid) {
+    pub fn terminate_process(&self, target: system_extras::ProcessTarget, name: &str) {
+        let pid = target.pid();
+        let msg = match target.terminate() {
             Ok(()) => format!("Sent SIGTERM to {name} (PID {pid})"),
             Err(e) => format!("Terminate failed: {e}"),
         };
@@ -1734,7 +1855,9 @@ impl StatPulseRuntime {
                 let reloaded_prefs = ApplicationPreferencesModule::load(pf.clone(), login)?;
                 let reloaded_policy = ThermalPolicyState::load(pf, ProductionFanActuation);
                 let next_prefs = reloaded_prefs.current();
+                let next_layout = next_prefs.layout_density;
                 let next_policy = reloaded_policy.current();
+                let previous_layout = self.layout_density();
                 *self.preferences.lock().unwrap() = reloaded_prefs;
                 *self.policy.lock().unwrap() = reloaded_policy;
                 let _ = self
@@ -1749,6 +1872,8 @@ impl StatPulseRuntime {
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
                 live.policy_settings = next_policy;
+                drop(live);
+                self.sync_tray_click_policy(previous_layout, next_layout);
                 Ok(format!("Imported profile from {}", path.display()))
             }) {
             Ok(ok_msg) => ok_msg,
@@ -2074,8 +2199,45 @@ impl StatPulseRuntime {
         power_management::restore_system_auto();
     }
 
+    fn sync_tray_click_policy(&self, previous: LayoutDensity, next: LayoutDensity) {
+        if tray::menu_on_primary_click(previous) == tray::menu_on_primary_click(next) {
+            return;
+        }
+        // Rune configures the native click policy on creation, which requires the UI thread.
+        if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            let tray_app = app.clone();
+            app.update(move |state, _| {
+                if let Some(runtime) = &state.runtime {
+                    runtime.rebuild_tray(tray_app);
+                }
+            });
+        }
+    }
+
+    fn rebuild_tray(self: &Arc<Self>, app: AppHandle<AppState>) {
+        let Some(slot) = self.tray_slot.lock().unwrap().clone() else {
+            return;
+        };
+        let tray = match tray::build_tray(self, app, &slot) {
+            Ok(tray) => tray,
+            Err(error) => {
+                eprintln!("statpulse-rune: could not update tray click behavior: {error}");
+                return;
+            }
+        };
+        let previous = {
+            let mut guard = slot.lock().unwrap();
+            self.last_tray_icon_hash.store(0, Ordering::SeqCst);
+            *self.last_tray_title.lock().unwrap() = None;
+            guard.replace(tray)
+        };
+        drop(previous);
+        self.push_live_to_ui();
+    }
+
     pub fn push_live_to_ui(&self) {
-        let data = self.snapshot_live();
+        let mut data = self.snapshot_live();
+        data.preferences.layout_density = self.layout_density();
         if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref() {
             if let Ok(guard) = tray_arc.lock() {
                 if let Some(tray_handle) = guard.as_ref() {
@@ -2098,6 +2260,44 @@ impl StatPulseRuntime {
                 state.window_visible = visible;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_layout_change_displaces_last_visible_size() {
+        let mut size = NormalWindowSize::default();
+        size.remember((600.0, 710.0));
+
+        size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::DynamicIsland);
+        assert_eq!(size.for_layout(LayoutDensity::DynamicIsland), (600.0, 710.0));
+
+        size.layout_changed(LayoutDensity::DynamicIsland, LayoutDensity::Compact);
+        assert_eq!(
+            size.for_layout(LayoutDensity::Compact),
+            layout_window_size(LayoutDensity::Compact)
+        );
+    }
+
+    #[test]
+    fn history_does_not_repeat_cached_rates_after_a_failed_network_read() {
+        let data = headless_fixture();
+        let snapshot = data.telemetry.unwrap();
+        let mut extras = data.extras.unwrap();
+        let good = build_history_sample(&snapshot, Some(&extras));
+        assert!(good.net_down_kbps.unwrap() > 0.0 && good.net_up_kbps.unwrap() > 0.0);
+
+        extras.network.counter_sample = Some(Err(()));
+        let failed = build_history_sample(&snapshot, Some(&extras));
+        assert_eq!((failed.net_down_kbps, failed.net_up_kbps), (None, None));
+        assert_eq!(failed.mem_pct, good.mem_pct);
+
+        extras.network.counter_sample = None;
+        let waiting = build_history_sample(&snapshot, Some(&extras));
+        assert_eq!((waiting.net_down_kbps, waiting.net_up_kbps), (None, None));
     }
 }
 
@@ -2144,13 +2344,14 @@ fn build_history_sample(
         })
         .unwrap_or(0.0);
     let (net_down_kbps, net_up_kbps) = extras
+        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
         .map(|e| {
             (
-                e.network.rx_bytes_per_sec / 1024.0,
-                e.network.tx_bytes_per_sec / 1024.0,
+                Some(e.network.rx_bytes_per_sec / 1024.0),
+                Some(e.network.tx_bytes_per_sec / 1024.0),
             )
         })
-        .unwrap_or((0.0, 0.0));
+        .unwrap_or((None, None));
     HistorySample {
         ts_ms: snap.captured_at_unix_ms,
         temp,

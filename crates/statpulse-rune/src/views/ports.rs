@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{DETAIL_SIZE, action_chip, card, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
 use statpulse_core::ports::ListeningPort;
@@ -96,7 +96,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(
             TextInput::new(&s.ports_search)
                 .label("Search ports")
-                .placeholder("Search port, process, project, or container...")
+                .placeholder("Port, process, project, container")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.ports_search)
                 .build(kit),
@@ -105,6 +105,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("ports-filters-row")
                 .w_full()
+                .flex_wrap()
+                .gap(4.0)
                 .justify_between()
                 .center_y()
                 .child(
@@ -160,8 +162,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut list_card = card("ports-list-card", palette);
     if filtered.is_empty() {
         list_card = list_card.child(
-            text("No listening ports match the current filter")
+            text(if data.ports.is_empty() {
+                "No listening ports reported. Choose Refresh to check again."
+            } else {
+                "No ports match. Clear the search or choose All to see every listening port."
+            })
                 .key("ports-empty-txt")
+                .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_tertiary),
         );
@@ -170,6 +177,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let probe = data.port_probes.iter().find(|pr| pr.port == p.port);
             let mut badges = row()
                 .key(format!("port-badges-{}", p.port))
+                .shrink()
+                .flex_wrap()
                 .gap(4.0)
                 .center_y()
                 .child(
@@ -269,6 +278,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         row()
                             .key(format!("port-top-{}-{}", p.port, p.pid))
                             .w_full()
+                            .flex_wrap()
+                            .gap(4.0)
                             .justify_between()
                             .center_y()
                             .child(badges)
@@ -277,16 +288,16 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .child(
                         text(meta_parts.join(" · "))
                             .key(format!("port-meta-{}-{}", p.port, p.pid))
-                            .font(text_style(9.5, 400.0, palette))
+                            .w_full()
+                            .wrap()
+                            .font(text_style(DETAIL_SIZE, 400.0, palette))
                             .color(palette.text_secondary),
                     ),
             );
         }
     }
 
-    col().key("ports-root")
-        .w_full()
-        .gap(10.0)
+    page("ports-root")
         .child(controls_card)
         .child(list_card)
 }

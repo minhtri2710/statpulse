@@ -1,13 +1,14 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
+use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, Progress};
 use statpulse_core::application_preferences::contract::ApplicationPreferenceChange;
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
-    let mut root = col().key("devices-root").w_full().gap(10.0);
+    let mut root = page("devices-root");
 
     // 1. Battery Health & Power Adapter
     let mut charge_limit = data.preferences.charge_limit;
@@ -17,12 +18,13 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         next
     };
 
-    let mut power_card = card("dev-power-card", palette).child(section_head(
-        "dev-power-head",
-        "Battery Health & Power",
-        Some(
+    let mut power_card = card("dev-power-card", palette)
+        .child(section_head("dev-power-head", "Battery Health & Power", None, palette))
+        .child(
             row()
                 .key("dev-power-acts")
+                .w_full()
+                .flex_wrap()
                 .gap(4.0)
                 .child(
                     el().key("dev-pm-badge").child(
@@ -55,15 +57,15 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     palette,
                     |s| s.refresh_devices(),
                 )),
-        ),
-        palette,
-    ));
+        );
 
+    if let Some(status) = Status::telemetry(data, |s| &s.battery, "No battery detected. Desktop Macs may not have one.") {
+        power_card = power_card.child(status.render("dev-battery-status", palette));
+    }
     if let Some(dev) = &data.devices {
         let bh = &dev.battery_health;
-        let health_pct = bh.health_percent.unwrap_or(100);
-        power_card = power_card
-            .child(
+        if let Some(health_pct) = bh.health_percent {
+            power_card = power_card.child(
                 el().key("dev-health-prog").w_full().child(
                     Progress::new(Some((f32::from(health_pct) / 100.0).clamp(0.0, 1.0)))
                         .label("Battery Health")
@@ -71,7 +73,14 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         .value_text(format!("{health_pct}%"))
                         .build(kit),
                 ),
-            )
+            );
+        } else if data.battery().is_some() {
+            power_card = power_card.child(kv_row(
+                "dev-health-unknown", "Battery Health", "Not reported",
+                palette.text_secondary, palette,
+            ));
+        }
+        power_card = power_card
             .child(kv_row(
                 "dev-cap-mah",
                 "Capacity (Nominal / Design)",
@@ -122,7 +131,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .unwrap_or_else(|| "—".into()),
             )
         } else {
-            "On Battery Power".into()
+                if data.battery().is_some() { "On Battery Power" } else { "Not reported" }.into()
         };
         power_card = power_card.child(kv_row(
             "dev-charger",
@@ -154,6 +163,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         row()
             .key("dev-charge-steppers")
             .w_full()
+            .gap(4.0)
             .justify_between()
             .center_y()
             .child(
@@ -164,6 +174,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     data.preferences.charge_limit.heat_protection_celsius
                 ))
                 .key("dev-charge-info")
+                .shrink()
+                .min_w(0.0)
+                .wrap()
                 .font(text_style(10.0, 500.0, palette))
                 .color(palette.text_secondary),
             )

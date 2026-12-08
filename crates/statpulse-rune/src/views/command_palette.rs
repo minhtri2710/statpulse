@@ -2,11 +2,12 @@ use crate::navigation::AppTab;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
-use rune::{El, Shadow, TextEdit, col, row, text};
+use crate::views::{DETAIL_SIZE, LABEL_SIZE, action_chip, card, section_head, text_style};
+use crate::workspace;
+use rune::{El, Key, Shadow, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 use rune_motion::motion;
-use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, PopoverLook};
+use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, LayoutDensity, PopoverLook};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub enum PaletteAction {
     PurgeRam,
     CleanOrphans,
     Look(PopoverLook),
+    Workspace(LayoutDensity),
     Refresh,
     CheckUpdate,
     ToggleHealthReport,
@@ -71,6 +73,14 @@ pub fn all_commands() -> Vec<PaletteCommand> {
         PaletteCommand { id: "act-refresh", category: "App", label: "Refresh Telemetry Snapshot", action: PaletteAction::Refresh },
         PaletteCommand { id: "act-update", category: "App", label: "Check for StatPulse Updates", action: PaletteAction::CheckUpdate },
     ]
+    .into_iter()
+    .chain(workspace::MODES.iter().map(|mode| PaletteCommand {
+        id: mode.id,
+        category: workspace::TITLE,
+        label: mode.label,
+        action: PaletteAction::Workspace(mode.density),
+    }))
+    .collect()
 }
 
 pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
@@ -85,11 +95,41 @@ pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
         .collect()
 }
 
-pub fn visible_matches(query: &str) -> Vec<PaletteCommand> {
+fn visible_matches(query: &str) -> Vec<PaletteCommand> {
     filter_commands(query).into_iter().take(8).collect()
 }
 
-pub fn run_action(s: &mut AppState, action: PaletteAction) {
+pub fn close(s: &mut AppState) {
+    s.cmd_palette_open = false;
+    s.cmd_selected_idx = 0;
+}
+
+fn on_key(s: &mut AppState, key: &Key) -> bool {
+    let matches = visible_matches(&s.cmd_query.text);
+    match key {
+        Key::Down if !matches.is_empty() => {
+            s.cmd_selected_idx = (s.cmd_selected_idx + 1) % matches.len();
+        }
+        Key::Up if !matches.is_empty() => {
+            s.cmd_selected_idx = if s.cmd_selected_idx == 0 {
+                matches.len() - 1
+            } else {
+                s.cmd_selected_idx - 1
+            };
+        }
+        Key::Enter => {
+            let idx = s.cmd_selected_idx.min(matches.len().saturating_sub(1));
+            if let Some(cmd) = matches.into_iter().nth(idx) {
+                run_action(s, cmd.action);
+            }
+        }
+        Key::Down | Key::Up => {}
+        _ => return false,
+    }
+    true
+}
+
+fn run_action(s: &mut AppState, action: PaletteAction) {
     match action {
         PaletteAction::Tab(tab) => s.active_tab = tab,
         PaletteAction::Thermal(mode) => s.select_thermal_mode(mode),
@@ -102,6 +142,7 @@ pub fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::Look(value) => {
             s.apply_preference(ApplicationPreferenceChange::SetPopoverLook { value });
         }
+        PaletteAction::Workspace(value) => s.select_workspace_mode(value),
         PaletteAction::Refresh => s.trigger_refresh(),
         PaletteAction::CheckUpdate => s.check_for_update(),
         PaletteAction::ToggleHealthReport => {
@@ -113,8 +154,7 @@ pub fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::StopFocus => s.stop_focus_timer(),
         PaletteAction::ExportProfile => s.export_profile_json(),
     }
-    s.cmd_palette_open = false;
-    s.cmd_selected_idx = 0;
+    close(s);
     s.cmd_query = TextEdit::default();
 }
 
@@ -141,24 +181,26 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
             inset: false,
         })
         .on_press(|_: &mut AppState| {})
+        .modal(true, close)
+        .on_key_preview(|s: &mut AppState, ev, _| on_key(s, &ev.key))
         .child(section_head(
             "cmd-palette-head",
             format!("Command Palette ({total_hits})"),
-            Some(action_chip("cmd-close", "Esc", false, None, palette, |s| {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
-            })),
+            Some(
+                action_chip("cmd-close", "Esc", false, None, palette, close)
+                    .label("Close Command Palette")
+                    .focusable(false),
+            ),
             palette,
         ))
         .child(
             TextInput::new(&s.cmd_query)
+                .autofocus()
                 .label("Command palette query")
                 .placeholder("Jump to tab, preset, look, or action...")
                 .width(None)
-                .on_edit(|s: &mut AppState| {
-                    s.cmd_selected_idx = 0;
-                    &mut s.cmd_query
-                })
+                .on_edit(|s: &mut AppState| &mut s.cmd_query)
+                .on_change(|s: &mut AppState, _| s.cmd_selected_idx = 0)
                 .build(kit),
         );
 
@@ -203,7 +245,11 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .child(
                         text(cmd.label)
                             .key(format!("cmd-item-{}-lbl", cmd.id))
-                            .font(text_style(10.5, if selected { 600.0 } else { 500.0 }, palette))
+                            .font(text_style(
+                                DETAIL_SIZE,
+                                if selected { 600.0 } else { 500.0 },
+                                palette,
+                            ))
                             .color(palette.text),
                     )
                     .child(
@@ -214,13 +260,13 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             .child(
                                 text(cmd.category)
                                     .key(format!("cmd-item-{}-cat", cmd.id))
-                                    .font(text_style(9.0, 600.0, palette))
+                                    .font(text_style(LABEL_SIZE, 600.0, palette))
                                     .color(palette.accent),
                             )
                             .child(
                                 text(if selected { "↵" } else { "" })
                                     .key(format!("cmd-item-{}-ret", cmd.id))
-                                    .font(text_style(9.5, 700.0, palette))
+                                    .font(text_style(LABEL_SIZE, 700.0, palette))
                                     .color(palette.text_secondary),
                             ),
                     ),
@@ -234,6 +280,10 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::headless_fixture;
+    use crate::shell;
+    use rune::{App, AppSpec, Env, KeyEvent, Mods};
+    use statpulse_core::application_preferences::contract::LayoutDensity;
 
     #[test]
     fn filters_commands_by_query_and_category() {
@@ -244,5 +294,77 @@ mod tests {
         assert!(port_hits.iter().any(|c| c.id == "tab-ports"));
         assert!(filter_commands("nonexistent_xyz").is_empty());
         assert!(visible_matches("").len() <= 8);
+    }
+
+    #[test]
+    fn keyboard_open_focuses_search_and_enter_runs_the_match() {
+        for island_expanded in [false, true] {
+            let size = (460.0, 720.0);
+            let app = App::new(AppSpec {
+                on_key: Some(shell::on_key),
+                ..AppSpec::new(
+                    "StatPulse",
+                    size,
+                    || AppState::new(None, headless_fixture(), true),
+                    shell::view,
+                )
+            })
+            .init(move || {
+                let mut state = AppState::new(None, headless_fixture(), true);
+                state.island_expanded = island_expanded;
+                if island_expanded {
+                    state.live.preferences.layout_density = LayoutDensity::DynamicIsland;
+                }
+                state
+            });
+            let mut rt = app.headless_runtime(size, Env::default());
+            rt.frame(0.0);
+
+            let press = |rt: &mut rune::Runtime<AppState>, key, mods| {
+                rt.key(KeyEvent { key, mods });
+                rt.frame(1.0 / 60.0);
+            };
+            let cmd = Mods {
+                cmd: true,
+                ..Mods::default()
+            };
+            let plain = Mods::default();
+            press(&mut rt, Key::Command('k'), cmd);
+            assert!(rt.state.cmd_palette_open);
+
+            press(&mut rt, Key::Down, plain);
+            assert_eq!(rt.state.cmd_selected_idx, 1);
+            press(&mut rt, Key::Enter, plain);
+            assert_eq!(rt.state.active_tab, AppTab::Fans);
+            assert!(!rt.state.cmd_palette_open);
+
+            press(&mut rt, Key::Command('k'), cmd);
+            press(&mut rt, Key::Down, plain);
+            press(&mut rt, Key::Text("volume".into()), plain);
+            assert_eq!(rt.state.cmd_query.text, "volume");
+            assert_eq!(rt.state.cmd_selected_idx, 0);
+
+            press(&mut rt, Key::Enter, plain);
+            assert_eq!(rt.state.active_tab, AppTab::Volume);
+            assert!(!rt.state.cmd_palette_open);
+        }
+    }
+
+    #[test]
+    fn palette_uses_the_shared_workspace_options_and_can_leave_island() {
+        let modes = filter_commands(workspace::TITLE);
+        assert_eq!(modes.len(), workspace::MODES.len());
+        let mut state = AppState::new(None, headless_fixture(), true);
+        for (cmd, mode) in modes.into_iter().zip(workspace::MODES) {
+            assert_eq!(cmd.label, mode.label);
+            state.live.preferences.layout_density = LayoutDensity::DynamicIsland;
+            state.island_expanded = true;
+            state.window_visible = false;
+            run_action(&mut state, cmd.action);
+            assert_eq!(state.live.preferences.layout_density, mode.density);
+            if mode.density != LayoutDensity::DynamicIsland {
+                assert!(!state.island_expanded && state.window_visible);
+            }
+        }
     }
 }

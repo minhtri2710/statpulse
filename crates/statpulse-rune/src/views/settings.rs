@@ -1,11 +1,13 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
-use rune::{El, TextEdit, col, el, row, text};
+use crate::views::{SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
+use crate::workspace;
+use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, GlobalShortcutPreset, SUPPORTED_TELEMETRY_INTERVALS_MS,
+    ApplicationPreferenceChange, DynamicIslandDisplayMode, GlobalShortcutPreset, LayoutDensity,
+    SUPPORTED_TELEMETRY_INTERVALS_MS,
 };
 
 fn switch_row(
@@ -21,9 +23,12 @@ fn switch_row(
         .w_full()
         .justify_between()
         .center_y()
+        .gap(SPACE_MD)
         .child(
             text(label)
                 .key(format!("{key}-lbl"))
+                .shrink()
+                .wrap()
                 .font(text_style(10.0, 500.0, palette))
                 .color(palette.text_secondary),
         )
@@ -43,6 +48,51 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let prefs = &data.preferences;
     let launch_at_login = prefs.launch_at_login;
     let mic_shortcut = prefs.mic_mute_shortcut;
+
+    let mut modes = row().key("workspace-mode-options").w_full().flex_wrap().gap(4.0);
+    for mode in workspace::MODES {
+        let selected = prefs.layout_density == mode.density;
+        modes = modes.child(
+            action_chip(mode.id, mode.label, selected, None, palette, move |s| {
+                s.select_workspace_mode(mode.density);
+            })
+            .a11y_selected(selected),
+        );
+    }
+    let mut workspace_card = card("set-workspace-card", palette)
+        .child(section_head(
+            "set-workspace-head",
+            workspace::TITLE,
+            None,
+            palette,
+        ))
+        .child(modes);
+    if prefs.layout_density == LayoutDensity::DynamicIsland {
+        let mut displays = row().key("workspace-display-options").w_full().flex_wrap().gap(4.0);
+        for (key, label, value) in [
+            ("isl-pri", "Primary", DynamicIslandDisplayMode::Primary),
+            ("isl-cur", "Follow Cursor", DynamicIslandDisplayMode::FollowCursor),
+            ("isl-all", "All Displays", DynamicIslandDisplayMode::AllDisplays),
+        ] {
+            displays = displays.child(action_chip(
+                key,
+                label,
+                prefs.dynamic_island_display == value,
+                None,
+                palette,
+                move |s| {
+                    s.apply_preference(ApplicationPreferenceChange::SetDynamicIslandDisplay { value });
+                },
+            ));
+        }
+        workspace_card = workspace_card
+            .child(
+                text("Dynamic Island Display")
+                    .font(text_style(11.0, 500.0, palette))
+                    .color(palette.text_secondary),
+            )
+            .child(displays);
+    }
 
     // 1. General & Shortcuts
     let mut cadence_btns = row().key("set-cadence-btns").gap(4.0);
@@ -176,38 +226,36 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         None,
         palette,
     ));
-    for (row_idx, chunk) in tab_toggles.chunks(5).enumerate() {
-        let mut r = row().key(format!("set-tabs-r-{row_idx}")).w_full().gap(4.0);
-        for &(label, on, key_id) in chunk {
-            let mut next = ef;
-            match key_id {
-                "fans" => next.fans = !next.fans,
-                "system" => next.system = !next.system,
-                "apps" => next.apps = !next.apps,
-                "network" => next.network = !next.network,
-                "devices" => next.devices = !next.devices,
-                "volume" => next.volume = !next.volume,
-                "ports" => next.ports = !next.ports,
-                "agents" => next.agents = !next.agents,
-                "awake" => next.awake = !next.awake,
-                "design" => next.design = !next.design,
-                _ => {}
-            }
-            r = r.child(action_chip(
-                format!("set-tab-{key_id}"),
-                label,
-                on,
-                Some(palette.accent),
-                palette,
-                move |s| {
-                    s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures {
-                        value: next,
-                    });
-                },
-            ));
+    let mut tab_options = row().key("set-tab-options").w_full().flex_wrap().gap(4.0);
+    for (label, on, key_id) in tab_toggles {
+        let mut next = ef;
+        match key_id {
+            "fans" => next.fans = !next.fans,
+            "system" => next.system = !next.system,
+            "apps" => next.apps = !next.apps,
+            "network" => next.network = !next.network,
+            "devices" => next.devices = !next.devices,
+            "volume" => next.volume = !next.volume,
+            "ports" => next.ports = !next.ports,
+            "agents" => next.agents = !next.agents,
+            "awake" => next.awake = !next.awake,
+            "design" => next.design = !next.design,
+            _ => {}
         }
-        tabs_card = tabs_card.child(r);
+        tab_options = tab_options.child(action_chip(
+            format!("set-tab-{key_id}"),
+            label,
+            on,
+            Some(palette.accent),
+            palette,
+            move |s| {
+                s.apply_preference(ApplicationPreferenceChange::SetEnabledFeatures {
+                    value: next,
+                });
+            },
+        ));
     }
+    tabs_card = tabs_card.child(tab_options);
 
     // 3. Charge Limit Policy
     let cl = prefs.charge_limit;
@@ -361,6 +409,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("set-al-thresh-row")
                 .w_full()
+                .flex_wrap()
+                .gap(4.0)
                 .justify_between()
                 .center_y()
                 .child(
@@ -562,6 +612,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             row()
                 .key("set-about-profiles")
                 .w_full()
+                .flex_wrap()
                 .gap(6.0)
                 .child(action_chip(
                     "set-prof-export",
@@ -581,10 +632,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 )),
         );
 
-    col()
-        .key("settings-root")
-        .w_full()
-        .gap(10.0)
+    page("settings-root")
+        .child(workspace_card)
         .child(general_card)
         .child(tabs_card)
         .child(charge_card)

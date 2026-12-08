@@ -542,8 +542,64 @@ fn verify_user_owned_target_pid(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTarget {
+    pid: u32,
+    start: (u64, u64),
+}
+
+impl ProcessTarget {
+    pub fn capture(pid: u32) -> Result<Self, String> {
+        Self::read(pid).ok_or_else(|| format!("Could not verify the identity of process {pid}."))
+    }
+
+    pub fn pid(self) -> u32 {
+        self.pid
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read(pid: u32) -> Option<Self> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid.try_into().ok()?,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        (got == size && info.pbi_pid == pid && info.pbi_start_tvsec != 0).then_some(Self {
+            pid,
+            start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read(_pid: u32) -> Option<Self> {
+        None
+    }
+
+    pub fn terminate(self) -> Result<(), String> {
+        let result = verify_user_owned_target_pid(self.pid);
+        if Self::read(self.pid) != Some(self) {
+            return Err(format!(
+                "Process {} changed or exited. Refresh before trying again.",
+                self.pid
+            ));
+        }
+        result?;
+        send_termination_signal(self.pid)
+    }
+}
+
 pub fn terminate_user_process(pid: u32) -> Result<(), String> {
     verify_user_owned_target_pid(pid)?;
+    send_termination_signal(pid)
+}
+
+fn send_termination_signal(pid: u32) -> Result<(), String> {
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     if rc != 0 {
         return Err(format!(
@@ -2549,6 +2605,21 @@ pub(super) fn collect_ai_token_usage() -> AiTokenUsageSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_target_refuses_a_reused_pid() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let outcome = ProcessTarget::capture(child.id()).map(|mut target| {
+            target.start.1 ^= 1;
+            (target.terminate(), child.try_wait())
+        });
+        let _ = child.kill();
+        child.wait().unwrap();
+        let (result, observed_exit) = outcome.unwrap();
+        assert!(result.unwrap_err().contains("changed or exited"));
+        assert!(observed_exit.unwrap().is_none());
+    }
     use crate::ports::ListeningPort;
 
     #[test]

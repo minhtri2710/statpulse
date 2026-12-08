@@ -1,7 +1,8 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{action_chip, card, page, section_head, text_style};
 use rune::{
     Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text,
 };
@@ -151,6 +152,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let win = data.history_window.as_str();
     let window_pills = row()
         .key("fans-win-pills")
+        .w_full()
+        .flex_wrap()
         .gap(4.0)
         .child(action_chip("win-2m", "2m", win == "2m", None, palette, |s| {
             s.set_history_window("2m")
@@ -204,41 +207,36 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(section_head(
             "fans-chart-head",
             "Thermal History",
-            Some(window_pills),
+            None,
             palette,
         ))
+        .child(window_pills)
         .child(chart_el);
 
     // 3. Per-fan speed controls
     let mut fans_card = card("fans-controls-card", palette).child(section_head(
         "fans-controls-head",
         format!("Fans ({})", fans.len()),
-        Some(match data.fan_actuation_status {
-            FanActuationStatus::Ready => el().key("fans-daemon-ok").child(
+        matches!(data.fan_actuation_status, FanActuationStatus::Ready).then(|| {
+            el().key("fans-daemon-ok").child(
                 Badge::new("Actuation Ready")
                     .variant(BadgeVariant::Success)
                     .build(kit),
-            ),
-            _ => action_chip(
-                "fans-install-helper",
-                "Install Helper",
-                false,
-                Some(palette.warn),
-                palette,
-                |s| s.install_fan_actuation_helper(),
-            ),
+            )
         }),
         palette,
     ));
 
-    if fans.is_empty() {
-        fans_card = fans_card.child(
-            text("No controllable SMC fans reported.")
-                .key("fans-none")
-                .font(text_style(10.5, 400.0, palette))
-                .color(palette.text_secondary),
-        );
-    } else {
+    if !fans.is_empty() && !matches!(data.fan_actuation_status, FanActuationStatus::Ready) {
+        fans_card = fans_card.child(Status::HelperNeeded.render("fans-helper-status", palette));
+    }
+    let no_fans = "No fans detected. This Mac may be fanless.";
+    if let Some(status) = Status::telemetry(data, |s| &s.fans, no_fans)
+        .or_else(|| fans.is_empty().then_some(Status::Absent(no_fans)))
+    {
+        fans_card = fans_card.child(status.render("fans-reading-status", palette));
+    }
+    if !fans.is_empty() {
         for fan in fans {
             let min_rpm = fan.min_speed_rpm.unwrap_or(1000) as f32;
             let max_rpm = fan.max_speed_rpm.unwrap_or(6000).max(min_rpm as i32 + 100) as f32;
@@ -729,10 +727,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         );
     }
 
-    col()
-        .key("fans-view")
-        .w_full()
-        .gap(8.0)
+    page("fans-view")
         .child(policy_card)
         .child(chart_card)
         .child(fans_card)

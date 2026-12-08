@@ -8,16 +8,21 @@ use crate::theme::{LookPalette, ThermalLoad, hex, palette_for, rgba};
 use crate::views;
 use crate::views::apps::AppsSort;
 use crate::views::ports::PortsFilter;
+use crate::views::{
+    CONTROL_HEIGHT, CONTROL_LABEL_SIZE, CONTROL_RADIUS, DETAIL_SIZE, LABEL_SIZE, SPACE_MD,
+    SPACE_SM, TITLE_SIZE, WORKSPACE_INSET,
+};
 use rune::{
     Color, Current, Cx, El, Family, HelpKey, Icon, Key, KeyEvent, OverlayHandle, ScrollSpec,
     Shadow, SystemMaterial, TextEdit, TextStyle, Transition, Tx, col, el, row, text,
 };
 use rune_kit::{Badge, BadgeVariant, Kit};
 use rune_motion::motion;
+use statpulse_core::system_extras::ProcessTarget;
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, QuickSwitchId,
+    ApplicationPreferenceChange, LayoutDensity, QuickSwitchId,
 };
-use statpulse_core::hardware_telemetry::contract::FanActuationStatus;
+use statpulse_core::hardware_telemetry::contract::Availability;
 use statpulse_core::thermal_policy::contract::{
     ThermalPolicyMode, ThermalRule, ThermalTarget,
 };
@@ -26,13 +31,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub struct AppState {
+    pending_action: Option<PendingAction>,
     pub runtime: Option<Arc<StatPulseRuntime>>,
     pub live: LiveData,
     pub active_tab: AppTab,
     pub cmd_palette_open: bool,
     pub window_visible: bool,
     pub headless: bool,
-    pub frame_remembered: bool,
     pub chart_hover: Option<usize>,
     pub fan_targets: HashMap<usize, i32>,
     pub rule_editor_open: bool,
@@ -62,16 +67,26 @@ pub struct AppState {
     pub audio_in_vol: Option<u8>,
 }
 
+enum PendingAction {
+    StopProcess {
+        pid: u32,
+        name: String,
+        target: Option<ProcessTarget>,
+    },
+    CleanOrphans,
+    DustBlast,
+}
+
 impl AppState {
     pub fn new(runtime: Option<Arc<StatPulseRuntime>>, live: LiveData, headless: bool) -> Self {
         Self {
+            pending_action: None,
             runtime,
             live,
             active_tab: AppTab::Home,
             cmd_palette_open: false,
             window_visible: headless,
             headless,
-            frame_remembered: false,
             chart_hover: None,
             fan_targets: HashMap::new(),
             rule_editor_open: false,
@@ -151,9 +166,7 @@ impl AppState {
     }
 
     pub fn start_dust_blast(&mut self) {
-        self.spawn_rt(|rt| {
-            let _ = rt.start_dust_blast();
-        });
+        self.pending_action = Some(PendingAction::DustBlast);
     }
 
     pub fn cancel_dust_blast(&mut self) {
@@ -264,12 +277,37 @@ impl AppState {
     }
 
     pub fn cleanup_orphaned_dev_servers(&mut self) {
-        self.run_maintenance("maint_cleanup_orphans");
+        self.pending_action = Some(PendingAction::CleanOrphans);
     }
 
     pub fn terminate_process(&mut self, pid: u32, name: impl Into<String>) {
-        let name = name.into();
-        self.spawn_rt(move |rt| rt.terminate_process(pid, &name));
+        let target = if self.runtime.is_some() {
+            match ProcessTarget::capture(pid) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    self.live.status_message = Some(format!("{err} Refresh before trying again."));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.pending_action = Some(PendingAction::StopProcess {
+            pid,
+            name: name.into(),
+            target,
+        });
+    }
+
+    fn confirm_pending_action(&mut self) {
+        match self.pending_action.take() {
+            Some(PendingAction::StopProcess { name, target: Some(target), .. }) => {
+                self.spawn_rt(move |rt| rt.terminate_process(target, &name));
+            }
+            Some(PendingAction::CleanOrphans) => self.run_maintenance("maint_cleanup_orphans"),
+            Some(PendingAction::DustBlast) => self.spawn_rt(|rt| rt.start_dust_blast()),
+            Some(PendingAction::StopProcess { target: None, .. }) | None => {}
+        }
     }
 
     pub fn set_process_paused(&mut self, pid: u32, paused: bool) {
@@ -304,6 +342,14 @@ impl AppState {
 
     pub fn probe_localhost_ports(&mut self) {
         self.spawn_rt(|rt| rt.probe_localhost_ports());
+    }
+
+    pub fn select_workspace_mode(&mut self, value: LayoutDensity) {
+        if self.headless && value != LayoutDensity::DynamicIsland {
+            self.collapse_island();
+            self.window_visible = true;
+        }
+        self.apply_preference(ApplicationPreferenceChange::SetLayoutDensity { value });
     }
 
     pub fn apply_preference(&mut self, change: ApplicationPreferenceChange) {
@@ -499,6 +545,12 @@ fn tab_icon(tab: AppTab) -> &'static Icon {
     }
 }
 
+const NAV_RAIL_WIDTH: f32 = 64.0;
+const NAV_ROW_HEIGHT: f32 = 40.0;
+const NAV_ICON_SIZE: f32 = 16.0;
+const HEADER_HEIGHT: f32 = 40.0;
+const HEADER_ICON_SIZE: f32 = 14.0;
+
 fn header_icon_button(
     key: &'static str,
     icon_ref: &'static Icon,
@@ -507,14 +559,16 @@ fn header_icon_button(
     palette: &LookPalette,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let radius = if palette.pill_buttons { 999.0 } else { 7.0 };
+    let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
     row()
         .key(key)
         .role("button")
         .label(a11y_label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, palette.text)
         .help(a11y_label)
         .help_keys(help_keys)
-        .size(24.0, 24.0)
+        .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
         .center()
         .radius(radius)
         .fill(palette.surface)
@@ -524,7 +578,7 @@ fn header_icon_button(
         .cursor(rune::Cursor::Pointer)
         .on_press_tx(on_press)
         .child(
-            rune::icon(icon_ref, 12.5)
+            rune::icon(icon_ref, HEADER_ICON_SIZE)
                 .key(format!("{key}-ico"))
                 .color(palette.text_tertiary),
         )
@@ -546,7 +600,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         ThermalLoad::Hot => palette.bad,
     };
 
-    // Left vertical navigation rail (56pt)
+    // Left vertical navigation rail
     let brand_badge = row()
         .key("rail-brand")
         .size(28.0, 28.0)
@@ -584,14 +638,14 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     for (idx, tab) in tabs.into_iter().enumerate() {
         let is_active = tab == active_tab;
         let badge_count = get_tab_badge(tab, counts);
-        let radius = if palette.pill_buttons { 999.0 } else { 8.0 };
+        let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
 
         let mut icon_wrap = row()
             .key(format!("rail-{}-ico-wrap", tab.id()))
             .gap(2.0)
             .center()
             .child(
-                rune::icon(tab_icon(tab), 13.5)
+                rune::icon(tab_icon(tab), NAV_ICON_SIZE)
                     .key(format!("rail-{}-ico", tab.id()))
                     .color(if is_active {
                         palette.accent
@@ -604,7 +658,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             icon_wrap = icon_wrap.child(
                 text(n.to_string())
                     .key(format!("rail-{}-badge", tab.id()))
-                    .font(text_style(8.0, 700.0, &palette).features("'tnum' 1"))
+                    .font(text_style(LABEL_SIZE, 700.0, &palette).features("'tnum' 1"))
                     .color(if is_active {
                         palette.accent
                     } else {
@@ -632,11 +686,12 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .key(format!("tab-{}", tab.id()))
             .role("tab")
             .label(tab.title())
+            .focusable(true)
+            .focus_ring(2.0, 1.0, palette.text)
             .help(tab.title())
-            .w(48.0)
-            .py(4.5)
+            .size(NAV_RAIL_WIDTH - 2.0 * SPACE_SM, NAV_ROW_HEIGHT)
             .gap(2.0)
-            .items_center()
+            .center()
             .radius(radius)
             .fill(if is_active {
                 palette.accent.alpha(0.14)
@@ -661,7 +716,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .child(
                 text(tab.label())
                     .key(format!("tab-{}-lbl", tab.id()))
-                    .font(text_style(8.5, if is_active { 600.0 } else { 500.0 }, &palette))
+                    .font(text_style(LABEL_SIZE, if is_active { 600.0 } else { 500.0 }, &palette))
                     .color(if is_active {
                         palette.accent
                     } else {
@@ -684,11 +739,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
 
     let mut rail = col()
         .key("shell-rail")
-        .w(56.0)
+        .w(NAV_RAIL_WIDTH)
         .h_full()
-        .py(8.0)
-        .px(4.0)
-        .gap(6.0)
+        .py(SPACE_MD)
+        .px(SPACE_SM)
+        .gap(SPACE_MD)
         .items_center()
         .fill(palette.rail)
         .border_sides([0.0, 1.0, 0.0, 0.0], palette.card_border)
@@ -706,7 +761,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         ThermalPolicyMode::Performance => "★ Perf",
         ThermalPolicyMode::Custom => "★ Custom",
     };
-    let mut header_right = row().key("shell-header-actions").gap(4.0).center_y();
+    let mut header_right = row().key("shell-header-actions").gap(SPACE_SM).center_y();
     if s.live.awake.keep_awake_active {
         header_right = header_right.child(
             row()
@@ -735,7 +790,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                             .unwrap_or_else(|| "Awake".into()),
                     )
                     .key("hdr-awake-txt")
-                    .font(text_style(9.0, 600.0, &palette).features("'tnum' 1"))
+                    .font(text_style(LABEL_SIZE, 600.0, &palette).features("'tnum' 1"))
                     .color(palette.warn),
                 ),
         );
@@ -764,10 +819,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     }
     header_right = header_right
         .child(
-            el().key("btn-cycle-policy")
-                .px(7.0)
-                .py(3.5)
-                .radius(if palette.pill_buttons { 999.0 } else { 6.0 })
+            row().key("btn-cycle-policy")
+                .px(SPACE_MD)
+                .min_h(CONTROL_HEIGHT)
+                .center()
+                .radius(if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS })
                 .fill(palette.surface)
                 .hover(palette.surface.brightness(1.25))
                 .border(1.0, palette.border)
@@ -777,7 +833,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(policy_short)
                         .key("btn-cycle-policy-t")
-                        .font(text_style(9.5, 600.0, &palette))
+                        .font(text_style(CONTROL_LABEL_SIZE, 600.0, &palette))
                         .color(palette.text_tertiary),
                 ),
         )
@@ -829,17 +885,20 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     let header = row()
         .key("shell-header")
         .w_full()
-        .h(38.0)
+        .h(HEADER_HEIGHT)
         .justify_between()
         .center_y()
-        .px(12.0)
+        .px(WORKSPACE_INSET)
+        .gap(SPACE_MD)
         .fill(palette.rail)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.card_border)
         .window_drag()
         .child(
             row()
                 .key("shell-brand")
-                .gap(7.0)
+                .gap(SPACE_SM)
+                .min_w(0.0)
+                .shrink()
                 .center_y()
                 .child(
                     el().key("shell-severity-dot")
@@ -858,14 +917,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(active_tab.title())
                         .key("shell-title")
-                        .font(text_style(12.5, 700.0, &palette))
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .font(text_style(TITLE_SIZE, 700.0, &palette))
                         .color(palette.text),
-                )
-                .child(
-                    text(format!("v{}", statpulse_core::APP_VERSION))
-                        .key("shell-version")
-                        .font(text_style(9.5, 500.0, &palette))
-                        .color(palette.text_secondary),
                 ),
         )
         .child(header_right);
@@ -899,8 +955,8 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(10.0)
-        .gap(8.0)
+        .padding(WORKSPACE_INSET)
+        .gap(SPACE_MD)
         .scroll(ScrollSpec::default());
 
     if let Some(msg) = &s.live.status_message {
@@ -918,7 +974,10 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(msg.clone())
                         .key("shell-status-msg")
-                        .font(text_style(10.5, 500.0, &palette))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(text_style(DETAIL_SIZE, 500.0, &palette))
                         .color(palette.text),
                 ),
         );
@@ -927,8 +986,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     body = body.child(body_content);
 
     // Footer bar (matching .pp-foot)
-    let smc_ok = s.live.telemetry.is_some();
-    let footer = render_footer(s, smc_ok, &palette, false);
+    let footer = render_footer(s, &palette, false);
 
     let main_col = col()
         .key("shell-main-col")
@@ -949,7 +1007,10 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         .child(main_col)
 }
 
-fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) -> El {
+fn render_footer(s: &AppState, palette: &LookPalette, oled: bool) -> El {
+    let smc_ok = s.live.telemetry.as_ref().is_some_and(|snapshot| {
+        matches!(snapshot.temperatures, Availability::Available { .. })
+    });
     let self_cost_txt = s
         .live
         .extras
@@ -987,13 +1048,12 @@ fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) 
             .color(palette.text_secondary)
     };
 
-    let _ = FanActuationStatus::Ready;
     row()
         .key("shell-footer")
         .w_full()
         .justify_between()
         .center_y()
-        .px(if oled { 18.0 } else { 12.0 })
+        .px(if oled { 18.0 } else { WORKSPACE_INSET })
         .py(if oled { 8.0 } else { 6.0 })
         .fill(if oled { hex(0x000000) } else { palette.rail })
         .border_sides([1.0, 0.0, 0.0, 0.0], palette.card_border)
@@ -1025,6 +1085,8 @@ fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) 
 }
 
 pub fn render_island_workspace(s: &AppState) -> El {
+    const ISLAND_NAV_PILL_MIN_WIDTH: f32 = 80.0;
+
     let prefs = &s.live.preferences;
     let load = ThermalLoad::from_cpu_celsius(s.live.cpu_celsius());
     let palette = palette_for(prefs.popover_look, prefs.chart_palette, load).island_oled();
@@ -1142,6 +1204,10 @@ pub fn render_island_workspace(s: &AppState) -> El {
         quick_controls = quick_controls.child(
             row()
                 .key("di-media-pp")
+                .role("button")
+                .label(if np.playing { "Pause media" } else { "Play media" })
+                .focusable(true)
+                .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
                 .center()
                 .radius(6.0)
@@ -1165,6 +1231,10 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(
             row()
                 .key("di-mic-toggle")
+                .role("button")
+                .label(if mic_muted { "Unmute microphone" } else { "Mute microphone" })
+                .focusable(true)
+                .focus_ring(2.0, 1.0, palette.text)
                 .size(22.0, 22.0)
                 .center()
                 .radius(6.0)
@@ -1227,7 +1297,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
                     s.start_dust_blast();
                 }
             },
-        ))
+        ).help("Run fans at maximum speed for 15 seconds, or stop an active blast"))
         .child(header_icon_button(
             "di-btn-cmd",
             &icons::COMMAND,
@@ -1260,81 +1330,77 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(live_activity_pill)
         .child(quick_controls);
 
-    // Horizontal pill navigation (2 tidy rows, full-width cards below)
-    let mut nav_box = col()
+    let mut nav_box = el()
         .key("di-nav")
         .w_full()
+        .auto_fit_columns(ISLAND_NAV_PILL_MIN_WIDTH)
         .px(10.0)
         .py(5.0)
         .gap(4.0)
         .fill(hex(0x000000))
         .border_sides([0.0, 0.0, 1.0, 0.0], rgba(255, 255, 255, 0.06));
-    for (r_idx, chunk) in tabs.chunks(6).enumerate() {
-        let mut r = row().key(format!("di-nav-r-{r_idx}")).w_full().gap(4.0);
-        for &tab in chunk {
-            let is_active = tab == active_tab;
-            let badge = get_tab_badge(tab, counts);
-            let mut pill = row()
-                .key(format!("di-tab-{}", tab.id()))
-                .role("tab")
-                .label(tab.title())
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .px(7.0)
-                .py(3.5)
-                .center()
-                .radius(999.0)
-                .fill(if is_active {
-                    palette.accent.alpha(0.16)
+    for &tab in &tabs {
+        let is_active = tab == active_tab;
+        let badge = get_tab_badge(tab, counts);
+        let mut pill = row()
+            .key(format!("di-tab-{}", tab.id()))
+            .role("tab")
+            .label(tab.title())
+            .focusable(true)
+            .focus_ring(2.0, 1.0, palette.text)
+            .gap(4.0)
+            .px(7.0)
+            .py(3.5)
+            .center()
+            .radius(999.0)
+            .fill(if is_active {
+                palette.accent.alpha(0.16)
+            } else {
+                rgba(255, 255, 255, 0.04)
+            })
+            .hover(rgba(255, 255, 255, 0.10))
+            .border(
+                1.0,
+                if is_active {
+                    palette.accent.alpha(0.42)
                 } else {
-                    rgba(255, 255, 255, 0.04)
-                })
-                .hover(rgba(255, 255, 255, 0.10))
-                .border(
-                    1.0,
-                    if is_active {
-                        palette.accent.alpha(0.42)
+                    Color::TRANSPARENT
+                },
+            )
+            .motion(motion::SNAPPY)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.active_tab = tab)
+            .child(
+                text(tab.label())
+                    .key(format!("di-tab-{}-lbl", tab.id()))
+                    .font(text_style(9.5, 600.0, &palette))
+                    .color(if is_active {
+                        palette.accent
                     } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .motion(motion::SNAPPY)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut AppState| s.active_tab = tab)
-                .child(
-                    text(tab.label())
-                        .key(format!("di-tab-{}-lbl", tab.id()))
-                        .font(text_style(9.5, 600.0, &palette))
-                        .color(if is_active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        }),
-                );
-            if tab == AppTab::Awake && s.live.awake.keep_awake_active {
-                pill = pill.child(
-                    el().key("di-tab-awake-dot")
-                        .size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(palette.warn),
-                );
-            }
-            if let Some(n) = badge {
-                pill = pill.child(
-                    text(n.to_string())
-                        .key(format!("di-tab-{}-cnt", tab.id()))
-                        .font(text_style(8.5, 700.0, &palette).features("'tnum' 1"))
-                        .color(if is_active {
-                            palette.accent
-                        } else {
-                            palette.text_tertiary
-                        }),
-                );
-            }
-            r = r.child(pill);
+                        palette.text_secondary
+                    }),
+            );
+        if tab == AppTab::Awake && s.live.awake.keep_awake_active {
+            pill = pill.child(
+                el().key("di-tab-awake-dot")
+                    .size(5.0, 5.0)
+                    .radius(2.5)
+                    .fill(palette.warn),
+            );
         }
-        nav_box = nav_box.child(r);
+        if let Some(n) = badge {
+            pill = pill.child(
+                text(n.to_string())
+                    .key(format!("di-tab-{}-cnt", tab.id()))
+                    .font(text_style(8.5, 700.0, &palette).features("'tnum' 1"))
+                    .color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.text_tertiary
+                    }),
+            );
+        }
+        nav_box = nav_box.child(pill);
     }
 
     let inner = match active_tab {
@@ -1376,6 +1442,9 @@ pub fn render_island_workspace(s: &AppState) -> El {
                 .child(
                     text(msg.clone())
                         .key("di-status-msg")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
                         .font(text_style(10.0, 500.0, &palette))
                         .color(palette.text),
                 ),
@@ -1388,7 +1457,6 @@ pub fn render_island_workspace(s: &AppState) -> El {
             .child(inner),
     );
 
-    let smc_ok = s.live.telemetry.is_some();
     col()
         .key("island-workspace")
         .w_full()
@@ -1398,7 +1466,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(activity_bar)
         .child(nav_box)
         .child(body)
-        .child(render_footer(s, smc_ok, &palette, true))
+        .child(render_footer(s, &palette, true))
 }
 
 pub fn render_island_workspace_host(s: &AppState) -> El {
@@ -1414,7 +1482,9 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
         .min_h(0.0)
         .child(render_island_workspace(s));
 
-    let modal_card = if s.cmd_palette_open {
+    let modal_card = if let Some(action) = &s.pending_action {
+        Some(render_action_confirmation(action, &palette))
+    } else if s.cmd_palette_open {
         Some(views::command_palette::render(s, &s.live, &palette, &kit))
     } else if s.update_modal_open {
         render_update_modal(s, &palette)
@@ -1447,6 +1517,62 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
     }
 
     host
+}
+
+fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> El {
+    let (title, message, confirm) = match action {
+        PendingAction::StopProcess { pid, name, .. } => (
+            format!("Stop {name}?"),
+            format!("This sends a termination signal to PID {pid}. Unsaved work may be lost."),
+            "Stop Process",
+        ),
+        PendingAction::CleanOrphans => (
+            "Stop orphaned dev servers?".into(),
+            "Running dev servers detected as orphaned will be stopped. This cannot be undone.".into(),
+            "Stop Servers",
+        ),
+        PendingAction::DustBlast => (
+            "Run Dust Blast?".into(),
+            "Fans will run at maximum speed for 15 seconds. You can stop the blast early.".into(),
+            "Start Dust Blast",
+        ),
+    };
+    views::card("action-confirmation", palette)
+        .role("alertdialog")
+        .label(title.clone())
+        .modal(false, |s: &mut AppState| s.pending_action = None)
+        .child(views::section_head("action-confirmation-title", title, None, palette))
+        .child(
+            text(message)
+                .key("action-confirmation-message")
+                .wrap()
+                .font(text_style(DETAIL_SIZE, 400.0, palette))
+                .color(palette.text),
+        )
+        .child(
+            row()
+                .justify_end()
+                .gap(SPACE_MD)
+                .child(
+                    views::action_chip("action-cancel", "Cancel", false, None, palette, |s| {
+                        s.pending_action = None;
+                    })
+                    .tab_always(true)
+                    .autofocus(),
+                )
+                .child(
+                    views::action_chip(
+                        "action-confirm",
+                        confirm,
+                        true,
+                        Some(palette.bad),
+                        palette,
+                        AppState::confirm_pending_action,
+                    )
+                    .tab_always(true)
+                    .press_on_return(),
+                ),
+        )
 }
 
 fn render_update_modal(s: &AppState, palette: &LookPalette) -> Option<El> {
@@ -1545,7 +1671,9 @@ pub fn render_workspace_host(s: &AppState, is_island_host: bool) -> El {
         .min_h(0.0)
         .child(render_workspace(s, is_island_host));
 
-    let modal_card = if s.cmd_palette_open {
+    let modal_card = if let Some(action) = &s.pending_action {
+        Some(render_action_confirmation(action, &palette))
+    } else if s.cmd_palette_open {
         Some(views::command_palette::render(s, &s.live, &palette, &kit))
     } else if s.update_modal_open {
         render_update_modal(s, &palette)
@@ -1609,41 +1737,10 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.cmd_palette_open {
-        let matches = views::command_palette::visible_matches(&s.cmd_query.text);
-        match ev.key {
-            Key::Down => {
-                if !matches.is_empty() {
-                    s.cmd_selected_idx = (s.cmd_selected_idx + 1) % matches.len();
-                }
-                return true;
-            }
-            Key::Up => {
-                if !matches.is_empty() {
-                    s.cmd_selected_idx = if s.cmd_selected_idx == 0 {
-                        matches.len() - 1
-                    } else {
-                        s.cmd_selected_idx - 1
-                    };
-                }
-                return true;
-            }
-            Key::Enter => {
-                let idx = s.cmd_selected_idx.min(matches.len().saturating_sub(1));
-                if let Some(cmd) = matches.into_iter().nth(idx) {
-                    views::command_palette::run_action(s, cmd.action);
-                }
-                return true;
-            }
-            Key::Escape => {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
-                return true;
-            }
-            _ => {}
-        }
+    if s.pending_action.is_some() && matches!(ev.key, Key::Escape | Key::Command('.')) {
+        s.pending_action = None;
+        return true;
     }
-
     match ev.key {
         Key::Command('q') => {
             if let Some(rt) = &s.runtime {
@@ -1669,6 +1766,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.cmd_selected_idx = 0;
             true
         }
+        Key::Command(',') => {
+            views::command_palette::close(s);
+            s.active_tab = AppTab::Settings;
+            true
+        }
         Key::Command('r') => {
             s.trigger_refresh();
             true
@@ -1683,11 +1785,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             false
         }
         Key::Escape => {
-            if s.update_modal_open {
+            if s.cmd_palette_open {
+                views::command_palette::close(s);
+            } else if s.update_modal_open {
                 s.update_modal_open = false;
-            } else if s.cmd_palette_open {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
             } else if s.island_expanded {
                 s.collapse_island();
             } else {
@@ -1703,9 +1804,61 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-pub fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
-    if !s.headless && !s.frame_remembered {
-        s.frame_remembered = rune_mac::remember_frame("StatPulseMain");
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    use crate::runtime::headless_fixture;
+    use rune::{App, AppSpec, Env, Mods};
+
+    #[test]
+    fn risky_actions_require_confirmation_in_both_workspaces() {
+        for island_expanded in [false, true] {
+            let size = if island_expanded { (560.0, 680.0) } else { (460.0, 720.0) };
+            let app = App::new(AppSpec {
+                on_key: Some(on_key),
+                ..AppSpec::new("StatPulse", size, || AppState::new(None, headless_fixture(), true), view)
+            }).init(move || {
+                let mut s = AppState::new(None, headless_fixture(), true);
+                s.island_expanded = island_expanded;
+                s
+            });
+            let mut rt = app.headless_runtime(size, Env::default());
+            rt.set_full_keyboard_access(false);
+            rt.frame(0.0);
+            rt.click("attn-orp-clean");
+            rt.frame(0.1);
+            assert!(matches!(rt.state.pending_action, Some(PendingAction::CleanOrphans)));
+            assert_eq!(rt.presented_focus_key(), Some("action-cancel"));
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(0.2);
+            assert!(rt.state.pending_action.is_none());
+            assert!(rt.state.window_visible);
+            assert_eq!(rt.state.island_expanded, island_expanded);
+
+            rt.click("attn-orp-clean");
+            rt.frame(0.3);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            assert!(rt.state.pending_action.is_some());
+            rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+            rt.frame(0.4);
+            assert_eq!(rt.presented_focus_key(), Some("action-confirm"));
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(0.5);
+            assert!(rt.state.pending_action.is_none());
+
+            rt.click("attn-exp-open");
+            rt.frame(0.6);
+            assert_eq!(rt.state.active_tab, AppTab::Ports);
+            assert_eq!(rt.state.ports_filter, PortsFilter::Exposed);
+        }
     }
-    false
+
+    #[test]
+    fn command_comma_opens_settings() {
+        let mut state = AppState::new(None, headless_fixture(), true);
+        let mut tx = Tx::default();
+        let event = KeyEvent { key: Key::Command(','), mods: Mods { cmd: true, ..Mods::default() } };
+        assert!(on_key(&mut state, &event, &mut tx));
+        assert_eq!(state.active_tab, AppTab::Settings);
+    }
 }

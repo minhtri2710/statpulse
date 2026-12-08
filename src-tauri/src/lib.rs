@@ -1470,7 +1470,10 @@ pub fn run() {
                 agent_hooks::resolve_hook_socket_path(Some(&app_data_dir)),
             ));
             _app.manage(hooks_state.clone());
-            agent_hooks::spawn_hook_server(hooks_state.clone(), tauri::async_runtime::handle().inner());
+            agent_hooks::spawn_hook_server(
+                hooks_state.clone(),
+                tauri::async_runtime::handle().inner(),
+            );
             let preferences =
                 ApplicationPreferencesModule::load(profile_files.clone(), login_item.clone())?;
             let (telemetry_interval, mut telemetry_interval_updates) =
@@ -2149,13 +2152,14 @@ fn build_history_sample(
         })
         .unwrap_or(0.0);
     let (net_down_kbps, net_up_kbps) = extras
+        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
         .map(|e| {
             (
-                e.network.rx_bytes_per_sec / 1024.0,
-                e.network.tx_bytes_per_sec / 1024.0,
+                Some(e.network.rx_bytes_per_sec / 1024.0),
+                Some(e.network.tx_bytes_per_sec / 1024.0),
             )
         })
-        .unwrap_or((0.0, 0.0));
+        .unwrap_or((None, None));
 
     telemetry_history::HistorySample {
         ts_ms: snap.captured_at_unix_ms,

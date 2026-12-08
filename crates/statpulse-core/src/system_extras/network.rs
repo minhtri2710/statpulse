@@ -55,6 +55,18 @@ pub struct SshTunnelItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 #[ts(export)]
 pub struct NetworkSnapshot {
+    #[serde(skip)]
+    #[ts(skip)]
+    pub counter_sample: Option<Result<u64, ()>>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub wifi_sample: Option<Result<u64, ()>>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub tailscale_sample: Option<Result<u64, ()>>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub tunnel_sample: Option<Result<u64, ()>>,
     pub interface: String,
     pub local_ip: String,
     pub vpn_active: bool,
@@ -107,9 +119,11 @@ pub struct AppConnectionItem {
 
 type PingTuple = (Option<f64>, Option<f64>, Option<f64>);
 
-static WIFI_CACHE: SwrCache<WifiDiagnostics> = SwrCache::new();
+type Sampled<T> = (T, Option<Result<u64, ()>>);
 
-static TAILSCALE_CACHE: SwrCache<TailscaleStatus> = SwrCache::new();
+static WIFI_CACHE: SwrCache<Sampled<WifiDiagnostics>> = SwrCache::new();
+
+static TAILSCALE_CACHE: SwrCache<Sampled<TailscaleStatus>> = SwrCache::new();
 
 static NET_SAMPLE_STATE: OnceLock<Mutex<Option<(Instant, u64, u64)>>> = OnceLock::new();
 
@@ -121,7 +135,29 @@ static TOP_NET_APPS_CACHE: SwrCache<Vec<AppNetworkUsage>> = SwrCache::new();
 
 static PING_CACHE: SwrCache<PingTuple> = SwrCache::new();
 
-static SSH_TUNNELS_CACHE: SwrCache<Vec<SshTunnelItem>> = SwrCache::new();
+static SSH_TUNNELS_CACHE: SwrCache<Sampled<Vec<SshTunnelItem>>> = SwrCache::new();
+
+fn sampled<T: Default>(reading: Option<T>) -> Sampled<T> {
+    match reading {
+        Some(value) => (value, Some(Ok(crate::clock::now_unix_ms()))),
+        None => (T::default(), Some(Err(()))),
+    }
+}
+
+pub(super) fn copy_cached_diagnostics(snapshot: &mut NetworkSnapshot) {
+    let (wifi, wifi_sample) = WIFI_CACHE.peek();
+    let (tailscale, tailscale_sample) = TAILSCALE_CACHE.peek();
+    let (tunnels, tunnel_sample) = SSH_TUNNELS_CACHE.peek();
+    if wifi_sample.is_some() {
+        (snapshot.wifi, snapshot.wifi_sample) = (wifi, wifi_sample);
+    }
+    if tailscale_sample.is_some() {
+        (snapshot.tailscale, snapshot.tailscale_sample) = (tailscale, tailscale_sample);
+    }
+    if tunnel_sample.is_some() {
+        (snapshot.ssh_tunnels, snapshot.tunnel_sample) = (tunnels, tunnel_sample);
+    }
+}
 
 static CUSTOM_HOSTS_CACHE: SwrCache<Vec<String>> = SwrCache::new();
 
@@ -232,9 +268,14 @@ fn apply_network_counters(
     network.tx_bytes_per_sec = tx_rate.round();
     network.total_rx_gb = round2(rx_bytes as f64 / gb);
     network.total_tx_gb = round2(tx_bytes as f64 / gb);
+    network.counter_sample = Some(Ok(crate::clock::now_unix_ms()));
 }
 
 pub(super) fn sample_network_traffic(net_raw: &str, network: &mut NetworkSnapshot) {
+    if net_raw.trim().is_empty() {
+        network.counter_sample = Some(Err(()));
+        return;
+    }
     let (interface, local_ip, _vpn_active, vpn_ip, rx_bytes, tx_bytes) = parse_netstat_ibn(net_raw);
     apply_network_counters(network, interface, local_ip, vpn_ip, rx_bytes, tx_bytes);
 }
@@ -393,9 +434,9 @@ pub(super) fn collect_network_snapshot() -> NetworkSnapshot {
     snapshot.jitter_ms = jitter_ms;
     snapshot.packet_loss_percent = packet_loss_percent;
     snapshot.top_net_apps = top_net_apps;
-    snapshot.wifi = wifi;
-    snapshot.tailscale = tailscale;
-    snapshot.ssh_tunnels = ssh_tunnels;
+    (snapshot.wifi, snapshot.wifi_sample) = wifi;
+    (snapshot.tailscale, snapshot.tailscale_sample) = tailscale;
+    (snapshot.ssh_tunnels, snapshot.tunnel_sample) = ssh_tunnels;
     snapshot.custom_hosts = custom_hosts;
     snapshot
 }
@@ -594,16 +635,14 @@ pub fn list_app_connections(process_name: &str) -> Result<Vec<AppConnectionItem>
     })
 }
 
-pub fn parse_wifi_profiler_json(raw: &str) -> WifiDiagnostics {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return WifiDiagnostics::default();
-    };
-    let Some(ifaces) = val["SPAirPortDataType"]
-        .as_array()
-        .and_then(|a| a.first())
+fn wifi_profiler_reading(raw: &str) -> Option<WifiDiagnostics> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let adapters = val["SPAirPortDataType"].as_array()?;
+    let Some(ifaces) = adapters
+        .first()
         .and_then(|c| c["spairport_airport_interfaces"].as_array())
     else {
-        return WifiDiagnostics::default();
+        return Some(WifiDiagnostics::default());
     };
 
     for iface in ifaces {
@@ -612,7 +651,7 @@ pub fn parse_wifi_profiler_json(raw: &str) -> WifiDiagnostics {
         }
         let info = &iface["spairport_current_network_information"];
         if !info.is_object() {
-            continue;
+            return None;
         }
         let channel = info["spairport_network_channel"]
             .as_str()
@@ -653,7 +692,7 @@ pub fn parse_wifi_profiler_json(raw: &str) -> WifiDiagnostics {
             (Some(r), Some(n)) => Some(r - n),
             _ => None,
         };
-        return WifiDiagnostics {
+        return Some(WifiDiagnostics {
             channel,
             phy_mode,
             security,
@@ -662,16 +701,16 @@ pub fn parse_wifi_profiler_json(raw: &str) -> WifiDiagnostics {
             rssi_dbm,
             noise_dbm,
             snr_db,
-        };
+        });
     }
 
-    WifiDiagnostics::default()
+    Some(WifiDiagnostics::default())
 }
 
-fn collect_wifi_diagnostics() -> WifiDiagnostics {
+fn collect_wifi_diagnostics() -> Sampled<WifiDiagnostics> {
     WIFI_CACHE.get_or_refresh(Duration::from_secs(10), || {
         if let Some(native) = crate::macos_bridge::read_native_wifi() {
-            return WifiDiagnostics {
+            return sampled(Some(WifiDiagnostics {
                 channel: native.channel,
                 phy_mode: native.phy_mode,
                 security: native.security,
@@ -680,19 +719,17 @@ fn collect_wifi_diagnostics() -> WifiDiagnostics {
                 rssi_dbm: Some(native.rssi_dbm),
                 noise_dbm: Some(native.noise_dbm),
                 snr_db: Some(native.snr_db),
-            };
+            }));
         }
         let raw = cmd_stdout("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json"])
             .unwrap_or_default();
-        parse_wifi_profiler_json(&raw)
+        sampled(wifi_profiler_reading(&raw))
     })
 }
 
-pub fn parse_tailscale_json(raw: &str) -> TailscaleStatus {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return TailscaleStatus::default();
-    };
-    let running = val["BackendState"].as_str() == Some("Running");
+fn tailscale_reading(raw: &str) -> Option<TailscaleStatus> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let running = val["BackendState"].as_str()? == "Running";
     let host_name = val["Self"]["HostName"].as_str().unwrap_or("").to_string();
     let dns_name = val["Self"]["DNSName"]
         .as_str()
@@ -739,14 +776,14 @@ pub fn parse_tailscale_json(raw: &str) -> TailscaleStatus {
     }
     online_peers.sort();
     online_peers.truncate(32);
-    TailscaleStatus {
+    Some(TailscaleStatus {
         installed: true,
         running,
         host_name,
         dns_name,
         tailscale_ip,
         online_peers,
-    }
+    })
 }
 
 fn find_tailscale_bin() -> Option<&'static str> {
@@ -757,12 +794,13 @@ fn find_tailscale_bin() -> Option<&'static str> {
     ])
 }
 
-fn collect_tailscale_status() -> TailscaleStatus {
+fn collect_tailscale_status() -> Sampled<TailscaleStatus> {
     TAILSCALE_CACHE.get_or_refresh(Duration::from_secs(45), || {
-        find_tailscale_bin()
-            .and_then(|bin| cmd_stdout(bin, &["status", "--json"]))
-            .map(|raw| parse_tailscale_json(&raw))
-            .unwrap_or_default()
+        sampled(match find_tailscale_bin() {
+            Some(bin) => cmd_stdout(bin, &["status", "--json"])
+                .and_then(|raw| tailscale_reading(&raw)),
+            None => Some(TailscaleStatus::default()),
+        })
     })
 }
 
@@ -874,12 +912,11 @@ pub fn parse_ssh_tunnels(ps_args_raw: &str) -> Vec<SshTunnelItem> {
     tunnels
 }
 
-fn collect_ssh_tunnels() -> Vec<SshTunnelItem> {
+fn collect_ssh_tunnels() -> Sampled<Vec<SshTunnelItem>> {
     SSH_TUNNELS_CACHE.get_or_refresh(Duration::from_secs(10), || {
-        crate::macos_bridge::list_tunnel_process_args_native()
+        sampled(crate::macos_bridge::list_tunnel_process_args_native()
             .or_else(|| cmd_stdout("/bin/ps", &["-axo", "pid=,args="]))
-            .map(|raw| parse_ssh_tunnels(&raw))
-            .unwrap_or_default()
+            .map(|raw| parse_ssh_tunnels(&raw)))
     })
 }
 
@@ -961,6 +998,20 @@ pub fn probe_localhost_ports(ports: &[u16]) -> Vec<PortHttpProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_distinguish_successful_empty_scans_from_failures() {
+        let (_, broken_wifi) = sampled(wifi_profiler_reading(""));
+        let (_, absent_wifi) = sampled(wifi_profiler_reading(r#"{"SPAirPortDataType":[]}"#));
+        assert_eq!(broken_wifi, Some(Err(())));
+        assert!(matches!(absent_wifi, Some(Ok(_))));
+        assert!(tailscale_reading(r#"{"error":"unavailable"}"#).is_none());
+
+        let (_, no_tunnels) = sampled(Some(parse_ssh_tunnels("")));
+        let (_, failed_scan) = sampled::<Vec<SshTunnelItem>>(None);
+        assert!(matches!(no_tunnels, Some(Ok(_))));
+        assert_eq!(failed_scan, Some(Err(())));
+    }
 
     #[test]
     fn parses_netstat_ibn() {
@@ -1069,7 +1120,7 @@ IPNExtens 772 me 8u IPv4 0x3 0t0 UDP *:41641
                 }]
             }]
         }"#;
-        let wifi = parse_wifi_profiler_json(wifi_json);
+        let wifi = wifi_profiler_reading(wifi_json).unwrap();
         assert_eq!(wifi.tx_rate_mbps, Some(866));
         assert_eq!(wifi.rssi_dbm, Some(-43));
         assert_eq!(wifi.noise_dbm, Some(-88));
@@ -1083,7 +1134,7 @@ IPNExtens 772 me 8u IPv4 0x3 0t0 UDP *:41641
                 "k2": { "HostName": "localhost", "DNSName": "beos-phone.taila6e3f9.ts.net.", "Online": true, "TailscaleIPs": ["100.85.225.78"] }
             }
         }"#;
-        let ts = parse_tailscale_json(ts_json);
+        let ts = tailscale_reading(ts_json).unwrap();
         assert!(ts.running);
         assert_eq!(ts.tailscale_ip.as_deref(), Some("100.93.250.37"));
         assert_eq!(

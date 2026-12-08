@@ -1,7 +1,8 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
+use crate::views::{DETAIL_SIZE, SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 
@@ -16,7 +17,7 @@ pub fn format_tokens(n: u64) -> String {
 }
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
-    let mut root = col().key("agents-root").w_full().gap(10.0);
+    let mut root = page("agents-root");
     let hooks = &data.agent_hooks;
 
     // 1. Pending Approvals (high priority)
@@ -44,6 +45,8 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         row()
                             .key(format!("appr-{}-top", req.id))
                             .w_full()
+                            .flex_wrap()
+                            .gap(4.0)
                             .justify_between()
                             .center_y()
                             .child(
@@ -113,25 +116,38 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             )),
             palette,
         ))
-        .child(kv_row(
-            "agents-bridge-srv",
-            "Unix Socket",
-            if hooks.server_running {
-                format!("Listening · {}", hooks.socket_path)
-            } else {
-                "Stopped".into()
-            },
-            if hooks.server_running {
-                palette.good
-            } else {
-                palette.text_secondary
-            },
-            palette,
-        ));
+        .child(
+            row()
+                .key("agents-bridge-srv")
+                .w_full()
+                .justify_between()
+                .items_start()
+                .gap(SPACE_MD)
+                .child(
+                    text("Unix Socket")
+                        .key("agents-bridge-srv-lbl")
+                        .font(text_style(DETAIL_SIZE, 400.0, palette))
+                        .color(palette.text_secondary),
+                )
+                .child(
+                    text(if hooks.server_running {
+                        format!("Listening · {}", hooks.socket_path)
+                    } else {
+                        "Stopped".into()
+                    })
+                    .key("agents-bridge-srv-val")
+                    .shrink()
+                    .wrap_anywhere()
+                    .font(text_style(DETAIL_SIZE, 600.0, palette))
+                    .color(if hooks.server_running { palette.good } else { palette.text_secondary }),
+                ),
+        );
     root = root.child(bridge_card);
 
     let Some(extras) = &data.extras else {
-        return root;
+        return root.child(card("agents-sessions-card", palette).child(
+            Status::Waiting.render("agents-source-status", palette),
+        ));
     };
 
     // 3. AI Token Usage & Cost
@@ -190,7 +206,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         None,
         palette,
     ));
-    if extras.agents.is_empty() {
+    let status = Status::sampled(extras.agent_sample, "Could not inspect running processes for AI coding agents.");
+    let has_status = status.is_some();
+    if let Some(status) = status {
+        sessions_card = sessions_card.child(status.render("agents-source-status", palette));
+    }
+    if extras.agents.is_empty() && !has_status {
         sessions_card = sessions_card.child(
             text("No running AI coding agents detected")
                 .key("agents-sessions-empty")
@@ -275,6 +296,8 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 row()
                     .key(format!("agents-llm-{i}"))
                     .w_full()
+                    .flex_wrap()
+                    .gap(4.0)
                     .justify_between()
                     .center_y()
                     .padding(7.0)

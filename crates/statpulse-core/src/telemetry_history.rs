@@ -29,8 +29,8 @@ pub struct HistorySample {
     pub fan_rpm: f64,
     pub sys_power: f64,
     pub gpu_pct: f64,
-    pub net_down_kbps: f64,
-    pub net_up_kbps: f64,
+    pub net_down_kbps: Option<f64>,
+    pub net_up_kbps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -82,13 +82,74 @@ pub struct TelemetryHistoryPayload {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedTelemetryHistory {
     #[serde(default)]
-    buckets_1h: Vec<HistorySample>,
+    buckets_1h: Vec<PersistedSample>,
     #[serde(default)]
-    buckets_24h: Vec<HistorySample>,
+    buckets_24h: Vec<PersistedSample>,
     #[serde(default)]
-    buckets_7d: Vec<HistorySample>,
+    buckets_7d: Vec<PersistedSample>,
     #[serde(default)]
     recent_sessions: Vec<RecordedSessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSample {
+    ts_ms: u64,
+    temp: f64,
+    cpu: f64,
+    mem_pct: f64,
+    fan_rpm: f64,
+    sys_power: f64,
+    gpu_pct: f64,
+    // Older builds require numeric rates. Accept null from builds before the flags were added.
+    #[serde(serialize_with = "serialize_numeric_rate")]
+    net_down_kbps: Option<f64>,
+    #[serde(serialize_with = "serialize_numeric_rate")]
+    net_up_kbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    net_down_missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    net_up_missing: bool,
+}
+
+fn serialize_numeric_rate<S: serde::Serializer>(
+    rate: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(rate.unwrap_or_default())
+}
+
+impl From<&HistorySample> for PersistedSample {
+    fn from(sample: &HistorySample) -> Self {
+        Self {
+            ts_ms: sample.ts_ms,
+            temp: sample.temp,
+            cpu: sample.cpu,
+            mem_pct: sample.mem_pct,
+            fan_rpm: sample.fan_rpm,
+            sys_power: sample.sys_power,
+            gpu_pct: sample.gpu_pct,
+            net_down_kbps: sample.net_down_kbps,
+            net_up_kbps: sample.net_up_kbps,
+            net_down_missing: sample.net_down_kbps.is_none(),
+            net_up_missing: sample.net_up_kbps.is_none(),
+        }
+    }
+}
+
+impl From<PersistedSample> for HistorySample {
+    fn from(sample: PersistedSample) -> Self {
+        Self {
+            ts_ms: sample.ts_ms,
+            temp: sample.temp,
+            cpu: sample.cpu,
+            mem_pct: sample.mem_pct,
+            fan_rpm: sample.fan_rpm,
+            sys_power: sample.sys_power,
+            gpu_pct: sample.gpu_pct,
+            net_down_kbps: if sample.net_down_missing { None } else { sample.net_down_kbps },
+            net_up_kbps: if sample.net_up_missing { None } else { sample.net_up_kbps },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,16 +193,19 @@ impl TelemetryHistoryStore {
                         .buckets_1h
                         .into_iter()
                         .filter(|s| now.saturating_sub(s.ts_ms) <= BUCKET_1H_RETENTION_MS)
+                        .map(HistorySample::from)
                         .collect();
                     inner.buckets_24h = persisted
                         .buckets_24h
                         .into_iter()
                         .filter(|s| now.saturating_sub(s.ts_ms) <= BUCKET_24H_RETENTION_MS)
+                        .map(HistorySample::from)
                         .collect();
                     inner.buckets_7d = persisted
                         .buckets_7d
                         .into_iter()
                         .filter(|s| now.saturating_sub(s.ts_ms) <= BUCKET_7D_RETENTION_MS)
+                        .map(HistorySample::from)
                         .collect();
                     inner.recent_sessions = persisted
                         .recent_sessions
@@ -311,8 +375,8 @@ fn push_bucketed_sample(
             back.fan_rpm = back.fan_rpm.max(sample.fan_rpm);
             back.sys_power = back.sys_power.max(sample.sys_power);
             back.gpu_pct = back.gpu_pct.max(sample.gpu_pct);
-            back.net_down_kbps = back.net_down_kbps.max(sample.net_down_kbps);
-            back.net_up_kbps = back.net_up_kbps.max(sample.net_up_kbps);
+            back.net_down_kbps = max_reading(back.net_down_kbps, sample.net_down_kbps);
+            back.net_up_kbps = max_reading(back.net_up_kbps, sample.net_up_kbps);
             return;
         }
     }
@@ -406,9 +470,9 @@ fn build_payload(inner: &HistoryInner, window: &str) -> TelemetryHistoryPayload 
 
 fn snapshot_persisted(inner: &HistoryInner) -> PersistedTelemetryHistory {
     PersistedTelemetryHistory {
-        buckets_1h: inner.buckets_1h.iter().cloned().collect(),
-        buckets_24h: inner.buckets_24h.iter().cloned().collect(),
-        buckets_7d: inner.buckets_7d.iter().cloned().collect(),
+        buckets_1h: inner.buckets_1h.iter().map(PersistedSample::from).collect(),
+        buckets_24h: inner.buckets_24h.iter().map(PersistedSample::from).collect(),
+        buckets_7d: inner.buckets_7d.iter().map(PersistedSample::from).collect(),
         recent_sessions: inner.recent_sessions.clone(),
     }
 }
@@ -427,13 +491,20 @@ fn write_persisted_atomic(path: &Path, data: &PersistedTelemetryHistory) -> Resu
     std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())
 }
 
+fn max_reading(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn format_csv(samples: &[HistorySample]) -> String {
     let mut out = String::from(
         "ts_ms,temp_c,cpu_pct,mem_pct,fan_rpm,sys_power_w,gpu_pct,net_down_kbps,net_up_kbps\n",
     );
     for s in samples {
         out.push_str(&format!(
-            "{},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{:.1},{:.1}\n",
+            "{},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{},{}\n",
             s.ts_ms,
             s.temp,
             s.cpu,
@@ -441,8 +512,8 @@ fn format_csv(samples: &[HistorySample]) -> String {
             s.fan_rpm,
             s.sys_power,
             s.gpu_pct,
-            s.net_down_kbps,
-            s.net_up_kbps
+            s.net_down_kbps.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            s.net_up_kbps.map(|v| format!("{v:.1}")).unwrap_or_default()
         ));
     }
     out
@@ -530,8 +601,8 @@ mod tests {
             fan_rpm: 1800.0,
             sys_power: 22.5,
             gpu_pct: 30.0,
-            net_down_kbps: 100.0,
-            net_up_kbps: 20.0,
+            net_down_kbps: Some(100.0),
+            net_up_kbps: Some(20.0),
         }
     }
 
@@ -547,6 +618,90 @@ mod tests {
         assert_eq!(payload_1h.samples.len(), 1);
         assert_eq!(payload_1h.samples[0].temp, 94.5);
         assert_eq!(payload_1h.samples[0].cpu, 88.0);
+    }
+
+    #[test]
+    fn missing_network_readings_round_trip_and_do_not_replace_measured_zero() {
+        let base = 1_700_000_000_000_u64;
+        let mut missing = mk_sample(base + 1_000, 60.0, 20.0);
+        missing.net_down_kbps = None;
+        missing.net_up_kbps = None;
+        let mut idle = missing.clone();
+        idle.ts_ms += 1000;
+        idle.net_down_kbps = Some(0.0);
+        idle.net_up_kbps = Some(0.0);
+        for reading in [&missing, &idle] {
+            let json = serde_json::to_string(reading).unwrap();
+            assert_eq!(serde_json::from_str::<HistorySample>(&json).unwrap(), *reading);
+        }
+        assert!(format_csv(&[missing.clone()]).ends_with(",,\n"));
+        assert!(format_csv(&[idle.clone()]).ends_with(",0.0,0.0\n"));
+        let store = TelemetryHistoryStore::default();
+        store.record_sample(missing.clone());
+        assert_eq!(store.get_payload("1h").samples[0].net_down_kbps, None);
+        store.record_sample(idle);
+        missing.ts_ms += 2000;
+        store.record_sample(missing);
+        assert_eq!(store.get_payload("1h").samples[0].net_down_kbps, Some(0.0));
+    }
+
+    #[test]
+    fn persisted_network_gaps_are_compatible_with_numeric_history() {
+        #[derive(Deserialize, Serialize)]
+        struct LegacySample {
+            ts_ms: u64,
+            temp: f64,
+            cpu: f64,
+            mem_pct: f64,
+            fan_rpm: f64,
+            sys_power: f64,
+            gpu_pct: f64,
+            net_down_kbps: f64,
+            net_up_kbps: f64,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyHistory {
+            buckets_1h: Vec<LegacySample>,
+            buckets_24h: Vec<LegacySample>,
+            buckets_7d: Vec<LegacySample>,
+            recent_sessions: Vec<RecordedSessionSummary>,
+        }
+
+        let store = TelemetryHistoryStore::default();
+        let mut sample = mk_sample(now_ms(), 60.0, 20.0);
+        sample.net_down_kbps = None;
+        sample.net_up_kbps = Some(0.0);
+        store.toggle_recording(true, None);
+        store.record_sample(sample.clone());
+        store.toggle_recording(false, None);
+
+        let snapshot = snapshot_persisted(&store.inner.lock().unwrap());
+        let json = serde_json::to_value(snapshot).unwrap();
+        let old: LegacyHistory = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.recent_sessions.len(), 1);
+        for bucket in [&old.buckets_1h, &old.buckets_24h, &old.buckets_7d] {
+            assert_eq!(bucket.len(), 1);
+            assert_eq!(bucket[0].net_down_kbps, 0.0);
+            assert_eq!(bucket[0].net_up_kbps, 0.0);
+        }
+
+        let decoded: PersistedTelemetryHistory = serde_json::from_value(json).unwrap();
+        assert_eq!(HistorySample::from(decoded.buckets_1h[0].clone()), sample);
+        let legacy_sample = serde_json::to_value(&old.buckets_1h[0]).unwrap();
+        let decoded: PersistedSample = serde_json::from_value(legacy_sample).unwrap();
+        assert_eq!(HistorySample::from(decoded).net_down_kbps, Some(0.0));
+
+        let interim = serde_json::json!({
+            "buckets_1h": [&sample],
+            "buckets_24h": [&sample],
+            "buckets_7d": [&sample],
+            "recent_sessions": old.recent_sessions,
+        });
+        let error = serde_json::from_value::<LegacyHistory>(interim.clone()).err().unwrap();
+        assert!(error.to_string().contains("invalid type: null, expected f64"), "{error}");
+        let decoded: PersistedTelemetryHistory = serde_json::from_value(interim).unwrap();
+        assert_eq!(HistorySample::from(decoded.buckets_1h[0].clone()), sample);
     }
 
     #[test]
@@ -567,8 +722,8 @@ mod tests {
                 fan_rpm: 2400.0,
                 sys_power: 35.0,
                 gpu_pct: 40.0,
-                net_down_kbps: 10.0,
-                net_up_kbps: 5.0,
+                net_down_kbps: Some(10.0),
+                net_up_kbps: Some(5.0),
             });
             store.toggle_recording(false, None);
 
@@ -581,8 +736,8 @@ mod tests {
                 fan_rpm: 2000.0,
                 sys_power: 28.0,
                 gpu_pct: 35.0,
-                net_down_kbps: 10.0,
-                net_up_kbps: 5.0,
+                net_down_kbps: Some(10.0),
+                net_up_kbps: Some(5.0),
             });
             let payload = store.toggle_recording(false, None);
             let cmp = payload.comparison.expect("expected A/B comparison");

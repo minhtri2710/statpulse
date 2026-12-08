@@ -1,7 +1,8 @@
+use crate::navigation::AppTab;
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::shell::AppState;
-use crate::theme::layout_window_size;
-use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use crate::workspace;
+use rune::{AppHandle, Display, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
 };
@@ -58,6 +59,10 @@ pub const MENU_BAR_STYLES: &[(&str, &str, MenuBarStyle)] = &[
         MenuBarStyle::BatteryIcon,
     ),
 ];
+
+pub fn menu_on_primary_click(layout: LayoutDensity) -> bool {
+    layout == LayoutDensity::DynamicIsland
+}
 
 pub fn format_tray_status_line(data: &LiveData) -> String {
     let unit = data.preferences.temperature_unit;
@@ -125,31 +130,17 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
             if data.dust_blast_secs > 0 {
                 TrayItem::action("fan_dust_blast_stop", "Stop Dust Blast")
             } else {
-                TrayItem::action("fan_dust_blast", "Dust Blast (Max Fans 15s)")
+                TrayItem::action("fan_dust_blast", "Dust Blast (Max Fans 15s)…")
             },
         ],
     )
     .enabled(prefs.enabled_features.fans);
 
     let layout_submenu = TrayItem::submenu(
-        "Layout",
-        [
-            TrayItem::check(
-                "layout_comfortable",
-                "Comfortable (420×700)",
-                prefs.layout_density == LayoutDensity::Comfortable,
-            ),
-            TrayItem::check(
-                "layout_compact",
-                "Compact (410×640)",
-                prefs.layout_density == LayoutDensity::Compact,
-            ),
-            TrayItem::check(
-                "layout_dynamic_island",
-                "Dynamic Island",
-                prefs.layout_density == LayoutDensity::DynamicIsland,
-            ),
-        ],
+        workspace::TITLE,
+        workspace::MODES.iter().map(|mode| {
+            TrayItem::check(mode.id, mode.label, prefs.layout_density == mode.density)
+        }),
     );
 
     let style_submenu = TrayItem::submenu("Menu Bar Style", style_items);
@@ -210,7 +201,7 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     let maint_submenu = TrayItem::submenu(
         "Maintenance",
         [
-            TrayItem::action("maint_cleanup_orphans", "Clean Orphaned Dev Servers"),
+            TrayItem::action("maint_cleanup_orphans", "Clean Orphaned Dev Servers…"),
             TrayItem::action("maint_flush_dns", "Flush DNS Cache"),
             TrayItem::action("maint_purge_ram", "Purge Inactive RAM"),
         ],
@@ -220,14 +211,18 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     vec![
         TrayItem::action("status_line", format_tray_status_line(data)).enabled(false),
         TrayItem::Separator,
-        TrayItem::action(
-            "show",
-            if window_visible {
-                "Hide StatPulse"
-            } else {
-                "Show StatPulse"
-            },
-        ),
+        if menu_on_primary_click(prefs.layout_density) {
+            TrayItem::action("settings", "Settings…")
+        } else {
+            TrayItem::action(
+                "show",
+                if window_visible {
+                    "Hide StatPulse"
+                } else {
+                    "Show StatPulse"
+                },
+            )
+        },
         TrayItem::Separator,
         thermal_submenu,
         layout_submenu,
@@ -363,7 +358,8 @@ pub fn build_tray(
     app_handle: AppHandle<AppState>,
     tray_slot: &Arc<Mutex<Option<Tray>>>,
 ) -> Result<Tray, rune::TrayError> {
-    let initial = runtime.snapshot_live();
+    let mut initial = runtime.snapshot_live();
+    initial.preferences.layout_density = runtime.layout_density();
     let spec = TraySpec::new(
         statpulse_core::BUNDLE_ID,
         menu_bar::format_temperature(
@@ -373,7 +369,8 @@ pub fn build_tray(
         presentation_tray_icon(&initial),
     )
     .tooltip("StatPulse — macOS System, Developer & Thermal Monitor")
-    .menu(build_tray_menu(&initial, false));
+    .menu_on_primary_click(menu_on_primary_click(initial.preferences.layout_density))
+    .menu(build_tray_menu(&initial, app_handle.is_visible()));
 
     let rt = runtime.clone();
     let app = app_handle.clone();
@@ -390,11 +387,12 @@ pub fn handle_tray_event(
     tray_slot: &Arc<Mutex<Option<Tray>>>,
 ) {
     match event {
-        TrayEvent::Activate { .. } => {
+        TrayEvent::Activate { .. } if !menu_on_primary_click(runtime.layout_density()) => {
             toggle_popover_window(runtime, app_handle, tray_slot);
         }
         TrayEvent::MenuOpened => {
-            let data = runtime.snapshot_live();
+            let mut data = runtime.snapshot_live();
+            data.preferences.layout_density = runtime.layout_density();
             let visible = runtime.window_visible.load(Ordering::Relaxed);
             if let Ok(guard) = tray_slot.lock() {
                 if let Some(tray) = guard.as_ref() {
@@ -410,6 +408,15 @@ pub fn handle_tray_event(
             "show" => {
                 toggle_popover_window(runtime, app_handle, tray_slot);
             }
+            "settings" => {
+                app_handle.update(|state, _| state.active_tab = AppTab::Settings);
+                if app_handle.is_visible() {
+                    runtime.collapse_island();
+                    app_handle.open();
+                } else {
+                    toggle_popover_window(runtime, app_handle, tray_slot);
+                }
+            }
             "policy_system_auto" | "policy_quiet" | "policy_performance" | "policy_custom" => {
                 let mode = match id.as_str() {
                     "policy_system_auto" => ThermalPolicyMode::SystemAuto,
@@ -422,10 +429,16 @@ pub fn handle_tray_event(
                     let _ = rt.select_thermal_mode(mode);
                 });
             }
-            "fan_dust_blast" => {
-                let rt = runtime.clone();
-                std::thread::spawn(move || {
-                    let _ = rt.start_dust_blast();
+            "fan_dust_blast" | "maint_cleanup_orphans" => {
+                if !app_handle.is_visible() {
+                    toggle_popover_window(runtime, app_handle, tray_slot);
+                }
+                app_handle.update(move |s, _| {
+                    if id == "fan_dust_blast" {
+                        s.start_dust_blast();
+                    } else {
+                        s.cleanup_orphaned_dev_servers();
+                    }
                 });
             }
             "fan_dust_blast_stop" => {
@@ -470,27 +483,17 @@ pub fn handle_tray_event(
                     });
                 }
             }
-            "maint_cleanup_orphans" | "maint_flush_dns" | "maint_purge_ram" => {
+            "maint_flush_dns" | "maint_purge_ram" => {
                 let rt = runtime.clone();
                 std::thread::spawn(move || {
                     rt.run_maintenance(&id);
                 });
             }
-            "layout_comfortable" | "layout_compact" | "layout_dynamic_island" => {
-                let density = match id.as_str() {
-                    "layout_compact" => LayoutDensity::Compact,
-                    "layout_dynamic_island" => LayoutDensity::DynamicIsland,
-                    _ => LayoutDensity::Comfortable,
-                };
+            id if let Some(mode) = workspace::MODES.iter().find(|mode| mode.id == id) => {
                 let rt = runtime.clone();
-                let app = app_handle.clone();
                 std::thread::spawn(move || {
                     let _ = rt.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                        value: density,
-                    });
-                    let (w, h) = layout_window_size(density);
-                    app.update(move |_, tx| {
-                        tx.resize_window((w, h));
+                        value: mode.density,
                     });
                 });
             }
@@ -535,27 +538,99 @@ fn toggle_popover_window(
         app_handle.hide();
     } else {
         runtime.window_visible.store(true, Ordering::SeqCst);
-        if let Ok(guard) = tray_slot.lock() {
-            if let Some(tray) = guard.as_ref() {
+        runtime.collapse_island();
+        let tray_rect = tray_slot.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|tray| {
                 tray.set_highlighted(true);
-                if let Some([tx, ty, tw, th]) = tray.rect() {
-                    let density = runtime.snapshot_live().preferences.layout_density;
-                    let (win_w, _) = layout_window_size(density);
-                    // Position centered below the tray button in physical pixels (approx 2x scale fallback
-                    // if scale isn't directly queried here; Phase 4 refines multi-display positioning).
-                    let scale = rune::primary_display_scale().unwrap_or(2.0).max(1.0);
-                    let phys_w = (win_w * scale).round() as i32;
-                    let x = tx + (tw - phys_w) / 2;
-                    let y = ty + th + (6.0 * scale).round() as i32;
-                    app_handle.set_position((x.max(0), y.max(0)));
-                }
-            }
+                tray.rect()
+            })
+        });
+        let displays = rune::displays();
+        if let Some(display) = tray_display(&displays, tray_rect) {
+            let size = runtime.popover_size();
+            *runtime.tray_open_frame.lock().unwrap() =
+                Some(popover_frame(display, tray_rect, size));
         }
         app_handle.open();
         let rt = runtime.clone();
         std::thread::spawn(move || {
             rt.refresh_now();
         });
+    }
+}
+
+fn tray_display(displays: &[Display], tray: Option<[i32; 4]>) -> Option<&Display> {
+    let primary = displays.iter().find(|d| d.primary).or(displays.first())?;
+    #[cfg(target_os = "macos")]
+    {
+        let pointer = objc2_app_kit::NSEvent::mouseLocation();
+        let [_, top, _, height] = primary.native_bounds();
+        let pointer_y = top + height - pointer.y;
+        if let Some(display) = displays
+            .iter()
+            .find(|d| contains_point(d.native_bounds(), pointer.x, pointer_y))
+        {
+            return Some(display);
+        }
+    }
+    tray.and_then(|rect| displays.iter().find(|d| tray_anchor(d, rect).is_some()))
+        .or(Some(primary))
+}
+
+fn contains_point([x, y, w, h]: [f64; 4], px: f64, py: f64) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
+}
+
+fn tray_anchor(display: &Display, [x, y, w, h]: [i32; 4]) -> Option<(f64, f64)> {
+    let center_x = (f64::from(x) + f64::from(w) / 2.0) / display.scale;
+    let center_y = (f64::from(y) + f64::from(h) / 2.0) / display.scale;
+    contains_point(display_bounds_in_points(display), center_x, center_y)
+        .then_some((center_x, (f64::from(y) + f64::from(h)) / display.scale))
+}
+
+fn display_bounds_in_points(display: &Display) -> [f64; 4] {
+    #[cfg(target_os = "macos")]
+    if display.id.is_some() {
+        return display.native_bounds();
+    }
+    let (x, y) = display.position;
+    let (w, h) = display.size;
+    [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]
+        .map(|value| value / display.scale)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PopoverFrame {
+    pub position: (f64, f64),
+    pub size: (f32, f32),
+}
+
+fn popover_frame(display: &Display, tray: Option<[i32; 4]>, size: (f32, f32)) -> PopoverFrame {
+    let ((x, y), (w, h)) = display.work_area();
+    let to_points = |value| value / display.scale;
+    let area = [
+        to_points(f64::from(x)),
+        to_points(f64::from(y)),
+        to_points(f64::from(w)),
+        to_points(f64::from(h)),
+    ];
+    let anchor = tray.and_then(|rect| tray_anchor(display, rect));
+    fit_popover(area, anchor, size)
+}
+
+fn fit_popover(
+    [left, top, usable_w, usable_h]: [f64; 4],
+    anchor: Option<(f64, f64)>,
+    size: (f32, f32),
+) -> PopoverFrame {
+    let width = f64::from(size.0).min(usable_w);
+    let height = f64::from(size.1).min(usable_h);
+    let (anchor_x, anchor_y) = anchor.unwrap_or((left + usable_w / 2.0, top));
+    let x = (anchor_x - width / 2.0 - left).clamp(0.0, usable_w - width) + left;
+    let y = (anchor_y + 6.0 - top).clamp(0.0, usable_h - height) + top;
+    PopoverFrame {
+        position: (x, y),
+        size: (width as f32, height as f32),
     }
 }
 
@@ -572,6 +647,48 @@ mod tests {
     use super::*;
     use crate::runtime::headless_fixture;
 
+    #[test]
+    fn popover_clamps_at_right_and_bottom_in_display_points() {
+        let frame = fit_popover(
+            [0.0, 38.0, 980.0, 720.0],
+            Some((950.0, 350.0)),
+            (560.0, 680.0),
+        );
+        assert_eq!(
+            frame,
+            PopoverFrame {
+                position: (420.0, 78.0),
+                size: (560.0, 680.0),
+            }
+        );
+    }
+
+    #[test]
+    fn popover_shrinks_to_fit_the_usable_display() {
+        assert_eq!(
+            fit_popover([72.0, 28.0, 540.0, 600.0], None, (560.0, 680.0)),
+            PopoverFrame {
+                position: (72.0, 28.0),
+                size: (540.0, 600.0),
+            }
+        );
+    }
+
+    #[test]
+    fn popover_keeps_negative_desktop_coordinates_on_secondary_display() {
+        assert_eq!(
+            fit_popover(
+                [-1440.0, -272.0, 1440.0, 860.0],
+                Some((-100.0, -272.0)),
+                (560.0, 680.0)
+            ),
+            PopoverFrame {
+                position: (-560.0, -266.0),
+                size: (560.0, 680.0),
+            }
+        );
+    }
+
     fn collect_ids(items: &[TrayItem], out: &mut Vec<String>) {
         for item in items {
             match item {
@@ -581,6 +698,28 @@ mod tests {
                     collect_ids(std::slice::from_ref(item.as_ref()), out);
                 }
                 TrayItem::Separator | _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn island_primary_click_uses_the_menu_with_explicit_settings_access() {
+        let mut data = headless_fixture();
+        for layout in [
+            LayoutDensity::Comfortable,
+            LayoutDensity::Compact,
+            LayoutDensity::DynamicIsland,
+        ] {
+            data.preferences.layout_density = layout;
+            let island = layout == LayoutDensity::DynamicIsland;
+            assert_eq!(menu_on_primary_click(layout), island);
+            for visible in [false, true] {
+                let mut ids = Vec::new();
+                collect_ids(&build_tray_menu(&data, visible), &mut ids);
+                let has = |id: &str| ids.iter().any(|item| item == id);
+                assert_eq!(has("settings"), island);
+                assert_eq!(has("show"), !island);
+                assert!(has("layout_comfortable") && has("layout_compact") && has("quit"));
             }
         }
     }

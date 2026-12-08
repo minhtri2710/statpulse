@@ -376,7 +376,7 @@ pub fn palette_for(
             border: rgba(122, 162, 247, 0.34),
             card_border: rgba(122, 162, 247, 0.18),
             text: hex(0xC0CAF5),
-            text_secondary: hex(0x787C99),
+            text_secondary: hex(0x9296B0),
             text_tertiary: hex(0xA9B1D6),
             accent: hex(0x7AA2F7),
             good: hex(0x9ECE6A),
@@ -394,7 +394,7 @@ pub fn palette_for(
             border: rgba(136, 192, 208, 0.32),
             card_border: rgba(216, 222, 233, 0.14),
             text: hex(0xECEFF4),
-            text_secondary: hex(0x9AA5B5),
+            text_secondary: hex(0xABB5C4),
             text_tertiary: hex(0xD8DEE9),
             accent: hex(0x88C0D0),
             good: hex(0xA3BE8C),
@@ -491,6 +491,24 @@ pub fn layout_window_size(density: LayoutDensity) -> (f32, f32) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn secondary_text_meets_minimum_contrast_on_dark_theme_surfaces() {
+        let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        for &look in all_looks() {
+            for load in [ThermalLoad::Cool, ThermalLoad::Warm, ThermalLoad::Hot] {
+                let p = palette_for(look, ChartPalette::Default, load);
+                for p in [p, p.island_oled()] {
+                    for surface in [p.bg, p.rail, p.card, p.surface] {
+                        for text in [p.text_secondary, p.text_tertiary] {
+                            let ratio = (luminance(text) + 0.05) / (luminance(surface) + 0.05);
+                            assert!(ratio >= 4.5, "{look:?}: contrast {ratio}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_18_looks_resolve_distinct_palettes() {

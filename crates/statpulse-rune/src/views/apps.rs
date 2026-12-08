@@ -1,8 +1,10 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{
-    action_chip, card, format_memory_mb, format_rate_bps, kv_row, section_head, text_style,
+    DETAIL_SIZE, SPACE_SM, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page, section_head,
+    text_style,
 };
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
@@ -106,7 +108,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .build(kit),
         );
 
-    let mut root = col().key("apps-root").w_full().gap(10.0).child(controls_card);
+    let mut root = page("apps-root").child(controls_card);
 
     // 2. Orphaned dev servers alert banner
     if !orphaned.is_empty() {
@@ -162,13 +164,25 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 3. Running process list
     let mut list_card = card("apps-list-card", palette);
+    let process_status = Status::telemetry(data, |s| &s.top_processes, "No process sample yet. Press ⌘R to retry.");
+    let has_status = process_status.is_some();
+    if let Some(status) = process_status {
+        list_card = list_card.child(status.render("apps-process-status", palette));
+    }
     if processes.is_empty() {
-        list_card = list_card.child(
-            text("No matching processes")
+        if !has_status || !data.processes().is_empty() {
+            list_card = list_card.child(
+            text(if s.apps_search.text.trim().is_empty() {
+                "No processes reported. Press ⌘R to refresh."
+            } else {
+                "No processes match this search. Try another name or clear the search."
+            })
                 .key("apps-empty-txt")
+                .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_tertiary),
-        );
+            );
+        }
     } else {
         for (idx, p) in processes.into_iter().take(18).enumerate() {
             let pid = p.primary_pid;
@@ -193,11 +207,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
             let mut title_row = row()
                 .key(format!("apps-title-row-{idx}"))
+                .shrink()
                 .gap(5.0)
                 .center_y()
                 .child(
                     text(&p.name)
                         .key(format!("apps-name-{idx}"))
+                        .shrink()
+                        .wrap_anywhere()
                         .font(text_style(11.0, 600.0, palette))
                         .color(palette.text),
                 );
@@ -261,6 +278,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         row()
                             .key(format!("apps-top-{idx}"))
                             .w_full()
+                            .flex_wrap()
+                            .gap(SPACE_SM)
                             .justify_between()
                             .center_y()
                             .child(title_row)
@@ -274,7 +293,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             format_memory_mb(mem_mb)
                         ))
                         .key(format!("apps-stats-{idx}"))
-                        .font(text_style(9.5, 400.0, palette))
+                        .wrap()
+                        .font(text_style(DETAIL_SIZE, 400.0, palette))
                         .color(palette.text_secondary),
                     ),
             );
