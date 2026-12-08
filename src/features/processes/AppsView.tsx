@@ -361,9 +361,9 @@ export const AppsView = ({
                                 )}
 
                                 {inspection.open_files.length > 0 && (
-                                  <div className="flex flex-col gap-0.5 text-[9px] text-[var(--sec)] max-h-20 overflow-y-auto bg-black/25 p-1.5 rounded">
+                                  <div className="space-y-1 text-[9px] leading-normal text-[var(--sec)] max-h-28 overflow-y-auto bg-black/25 p-1.5 rounded">
                                     {inspection.open_files.map((f, fi) => (
-                                      <div key={fi} className="truncate">
+                                      <div key={fi} className="truncate" title={f}>
                                         {f}
                                       </div>
                                     ))}

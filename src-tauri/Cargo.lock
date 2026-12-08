@@ -3144,6 +3144,27 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "statpulse"
 version = "1.8.3"
 dependencies = [
+ "libc",
+ "plist",
+ "rustix",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "statpulse-core",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "tauri-plugin-positioner",
+ "tempfile",
+ "tokio",
+ "ts-rs",
+]
+
+[[package]]
+name = "statpulse-core"
+version = "1.8.3"
+dependencies = [
  "cc",
  "libc",
  "plist",
@@ -3152,10 +3173,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tauri",
- "tauri-build",
- "tauri-plugin-opener",
- "tauri-plugin-positioner",
  "tempfile",
  "tokio",
  "ts-rs",

@@ -1,0 +1,25 @@
+[package]
+name = "statpulse-core"
+version = "1.8.3"
+description = "Core hardware telemetry, thermal policy, fan actuation, and macOS system services for StatPulse"
+authors = ["beowulf"]
+edition = "2021"
+
+[build-dependencies]
+cc = "1.0"
+serde_json = "1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+tempfile = "3"
+sha2 = "0.10"
+semver = "1"
+plist = "1"
+tokio = { version = "1", features = ["full"] }
+ts-rs = "12"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }

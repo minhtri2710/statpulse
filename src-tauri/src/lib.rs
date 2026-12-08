@@ -1,27 +1,12 @@
-mod agent_hooks;
-mod alerts;
-mod app_update;
-mod application_preferences;
-mod awake;
-mod charge_policy;
-mod clock;
-pub mod fan_actuation;
-mod hardware_telemetry;
-mod macos_bridge;
-pub mod mcp;
-mod menu_bar;
+pub use statpulse_core::{
+    agent_hooks, alerts, app_update, application_preferences, awake, charge_policy, clock,
+    fan_actuation, hardware_telemetry, macos_bridge, mcp, menu_bar, poll_island_bluetooth, ports,
+    power_management, proc_info, profile_files, prometheus_server, smc, system_extras,
+    telemetry_history, telemetry_snapshot, thermal_policy, tray_telemetry_snapshot,
+};
 mod native_window;
 #[cfg(test)]
 mod perf_probe;
-mod ports;
-mod power_management;
-mod proc_info;
-mod profile_files;
-mod prometheus_server;
-mod smc;
-mod system_extras;
-mod telemetry_history;
-mod thermal_policy;
 mod tray_menu;
 
 use application_preferences::adapters::MacLoginItem;
@@ -111,22 +96,6 @@ async fn blocking_command<T: Send + 'static>(
 #[tauri::command]
 async fn fan_actuation_status() -> Result<FanActuationStatus, String> {
     blocking_command(|| Ok(client::status())).await
-}
-
-pub(crate) fn telemetry_snapshot() -> HardwareTelemetrySnapshot {
-    hardware_telemetry::capture_now(client::cached_status())
-}
-
-pub(crate) fn tray_telemetry_snapshot(include_processes: bool) -> HardwareTelemetrySnapshot {
-    if include_processes {
-        hardware_telemetry::capture_now(client::cached_status())
-    } else {
-        hardware_telemetry::capture_tray_now(client::cached_status())
-    }
-}
-
-pub(crate) fn poll_island_bluetooth() -> Vec<system_extras::BluetoothDeviceItem> {
-    system_extras::collect_bluetooth_devices()
 }
 
 #[tauri::command]
@@ -1501,7 +1470,10 @@ pub fn run() {
                 agent_hooks::resolve_hook_socket_path(Some(&app_data_dir)),
             ));
             _app.manage(hooks_state.clone());
-            agent_hooks::spawn_hook_server(hooks_state.clone());
+            agent_hooks::spawn_hook_server(
+                hooks_state.clone(),
+                tauri::async_runtime::handle().inner(),
+            );
             let preferences =
                 ApplicationPreferencesModule::load(profile_files.clone(), login_item.clone())?;
             let (telemetry_interval, mut telemetry_interval_updates) =
@@ -1554,6 +1526,7 @@ pub fn run() {
             let prometheus_manager = Arc::new(prometheus_server::PrometheusServerManager::new(
                 initial_prefs.prometheus_exporter_enabled,
                 initial_prefs.prometheus_exporter_port,
+                tauri::async_runtime::handle().inner(),
             ));
             _app.manage(prometheus_manager);
             let awake_state = Arc::new(Mutex::new(awake::KeepAwakeManager::with_rules(
@@ -2179,13 +2152,14 @@ fn build_history_sample(
         })
         .unwrap_or(0.0);
     let (net_down_kbps, net_up_kbps) = extras
+        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
         .map(|e| {
             (
-                e.network.rx_bytes_per_sec / 1024.0,
-                e.network.tx_bytes_per_sec / 1024.0,
+                Some(e.network.rx_bytes_per_sec / 1024.0),
+                Some(e.network.tx_bytes_per_sec / 1024.0),
             )
         })
-        .unwrap_or((0.0, 0.0));
+        .unwrap_or((None, None));
 
     telemetry_history::HistorySample {
         ts_ms: snap.captured_at_unix_ms,
