@@ -17,7 +17,7 @@ use statpulse_core::application_preferences::contract::{
     LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
-use statpulse_core::awake::{self, AwakeStatus, KeepAwakeManager, SleepAssertion};
+use statpulse_core::awake::{self, AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
 use statpulse_core::charge_policy::{self, ChargePolicyRuntime};
 use statpulse_core::clock;
 use statpulse_core::fan_actuation::{client, installer};
@@ -896,6 +896,30 @@ fn periodic_charge_policy_active(
     prefs.enabled || prefs.heat_protection_enabled || runtime.last_applied_enabled == Some(false)
 }
 
+fn reevaluate_awake_rules(
+    awake: &Mutex<KeepAwakeManager>,
+    enabled: bool,
+    observe: impl FnOnce(&KeepAwakeRules) -> RuleConditions,
+) {
+    let rules = awake.lock().unwrap().rules();
+    if !rules.any_enabled() {
+        return;
+    }
+    let conditions = if enabled {
+        observe(&rules)
+    } else {
+        RuleConditions {
+            on_ac: false,
+            dev_ports: 0,
+            ai_active: false,
+        }
+    };
+    let mut manager = awake.lock().unwrap();
+    if manager.rules() == rules {
+        let _ = manager.evaluate_rules(conditions);
+    }
+}
+
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
@@ -1225,6 +1249,10 @@ impl StatPulseRuntime {
 
         let history_window = self.live.lock().unwrap().history_window.clone();
         let history_payload = self.history_store.get_payload(&history_window);
+
+        if tick.is_multiple_of(4) {
+            reevaluate_awake_rules(&self.awake, prefs.enabled_features.awake, RuleConditions::observe);
+        }
 
         let ports_update = if tick.is_multiple_of(3) {
             Some(ports::list_listening_ports_fast().unwrap_or_default())
@@ -2273,6 +2301,24 @@ impl StatPulseRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_awake_observation_skips_disabled_rules_and_discards_stale_conditions() {
+        let rules = KeepAwakeRules {
+            while_on_ac: true,
+            ..Default::default()
+        };
+        let awake = Mutex::new(KeepAwakeManager::with_rules(rules));
+        reevaluate_awake_rules(&awake, false, |_| panic!("disabled feature must not probe"));
+        reevaluate_awake_rules(&awake, true, |observed_rules| {
+            assert_eq!(*observed_rules, rules);
+            awake.lock().unwrap().change_rules(|r| r.while_ports_active = true);
+            RuleConditions { on_ac: true, dev_ports: 0, ai_active: false }
+        });
+        let mut manager = awake.lock().unwrap();
+        assert!(manager.rules().while_ports_active);
+        assert!(!manager.is_active_fast());
+    }
 
     #[test]
     fn periodic_charge_policy_runs_for_heat_protection_and_to_release_a_hold() {
