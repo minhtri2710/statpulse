@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
@@ -59,11 +60,13 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         palette,
     ));
 
+    if let Some(status) = Status::telemetry(data, |s| &s.battery, "No battery detected. Desktop Macs may not have one.") {
+        power_card = power_card.child(status.render("dev-battery-status", palette));
+    }
     if let Some(dev) = &data.devices {
         let bh = &dev.battery_health;
-        let health_pct = bh.health_percent.unwrap_or(100);
-        power_card = power_card
-            .child(
+        if let Some(health_pct) = bh.health_percent {
+            power_card = power_card.child(
                 el().key("dev-health-prog").w_full().child(
                     Progress::new(Some((f32::from(health_pct) / 100.0).clamp(0.0, 1.0)))
                         .label("Battery Health")
@@ -71,7 +74,14 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         .value_text(format!("{health_pct}%"))
                         .build(kit),
                 ),
-            )
+            );
+        } else if data.battery().is_some() {
+            power_card = power_card.child(kv_row(
+                "dev-health-unknown", "Battery Health", "Not reported",
+                palette.text_secondary, palette,
+            ));
+        }
+        power_card = power_card
             .child(kv_row(
                 "dev-cap-mah",
                 "Capacity (Nominal / Design)",
@@ -122,7 +132,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .unwrap_or_else(|| "—".into()),
             )
         } else {
-            "On Battery Power".into()
+                if data.battery().is_some() { "On Battery Power" } else { "Not reported" }.into()
         };
         power_card = power_card.child(kv_row(
             "dev-charger",

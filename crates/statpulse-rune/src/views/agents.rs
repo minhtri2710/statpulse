@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
@@ -131,7 +132,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
     root = root.child(bridge_card);
 
     let Some(extras) = &data.extras else {
-        return root;
+        return root.child(card("agents-sessions-card", palette).child(
+            Status::Waiting.render("agents-source-status", palette),
+        ));
     };
 
     // 3. AI Token Usage & Cost
@@ -190,7 +193,12 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         None,
         palette,
     ));
-    if extras.agents.is_empty() {
+    let status = Status::sampled(extras.agent_sample, "Could not inspect running processes for AI coding agents.");
+    let has_status = status.is_some();
+    if let Some(status) = status {
+        sessions_card = sessions_card.child(status.render("agents-source-status", palette));
+    }
+    if extras.agents.is_empty() && !has_status {
         sessions_card = sessions_card.child(
             text("No running AI coding agents detected")
                 .key("agents-sessions-empty")

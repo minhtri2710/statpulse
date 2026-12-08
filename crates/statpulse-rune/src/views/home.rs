@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::navigation::AppTab;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
@@ -309,7 +310,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         );
 
     // 2. Hero Thermal & Segmented Policy Card
-    let hero_card = card("home-thermals", palette)
+    let thermal_status = Status::telemetry(data, |s| &s.temperatures, "No temperature sensors reported.");
+    let mut hero_card = card("home-thermals", palette)
         .child(
             row()
                 .key("home-hero-top")
@@ -352,7 +354,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 ),
                         ),
                 )
-                .child(
+                .child(if thermal_status.is_none() {
                     el().key("home-thermals-badge").child(
                         Badge::new(match load {
                             ThermalLoad::Cool => "Nominal",
@@ -365,8 +367,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             ThermalLoad::Hot => BadgeVariant::Danger,
                         })
                         .build(kit),
-                    ),
-                ),
+                    )
+                } else {
+                    el()
+                }),
         )
         .child(
             row()
@@ -406,6 +410,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     palette,
                 )),
         );
+
+    if let Some(status) = thermal_status {
+        hero_card = hero_card.child(status.render("home-temperature-status", palette));
+    }
 
     // 3. 2x3 Bento Grid with Sparklines
     let total_cpu_pct = data

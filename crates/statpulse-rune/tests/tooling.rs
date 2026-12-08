@@ -107,3 +107,23 @@ fn home_prioritizes_attention_after_current_thermal_status() {
         assert!(y("home-attention") < y("home-metrics"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unavailable_and_stale_sources_explain_what_to_do() {
+    for (scene, status, badge) in [
+        ("home-no-smc", "home-temperature-status", "Unavailable"),
+        ("fans-no-helper", "fans-helper-status", "Helper required"),
+        ("network-stale", "net-source-status", "Stale"),
+    ] {
+        let tree = scene_elements(scene);
+        let elements = tree["elements"].as_array().unwrap();
+        let element = |suffix: &str| {
+            let key = format!("{status}-{suffix}");
+            elements.iter().find(|e| e["key"] == key).unwrap()
+        };
+        assert_eq!(element("badge")["text"], badge);
+        assert!(element("reason")["text"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(element("action")["role"], "button");
+    }
+}

@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
@@ -7,16 +8,13 @@ use rune_kit::{Badge, BadgeVariant, Kit, LineChart};
 
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let Some(extras) = &data.extras else {
-        return card("net-loading", palette).child(
-            text("Collecting network, Wi-Fi, Tailscale, and tunnel metrics...")
-                .key("net-loading-txt")
-                .font(text_style(11.0, 400.0, palette))
-                .color(palette.text_secondary),
-        );
+        return card("net-loading", palette).child(Status::Waiting.render("net-source-status", palette));
     };
 
     let net = &extras.network;
-    let interface_label = if net.interface.is_empty() {
+    let interface_label = if net.counter_sample.is_none_or(|sample| sample.is_err()) {
+        "No reading"
+    } else if net.local_ip == "Offline" {
         "Offline"
     } else {
         net.interface.as_str()
@@ -50,7 +48,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(
             el().key("net-iface-badge").child(
                 Badge::new(interface_label)
-                    .variant(if net.interface.is_empty() {
+                    .variant(if interface_label != net.interface {
                         BadgeVariant::Danger
                     } else {
                         BadgeVariant::Success
@@ -124,6 +122,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     // 2. Network history chart (from history_samples)
+    if let Some(status) = Status::sampled(net.counter_sample, "Could not read the network interface counters.")
+        .or_else(|| (net.local_ip == "Offline").then_some(Status::Offline))
+    {
+        summary_card = summary_card.child(status.render("net-source-status", palette));
+    }
     let chart_card = if data.history_samples.len() >= 2 {
         let labels: Vec<String> = (0..data.history_samples.len())
             .map(|i| format!("{}", i + 1))

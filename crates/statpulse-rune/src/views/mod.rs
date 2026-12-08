@@ -9,6 +9,7 @@ pub mod home;
 pub mod network;
 pub mod ports;
 pub mod settings;
+mod source_status;
 pub mod system;
 pub mod volume;
 

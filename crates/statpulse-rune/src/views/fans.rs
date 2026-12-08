@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
@@ -6,7 +7,7 @@ use rune::{
     Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text,
 };
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
-use statpulse_core::hardware_telemetry::contract::{Availability, FanActuationStatus, FanMode};
+use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
 
@@ -213,48 +214,26 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut fans_card = card("fans-controls-card", palette).child(section_head(
         "fans-controls-head",
         format!("Fans ({})", fans.len()),
-        Some(match data.fan_actuation_status {
-            FanActuationStatus::Ready => el().key("fans-daemon-ok").child(
+        matches!(data.fan_actuation_status, FanActuationStatus::Ready).then(|| {
+            el().key("fans-daemon-ok").child(
                 Badge::new("Actuation Ready")
                     .variant(BadgeVariant::Success)
                     .build(kit),
-            ),
-            _ => action_chip(
-                "fans-install-helper",
-                "Install Helper",
-                false,
-                Some(palette.warn),
-                palette,
-                |s| s.install_fan_actuation_helper(),
-            ).help("Install the fan-control helper from the packaged StatPulse app"),
+            )
         }),
         palette,
     ));
 
-    if !matches!(data.fan_actuation_status, FanActuationStatus::Ready) {
-        fans_card = fans_card.child(
-            text("Fan controls need the fan-control helper. Open the packaged StatPulse app and choose Install Helper.")
-                .key("fans-helper-next-step")
-                .wrap()
-                .font(text_style(11.0, 400.0, palette))
-                .color(palette.text_secondary),
-        );
+    if !fans.is_empty() && !matches!(data.fan_actuation_status, FanActuationStatus::Ready) {
+        fans_card = fans_card.child(Status::HelperNeeded.render("fans-helper-status", palette));
     }
-    if fans.is_empty() {
-        let message = match data.telemetry.as_ref().map(|snapshot| &snapshot.fans) {
-            None => "Waiting for fan readings. Press ⌘R to refresh.",
-            Some(Availability::Unavailable { .. }) =>
-                "Fan readings are unavailable. Press ⌘R to retry.",
-            Some(_) => "No fans detected. This Mac may be fanless.",
-        };
-        fans_card = fans_card.child(
-            text(message)
-                .key("fans-none")
-                .wrap()
-                .font(text_style(10.5, 400.0, palette))
-                .color(palette.text_secondary),
-        );
-    } else {
+    let no_fans = "No fans detected. This Mac may be fanless.";
+    if let Some(status) = Status::telemetry(data, |s| &s.fans, no_fans)
+        .or_else(|| fans.is_empty().then_some(Status::Absent(no_fans)))
+    {
+        fans_card = fans_card.child(status.render("fans-reading-status", palette));
+    }
+    if !fans.is_empty() {
         for fan in fans {
             let min_rpm = fan.min_speed_rpm.unwrap_or(1000) as f32;
             let max_rpm = fan.max_speed_rpm.unwrap_or(6000).max(min_rpm as i32 + 100) as f32;

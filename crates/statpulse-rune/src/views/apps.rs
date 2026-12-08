@@ -1,3 +1,4 @@
+use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
@@ -163,8 +164,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 3. Running process list
     let mut list_card = card("apps-list-card", palette);
+    let process_status = Status::telemetry(data, |s| &s.top_processes, "No process sample yet. Press ⌘R to retry.");
+    let has_status = process_status.is_some();
+    if let Some(status) = process_status {
+        list_card = list_card.child(status.render("apps-process-status", palette));
+    }
     if processes.is_empty() {
-        list_card = list_card.child(
+        if !has_status || !data.processes().is_empty() {
+            list_card = list_card.child(
             text(if s.apps_search.text.trim().is_empty() {
                 "No processes reported. Press ⌘R to refresh."
             } else {
@@ -174,7 +181,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .wrap()
                 .font(text_style(10.5, 400.0, palette))
                 .color(palette.text_tertiary),
-        );
+            );
+        }
     } else {
         for (idx, p) in processes.into_iter().take(18).enumerate() {
             let pid = p.primary_pid;

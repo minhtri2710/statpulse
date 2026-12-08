@@ -55,6 +55,9 @@ pub struct SshTunnelItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, TS)]
 #[ts(export)]
 pub struct NetworkSnapshot {
+    #[serde(skip)]
+    #[ts(skip)]
+    pub counter_sample: Option<Result<u64, ()>>,
     pub interface: String,
     pub local_ip: String,
     pub vpn_active: bool,
@@ -232,9 +235,14 @@ fn apply_network_counters(
     network.tx_bytes_per_sec = tx_rate.round();
     network.total_rx_gb = round2(rx_bytes as f64 / gb);
     network.total_tx_gb = round2(tx_bytes as f64 / gb);
+    network.counter_sample = Some(Ok(crate::clock::now_unix_ms()));
 }
 
 pub(super) fn sample_network_traffic(net_raw: &str, network: &mut NetworkSnapshot) {
+    if net_raw.trim().is_empty() {
+        network.counter_sample = Some(Err(()));
+        return;
+    }
     let (interface, local_ip, _vpn_active, vpn_ip, rx_bytes, tx_bytes) = parse_netstat_ibn(net_raw);
     apply_network_counters(network, interface, local_ip, vpn_ip, rx_bytes, tx_bytes);
 }

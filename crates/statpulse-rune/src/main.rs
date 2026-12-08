@@ -18,14 +18,30 @@ use std::sync::{Arc, Mutex};
 
 static SCENES: &[(&str, fn(&mut AppState))] = &[
     ("home", |s| s.active_tab = AppTab::Home),
+    ("home-no-smc", |s| {
+        s.live.telemetry.as_mut().unwrap().temperatures =
+            statpulse_core::hardware_telemetry::contract::Availability::Unavailable {
+                reason: "SMC access is unavailable.".into(),
+            };
+    }),
     ("home-health", |s| {
         s.active_tab = AppTab::Home;
         s.show_health_report = true;
     }),
     ("fans", |s| s.active_tab = AppTab::Fans),
+    ("fans-no-helper", |s| {
+        s.active_tab = AppTab::Fans;
+        s.live.fan_actuation_status =
+            statpulse_core::hardware_telemetry::contract::FanActuationStatus::NotRegistered;
+    }),
     ("system", |s| s.active_tab = AppTab::System),
     ("apps", |s| s.active_tab = AppTab::Apps),
     ("network", |s| s.active_tab = AppTab::Network),
+    ("network-stale", |s| {
+        s.active_tab = AppTab::Network;
+        s.live.extras.as_mut().unwrap().network.counter_sample =
+            Some(Ok(statpulse_core::clock::now_unix_ms().saturating_sub(30_000)));
+    }),
     ("ports", |s| s.active_tab = AppTab::Ports),
     ("devices", |s| s.active_tab = AppTab::Devices),
     ("volume", |s| s.active_tab = AppTab::Volume),

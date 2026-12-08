@@ -239,6 +239,9 @@ impl LiveData {
 
 pub fn headless_fixture() -> LiveData {
     let mut extras = SystemExtrasSnapshot::default();
+    let captured_at = clock::now_unix_ms();
+    extras.network.counter_sample = Some(Ok(captured_at));
+    extras.agent_sample = Some(Ok(captured_at));
     extras.memory = MemoryMetrics {
         total_gb: 36.0,
         used_gb: 21.4,
@@ -626,7 +629,7 @@ pub fn headless_fixture() -> LiveData {
             ],
         },
         fan_actuation_status: FanActuationStatus::Ready,
-        captured_at_unix_ms: 1_760_000_000_000,
+        captured_at_unix_ms: captured_at,
     };
 
     let history_samples = vec![51.0, 53.5, 54.0, 55.2, 56.8, 57.1, 58.4]
