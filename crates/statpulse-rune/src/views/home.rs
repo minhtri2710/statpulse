@@ -248,7 +248,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let gpu_hist: Vec<f32> = samples.iter().map(|h| h.gpu_pct as f32).collect();
     let mem_hist: Vec<f32> = samples.iter().map(|h| h.mem_pct as f32).collect();
     let fan_hist: Vec<f32> = samples.iter().map(|h| h.fan_rpm as f32).collect();
-    let net_hist: Vec<f32> = samples.iter().map(|h| h.net_down_kbps as f32).collect();
+    let net_hist: Vec<f32> = samples.iter()
+        .map(|h| h.net_down_kbps.map_or(f32::NAN, |v| v as f32))
+        .collect();
     let pwr_hist: Vec<f32> = samples.iter().map(|h| h.sys_power as f32).collect();
 
     // 1. History window strip + Record

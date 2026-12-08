@@ -134,12 +134,12 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         let rx_kbps: Vec<f32> = data
             .history_samples
             .iter()
-            .map(|h| h.net_down_kbps as f32)
+            .map(|h| h.net_down_kbps.map_or(f32::NAN, |v| v as f32))
             .collect();
         let tx_kbps: Vec<f32> = data
             .history_samples
             .iter()
-            .map(|h| h.net_up_kbps as f32)
+            .map(|h| h.net_up_kbps.map_or(f32::NAN, |v| v as f32))
             .collect();
 
         Some(

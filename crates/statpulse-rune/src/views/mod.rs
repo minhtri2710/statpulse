@@ -206,7 +206,7 @@ pub fn progress_bar(
 
 pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> Shape {
     let valid: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if valid.len() < 2 || w <= 2.0 || h <= 2.0 {
+    if values.len() < 2 || w <= 2.0 || h <= 2.0 {
         return Shape::new().line([0.0, h * 0.5], [w, h * 0.5], 1.5, LineCap::Round, accent.alpha(0.35));
     }
 
@@ -222,30 +222,28 @@ pub fn build_sparkline_shape(values: &[f32], accent: Color, w: f32, h: f32) -> S
     let pad_bot = 2.0;
     let usable_w = (w - pad_x * 2.0).max(1.0);
     let usable_h = (h - pad_top - pad_bot).max(1.0);
-    let n = valid.len();
-
-    let mut pts = Vec::with_capacity(n);
-    for (i, &v) in valid.iter().enumerate() {
-        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
-        let x = pad_x + (i as f32 / (n - 1) as f32) * usable_w;
-        let y = pad_top + (1.0 - norm) * usable_h;
-        pts.push([x, y]);
+    let points: Vec<_> = values.iter().enumerate().map(|(i, &v)| {
+        v.is_finite().then(|| {
+            let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+            let x = pad_x + (i as f32 / (values.len() - 1) as f32) * usable_w;
+            [x, pad_top + (1.0 - norm) * usable_h]
+        })
+    }).collect();
+    let mut shape = Shape::new();
+    for run in points.split(Option::is_none).filter(|run| !run.is_empty()) {
+        let pts: Vec<_> = run.iter().copied().flatten().collect();
+        let last = pts[pts.len() - 1];
+        if pts.len() >= 2 {
+            let mut area = pts.clone();
+            area.extend([[last[0], h], [pts[0][0], h]]);
+            shape = shape.fill_gradient(
+                area,
+                ShapeGradient::vertical(accent.alpha(0.28), accent.alpha(0.0)),
+            ).stroke(pts, 1.5, accent);
+        }
+        shape = shape.rounded_rect([last[0] - 2.0, last[1] - 2.0, 4.0, 4.0], 2.0, accent);
     }
-
-    let mut area = Vec::with_capacity(n + 2);
-    area.extend_from_slice(&pts);
-    let last = *pts.last().unwrap();
-    let first = *pts.first().unwrap();
-    area.push([last[0], h]);
-    area.push([first[0], h]);
-
-    Shape::new()
-        .fill_gradient(
-            area,
-            ShapeGradient::vertical(accent.alpha(0.28), accent.alpha(0.0)),
-        )
-        .stroke(pts, 1.5, accent)
-        .rounded_rect([last[0] - 2.0, last[1] - 2.0, 4.0, 4.0], 2.0, accent)
+    shape
 }
 
 pub fn mini_sparkline(
@@ -315,5 +313,12 @@ mod tests {
 
         let normal = build_sparkline_shape(&[40.0, 48.0, 44.0, 62.0], accent, 100.0, 18.0);
         assert!(normal.ops.len() >= 3);
+    }
+
+    #[test]
+    fn sparkline_keeps_an_empty_span_between_readings() {
+        let gapped = build_sparkline_shape(&[10.0, 12.0, f32::NAN, 11.0, 13.0], Color::WHITE, 100.0, 18.0);
+        assert_eq!(gapped.ops.len(), 6, "two independently drawn runs");
+        assert!(build_sparkline_shape(&[f32::NAN; 3], Color::WHITE, 100.0, 18.0).is_empty());
     }
 }

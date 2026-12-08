@@ -643,8 +643,8 @@ pub fn headless_fixture() -> LiveData {
             fan_rpm: 1650.0 + (i as f64) * 40.0,
             sys_power: 11.5 + (i as f64) * 0.4,
             gpu_pct: 48.0 + (i as f64) * 0.6,
-            net_down_kbps: 420.0,
-            net_up_kbps: 85.0,
+            net_down_kbps: Some(420.0),
+            net_up_kbps: Some(85.0),
         })
         .collect();
 
@@ -2220,16 +2220,16 @@ mod tests {
         let snapshot = data.telemetry.unwrap();
         let mut extras = data.extras.unwrap();
         let good = build_history_sample(&snapshot, Some(&extras));
-        assert!(good.net_down_kbps > 0.0 && good.net_up_kbps > 0.0);
+        assert!(good.net_down_kbps.unwrap() > 0.0 && good.net_up_kbps.unwrap() > 0.0);
 
         extras.network.counter_sample = Some(Err(()));
         let failed = build_history_sample(&snapshot, Some(&extras));
-        assert_eq!((failed.net_down_kbps, failed.net_up_kbps), (0.0, 0.0));
+        assert_eq!((failed.net_down_kbps, failed.net_up_kbps), (None, None));
         assert_eq!(failed.mem_pct, good.mem_pct);
 
         extras.network.counter_sample = None;
         let waiting = build_history_sample(&snapshot, Some(&extras));
-        assert_eq!((waiting.net_down_kbps, waiting.net_up_kbps), (0.0, 0.0));
+        assert_eq!((waiting.net_down_kbps, waiting.net_up_kbps), (None, None));
     }
 }
 
@@ -2279,11 +2279,11 @@ fn build_history_sample(
         .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
         .map(|e| {
             (
-                e.network.rx_bytes_per_sec / 1024.0,
-                e.network.tx_bytes_per_sec / 1024.0,
+                Some(e.network.rx_bytes_per_sec / 1024.0),
+                Some(e.network.tx_bytes_per_sec / 1024.0),
             )
         })
-        .unwrap_or((0.0, 0.0));
+        .unwrap_or((None, None));
     HistorySample {
         ts_ms: snap.captured_at_unix_ms,
         temp,

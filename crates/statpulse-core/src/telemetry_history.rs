@@ -29,8 +29,8 @@ pub struct HistorySample {
     pub fan_rpm: f64,
     pub sys_power: f64,
     pub gpu_pct: f64,
-    pub net_down_kbps: f64,
-    pub net_up_kbps: f64,
+    pub net_down_kbps: Option<f64>,
+    pub net_up_kbps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -311,8 +311,8 @@ fn push_bucketed_sample(
             back.fan_rpm = back.fan_rpm.max(sample.fan_rpm);
             back.sys_power = back.sys_power.max(sample.sys_power);
             back.gpu_pct = back.gpu_pct.max(sample.gpu_pct);
-            back.net_down_kbps = back.net_down_kbps.max(sample.net_down_kbps);
-            back.net_up_kbps = back.net_up_kbps.max(sample.net_up_kbps);
+            back.net_down_kbps = max_reading(back.net_down_kbps, sample.net_down_kbps);
+            back.net_up_kbps = max_reading(back.net_up_kbps, sample.net_up_kbps);
             return;
         }
     }
@@ -427,13 +427,20 @@ fn write_persisted_atomic(path: &Path, data: &PersistedTelemetryHistory) -> Resu
     std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())
 }
 
+fn max_reading(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn format_csv(samples: &[HistorySample]) -> String {
     let mut out = String::from(
         "ts_ms,temp_c,cpu_pct,mem_pct,fan_rpm,sys_power_w,gpu_pct,net_down_kbps,net_up_kbps\n",
     );
     for s in samples {
         out.push_str(&format!(
-            "{},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{:.1},{:.1}\n",
+            "{},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{},{}\n",
             s.ts_ms,
             s.temp,
             s.cpu,
@@ -441,8 +448,8 @@ fn format_csv(samples: &[HistorySample]) -> String {
             s.fan_rpm,
             s.sys_power,
             s.gpu_pct,
-            s.net_down_kbps,
-            s.net_up_kbps
+            s.net_down_kbps.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            s.net_up_kbps.map(|v| format!("{v:.1}")).unwrap_or_default()
         ));
     }
     out
@@ -530,8 +537,8 @@ mod tests {
             fan_rpm: 1800.0,
             sys_power: 22.5,
             gpu_pct: 30.0,
-            net_down_kbps: 100.0,
-            net_up_kbps: 20.0,
+            net_down_kbps: Some(100.0),
+            net_up_kbps: Some(20.0),
         }
     }
 
@@ -547,6 +554,31 @@ mod tests {
         assert_eq!(payload_1h.samples.len(), 1);
         assert_eq!(payload_1h.samples[0].temp, 94.5);
         assert_eq!(payload_1h.samples[0].cpu, 88.0);
+    }
+
+    #[test]
+    fn missing_network_readings_round_trip_and_do_not_replace_measured_zero() {
+        let base = 1_700_000_000_000_u64;
+        let mut missing = mk_sample(base + 1_000, 60.0, 20.0);
+        missing.net_down_kbps = None;
+        missing.net_up_kbps = None;
+        let mut idle = missing.clone();
+        idle.ts_ms += 1000;
+        idle.net_down_kbps = Some(0.0);
+        idle.net_up_kbps = Some(0.0);
+        for reading in [&missing, &idle] {
+            let json = serde_json::to_string(reading).unwrap();
+            assert_eq!(serde_json::from_str::<HistorySample>(&json).unwrap(), *reading);
+        }
+        assert!(format_csv(&[missing.clone()]).ends_with(",,\n"));
+        assert!(format_csv(&[idle.clone()]).ends_with(",0.0,0.0\n"));
+        let store = TelemetryHistoryStore::default();
+        store.record_sample(missing.clone());
+        assert_eq!(store.get_payload("1h").samples[0].net_down_kbps, None);
+        store.record_sample(idle);
+        missing.ts_ms += 2000;
+        store.record_sample(missing);
+        assert_eq!(store.get_payload("1h").samples[0].net_down_kbps, Some(0.0));
     }
 
     #[test]
@@ -567,8 +599,8 @@ mod tests {
                 fan_rpm: 2400.0,
                 sys_power: 35.0,
                 gpu_pct: 40.0,
-                net_down_kbps: 10.0,
-                net_up_kbps: 5.0,
+                net_down_kbps: Some(10.0),
+                net_up_kbps: Some(5.0),
             });
             store.toggle_recording(false, None);
 
@@ -581,8 +613,8 @@ mod tests {
                 fan_rpm: 2000.0,
                 sys_power: 28.0,
                 gpu_pct: 35.0,
-                net_down_kbps: 10.0,
-                net_up_kbps: 5.0,
+                net_down_kbps: Some(10.0),
+                net_up_kbps: Some(5.0),
             });
             let payload = store.toggle_recording(false, None);
             let cmp = payload.comparison.expect("expected A/B comparison");
