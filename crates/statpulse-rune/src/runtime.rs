@@ -942,32 +942,60 @@ fn update_awake_rules(
 
 struct RuntimeHistory {
     store: TelemetryHistoryStore,
-    writable: Mutex<bool>,
+    writes: Mutex<HistoryWrites>,
+}
+
+#[derive(PartialEq, Eq)]
+enum HistoryWrites {
+    Active,
+    Updating,
+    Closed,
 }
 
 impl RuntimeHistory {
     fn new(path: std::path::PathBuf) -> Self {
         Self {
             store: TelemetryHistoryStore::new(Some(path)),
-            writable: Mutex::new(true),
+            writes: Mutex::new(HistoryWrites::Active),
         }
     }
 
     fn record_sample(&self, sample: HistorySample) {
-        let writable = self.writable.lock().unwrap();
-        if *writable {
+        let writes = self.writes.lock().unwrap();
+        if *writes == HistoryWrites::Active {
             self.store.record_sample(sample);
         }
     }
 
     fn toggle_recording(&self, start: bool) -> Option<TelemetryHistoryPayload> {
-        let writable = self.writable.lock().unwrap();
-        writable.then(|| self.store.toggle_recording(start, None))
+        let writes = self.writes.lock().unwrap();
+        (*writes == HistoryWrites::Active).then(|| self.store.toggle_recording(start, None))
+    }
+
+    fn handoff(&self, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        {
+            let mut writes = self.writes.lock().unwrap();
+            if *writes != HistoryWrites::Active {
+                return Err("an update or shutdown is already in progress".into());
+            }
+            self.store
+                .flush()
+                .map_err(|error| format!("could not save telemetry history: {error}"))?;
+            *writes = HistoryWrites::Updating;
+        }
+        let result = install();
+        if result.is_err() {
+            let mut writes = self.writes.lock().unwrap();
+            if *writes == HistoryWrites::Updating {
+                *writes = HistoryWrites::Active;
+            }
+        }
+        result
     }
 
     fn close(&self) -> Result<(), String> {
-        let mut writable = self.writable.lock().unwrap();
-        if std::mem::replace(&mut *writable, false) {
+        let mut writes = self.writes.lock().unwrap();
+        if std::mem::replace(&mut *writes, HistoryWrites::Closed) == HistoryWrites::Active {
             self.store.flush()?;
         }
         Ok(())
@@ -2330,8 +2358,16 @@ impl StatPulseRuntime {
     }
 
     pub fn install_update(&self, version: &str) {
-        if let Err(e) = app_update::install(version) {
-            self.live.lock().unwrap().status_message = Some(format!("Install failed: {e}"));
+        let app = self.app_slot.lock().unwrap().clone();
+        let result = app
+            .ok_or_else(|| "application UI is not ready".to_string())
+            .and_then(|app| {
+                self.history.handoff(|| app_update::install(version))?;
+                app.quit();
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.live.lock().unwrap().status_message = Some(format!("Install failed: {error}"));
             self.push_live_to_ui();
         }
     }
@@ -2438,9 +2474,43 @@ mod tests {
 
         sample.temp += 10.0;
         history.record_sample(sample);
-        assert!(history.store.get_payload("2m").samples.len() == 1);
+        assert_eq!(history.store.get_payload("2m").samples.len(), 1);
         history.close().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn update_handoff_preserves_the_replacements_history_and_resumes_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let history = RuntimeHistory::new(path.clone());
+        let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
+        sample.ts_ms = clock::now_unix_ms();
+        history.record_sample(sample.clone());
+
+        assert_eq!(
+            history.handoff(|| Err("rollback".into())),
+            Err("rollback".into())
+        );
+        sample.temp += 10.0;
+        history.record_sample(sample.clone());
+
+        let replacement = history.handoff(|| {
+            let replacement = RuntimeHistory::new(path.clone());
+            assert_eq!(
+                replacement.store.get_payload("1h").samples[0].temp,
+                sample.temp
+            );
+            assert!(history.toggle_recording(true).is_none());
+            sample.temp += 10.0;
+            replacement.record_sample(sample.clone());
+            replacement.close().unwrap();
+            Ok(())
+        });
+        assert_eq!(replacement, Ok(()));
+        history.close().unwrap();
+        let restored = TelemetryHistoryStore::new(Some(path));
+        assert_eq!(restored.get_payload("1h").samples[0].temp, sample.temp);
     }
 
     #[test]
