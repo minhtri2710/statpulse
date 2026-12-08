@@ -191,7 +191,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 4. Wi-Fi Diagnostics
     let wifi = &net.wifi;
-    let wifi_card = card("net-wifi-card", palette)
+    let mut wifi_card = card("net-wifi-card", palette)
         .child(section_head("net-wifi-head", "Wi-Fi Diagnostics", None, palette))
         .child(kv_row(
             "net-wifi-phy",
@@ -230,6 +230,17 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             palette,
         ));
 
+    let wifi_status = Status::sampled_with_max_age(
+        net.wifi_sample, "Could not read Wi-Fi diagnostics.", 25_000,
+    ).or_else(|| {
+        (wifi.channel.is_empty() && wifi.phy_mode.is_empty() && wifi.rssi_dbm.is_none()
+            && wifi.tx_rate_mbps.is_none())
+            .then_some(Status::Absent("No active Wi-Fi diagnostics reported."))
+    });
+    if let Some(status) = wifi_status {
+        wifi_card = wifi_card.child(status.render("net-wifi-source-status", palette));
+    }
+
     // 5. Tailscale & SSH Tunnels
     let ts = &net.tailscale;
     let mut overlay_card = card("net-overlay-card", palette)
@@ -237,7 +248,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(kv_row(
             "net-ts-status",
             "Tailscale",
-            if !ts.installed {
+            if !matches!(net.tailscale_sample, Some(Ok(_))) {
+                "Not reported".into()
+            } else if !ts.installed {
                 "Not installed".into()
             } else if ts.running {
                 format!(
@@ -253,7 +266,19 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             palette,
         ));
 
-    if net.ssh_tunnels.is_empty() {
+    if let Some(status) = Status::sampled_with_max_age(
+        net.tailscale_sample, "Could not read Tailscale status.", 90_000,
+    ) {
+        overlay_card = overlay_card.child(status.render("net-tailscale-source-status", palette));
+    }
+    let tunnel_status = Status::sampled_with_max_age(
+        net.tunnel_sample, "Could not scan running processes for tunnels.", 25_000,
+    );
+    let has_tunnel_status = tunnel_status.is_some();
+    if let Some(status) = tunnel_status {
+        overlay_card = overlay_card.child(status.render("net-tunnel-source-status", palette));
+    }
+    if net.ssh_tunnels.is_empty() && !has_tunnel_status {
         overlay_card = overlay_card.child(
             text("No active SSH port-forward tunnels")
                 .key("net-ssh-empty")

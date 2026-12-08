@@ -558,6 +558,9 @@ fn default_extras_snapshot(memsize_bytes: u64) -> SystemExtrasSnapshot {
         },
         network: NetworkSnapshot {
             counter_sample: None,
+            wifi_sample: None,
+            tailscale_sample: None,
+            tunnel_sample: None,
             interface: "en0".into(),
             local_ip: String::new(),
             vpn_active: false,
@@ -655,6 +658,10 @@ fn collect_pill_extras_uncached(
             snap.network.rx_bytes_per_sec = 0.0;
             snap.network.tx_bytes_per_sec = 0.0;
         }
+    }
+
+    if features.network {
+        network::copy_cached_diagnostics(&mut snap.network);
     }
 
     let (self_cost, agents, agent_sample) =

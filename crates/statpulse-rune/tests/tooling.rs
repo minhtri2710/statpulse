@@ -115,6 +115,9 @@ fn unavailable_and_stale_sources_explain_what_to_do() {
         ("home-no-smc", "home-temperature-status", "Unavailable"),
         ("fans-no-helper", "fans-helper-status", "Helper required"),
         ("network-stale", "net-source-status", "Stale"),
+        ("network-stale", "net-wifi-source-status", "Stale"),
+        ("network-stale", "net-tailscale-source-status", "Stale"),
+        ("network-stale", "net-tunnel-source-status", "Stale"),
     ] {
         let tree = scene_elements(scene);
         let elements = tree["elements"].as_array().unwrap();

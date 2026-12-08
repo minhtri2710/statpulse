@@ -241,6 +241,9 @@ pub fn headless_fixture() -> LiveData {
     let mut extras = SystemExtrasSnapshot::default();
     let captured_at = clock::now_unix_ms();
     extras.network.counter_sample = Some(Ok(captured_at));
+    extras.network.wifi_sample = Some(Ok(captured_at));
+    extras.network.tailscale_sample = Some(Ok(captured_at));
+    extras.network.tunnel_sample = Some(Ok(captured_at));
     extras.agent_sample = Some(Ok(captured_at));
     extras.memory = MemoryMetrics {
         total_gb: 36.0,

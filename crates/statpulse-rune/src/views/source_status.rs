@@ -35,10 +35,18 @@ impl Status {
     }
 
     pub(super) fn sampled(sample: Option<Result<u64, ()>>, reason: &str) -> Option<Self> {
+        Self::sampled_with_max_age(sample, reason, 15_000)
+    }
+
+    pub(super) fn sampled_with_max_age(
+        sample: Option<Result<u64, ()>>,
+        reason: &str,
+        max_age_ms: u64,
+    ) -> Option<Self> {
         match sample {
             None => Some(Self::Waiting),
             Some(Err(())) => Some(Self::Unavailable(reason.into())),
-            Some(Ok(at)) => stale(at, clock::now_unix_ms(), 15_000),
+            Some(Ok(at)) => stale(at, clock::now_unix_ms(), max_age_ms),
         }
     }
 

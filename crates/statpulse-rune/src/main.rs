@@ -40,8 +40,12 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
     ("network", |s| s.active_tab = AppTab::Network),
     ("network-stale", |s| {
         s.active_tab = AppTab::Network;
-        s.live.extras.as_mut().unwrap().network.counter_sample =
-            Some(Ok(statpulse_core::clock::now_unix_ms().saturating_sub(30_000)));
+        let net = &mut s.live.extras.as_mut().unwrap().network;
+        let old_sample = Some(Ok(statpulse_core::clock::now_unix_ms().saturating_sub(120_000)));
+        net.wifi_sample = old_sample;
+        net.tunnel_sample = old_sample;
+        net.tailscale_sample = old_sample;
+        net.counter_sample = old_sample;
     }),
     ("ports", |s| s.active_tab = AppTab::Ports),
     ("devices", |s| s.active_tab = AppTab::Devices),
