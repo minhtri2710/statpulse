@@ -90,7 +90,7 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
 ];
 
 fn main() {
-    app_update::capture_launch_marker();
+    let awaiting_history_handoff = app_update::capture_launch_marker();
     if statpulse_core::mcp::maybe_handle_cli_args() {
         return;
     }
@@ -102,7 +102,7 @@ fn main() {
     let runtime = if use_fixture {
         None
     } else {
-        match StatPulseRuntime::initialize() {
+        match StatPulseRuntime::initialize(awaiting_history_handoff) {
             Ok(rt) => {
                 rt.window_visible
                     .store(open_on_launch, std::sync::atomic::Ordering::SeqCst);
@@ -228,7 +228,19 @@ fn main() {
         });
         if tray_ready {
             app_update::native_ready();
-            handle.update(|_, _| app_update::ui_ready());
+            let runtime = rt.clone();
+            handle.update(move |_, _| {
+                std::thread::spawn(
+                    move || match app_update::ui_ready(awaiting_history_handoff) {
+                        Ok(()) if awaiting_history_handoff => runtime.accept_history_handoff(),
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("statpulse-rune: {error}");
+                            std::process::exit(1);
+                        }
+                    },
+                );
+            });
         }
     }
 

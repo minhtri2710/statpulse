@@ -639,6 +639,7 @@ fn spawn_handshake_child(
         .map_err(|error| format!("failed to configure update handshake: {error}"))?;
     let fd: OwnedFd = writer.into();
     command.env("STATPULSE_UPDATE_HANDSHAKE", "1");
+    command.env("STATPULSE_UPDATE_HISTORY_HANDOFF", "1");
     command.stdin(Stdio::from(fd));
     command
         .spawn()
@@ -697,7 +698,7 @@ fn reap_child(child: &mut Child) -> Result<(), String> {
 // Child side of the handshake: send one exact byte on stdin only when stdin
 // really is the inherited Unix socket pair end — never on arbitrary fds.
 #[cfg(target_os = "macos")]
-pub(crate) fn signal_update_ready() {
+fn signal_update_ready() -> bool {
     unsafe {
         let mut socket_type: libc::c_int = 0;
         let mut type_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -710,7 +711,7 @@ pub(crate) fn signal_update_ready() {
         ) != 0
             || socket_type != libc::SOCK_STREAM
         {
-            return;
+            return false;
         }
         let mut address: libc::sockaddr_un = std::mem::zeroed();
         let mut address_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
@@ -721,15 +722,15 @@ pub(crate) fn signal_update_ready() {
         ) != 0
             || i32::from(address.sun_family) != libc::AF_UNIX
         {
-            return;
+            return false;
         }
         let byte = *b"R";
-        let _ = libc::send(
+        libc::send(
             libc::STDIN_FILENO,
             byte.as_ptr() as *const libc::c_void,
             1,
             0,
-        );
+        ) == 1
     }
 }
 
@@ -796,7 +797,10 @@ fn activate_update(app: &AppContext, stage: tempfile::TempDir) -> Result<UpdateA
     }
 }
 
-pub fn install(version: &str) -> Result<(), String> {
+pub fn install(
+    version: &str,
+    handoff_history: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let mut slot = PREPARED.0.lock().unwrap();
     let Some(prepared) = slot.as_ref() else {
         return Err("the update has not finished downloading yet".into());
@@ -846,7 +850,7 @@ pub fn install(version: &str) -> Result<(), String> {
         mut child,
         mut ready,
     } = activation;
-    if let Err(error) = wait_ready(&mut ready, &mut child) {
+    if let Err(error) = wait_ready(&mut ready, &mut child).and_then(|()| handoff_history()) {
         if let Err(reap_error) = reap_child(&mut child) {
             // The old process stays suspended: rolling back under a child
             // that cannot be confirmed stopped is not safe, so the previous
@@ -862,6 +866,8 @@ pub fn install(version: &str) -> Result<(), String> {
         return Err(rollback_error);
     }
     *slot = None;
+    // Older replacements only send R and never wait for the history commit.
+    let _ = ready.write_all(b"H");
     Ok(())
 }
 
@@ -884,21 +890,26 @@ fn mark_startup_ready(state: &AtomicU8, bit: u8) -> bool {
     previous != STARTUP_BOTH_READY && (previous | bit) == STARTUP_BOTH_READY
 }
 
-fn startup_ready(bit: u8) {
+fn startup_ready(bit: u8) -> bool {
     if mark_startup_ready(&STARTUP_BARRIER, bit)
         && UPDATE_HANDSHAKE_PENDING.swap(false, Ordering::SeqCst)
     {
-        signal_update_ready();
+        return signal_update_ready();
     }
+    false
 }
 
 /// Captured (and scrubbed) on the main thread before the runtime spawns
 /// anything that could inherit the marker.
-pub fn capture_launch_marker() {
+pub fn capture_launch_marker() -> bool {
     let update_handshake =
         std::env::var_os("STATPULSE_UPDATE_HANDSHAKE").is_some_and(|value| value == "1");
     std::env::remove_var("STATPULSE_UPDATE_HANDSHAKE");
+    let history_handoff =
+        std::env::var_os("STATPULSE_UPDATE_HISTORY_HANDOFF").is_some_and(|value| value == "1");
+    std::env::remove_var("STATPULSE_UPDATE_HISTORY_HANDOFF");
     UPDATE_HANDSHAKE_PENDING.store(update_handshake, Ordering::SeqCst);
+    update_handshake && history_handoff
 }
 
 /// Called once all fallible native setup work is complete.
@@ -907,12 +918,30 @@ pub fn native_ready() {
 }
 
 /// Invoked on the UI event loop to confirm startup to the updating process.
-pub fn ui_ready() {
-    startup_ready(STARTUP_UI_READY);
+pub fn ui_ready(wait_for_history: bool) -> Result<(), String> {
+    let signalled = startup_ready(STARTUP_UI_READY);
+    if wait_for_history {
+        if !signalled {
+            return Err("could not signal readiness for update handoff".into());
+        }
+        // signal_update_ready has verified that stdin is the updater socket.
+        return wait_history_handoff(std::io::stdin());
+    }
+    Ok(())
+}
+
+fn wait_history_handoff(mut reader: impl Read) -> Result<(), String> {
+    let mut byte = [0_u8];
+    if reader.read_exact(&mut byte).is_err() || byte != *b"H" {
+        return Err("the old application did not hand off telemetry history".into());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn signal_update_ready() {}
+fn signal_update_ready() -> bool {
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -1391,6 +1420,22 @@ mod tests {
         .unwrap();
         assert!(wait_ready(&mut ready, &mut child).is_err());
         reap_child(&mut child).unwrap();
+    }
+
+    #[test]
+    fn replacement_requires_a_history_commit_after_readiness() {
+        let (mut parent, mut replacement) = UnixStream::pair().unwrap();
+        replacement.write_all(b"R").unwrap();
+        let mut byte = [0_u8];
+        parent.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"R");
+        parent.write_all(b"H").unwrap();
+        assert!(wait_history_handoff(replacement).is_ok());
+
+        let (parent, replacement) = UnixStream::pair().unwrap();
+        drop(parent);
+        assert!(wait_history_handoff(replacement).is_err());
+        assert!(wait_history_handoff(&b"R"[..]).is_err());
     }
 
     fn write_fixture_plist(app_dir: &Path, id: &str, version: &str, exe: &str) {

@@ -942,65 +942,84 @@ fn update_awake_rules(
 }
 
 struct RuntimeHistory {
-    store: TelemetryHistoryStore,
-    writes: Mutex<HistoryWrites>,
+    path: std::path::PathBuf,
+    state: Mutex<(HistoryWrites, TelemetryHistoryStore)>,
 }
 
 #[derive(PartialEq, Eq)]
 enum HistoryWrites {
     Active,
     Updating,
+    AwaitingHandoff,
     Closed,
 }
 
 impl RuntimeHistory {
-    fn new(path: std::path::PathBuf) -> Self {
+    fn new(path: std::path::PathBuf, awaiting_handoff: bool) -> Self {
+        let (writes, persist_path) = if awaiting_handoff {
+            (HistoryWrites::AwaitingHandoff, None)
+        } else {
+            (HistoryWrites::Active, Some(path.clone()))
+        };
         Self {
-            store: TelemetryHistoryStore::new(Some(path)),
-            writes: Mutex::new(HistoryWrites::Active),
+            path,
+            state: Mutex::new((writes, TelemetryHistoryStore::new(persist_path))),
         }
     }
 
+    fn accept_handoff(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.0 == HistoryWrites::AwaitingHandoff {
+            *state = (
+                HistoryWrites::Active,
+                TelemetryHistoryStore::new(Some(self.path.clone())),
+            );
+        }
+    }
+
+    fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
+        self.state.lock().unwrap().1.get_payload(window)
+    }
+
     fn record_sample(&self, sample: HistorySample) {
-        let writes = self.writes.lock().unwrap();
-        if *writes == HistoryWrites::Active {
-            self.store.record_sample(sample);
+        let state = self.state.lock().unwrap();
+        if matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating) {
+            state.1.record_sample(sample);
         }
     }
 
     fn toggle_recording(&self, start: bool) -> Option<TelemetryHistoryPayload> {
-        let writes = self.writes.lock().unwrap();
-        (*writes == HistoryWrites::Active).then(|| self.store.toggle_recording(start, None))
+        let state = self.state.lock().unwrap();
+        matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating)
+            .then(|| state.1.toggle_recording(start, None))
     }
 
-    fn pause_for_update(&self) -> Result<(), String> {
-        let mut writes = self.writes.lock().unwrap();
-        if *writes != HistoryWrites::Active {
+    fn begin_update(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 != HistoryWrites::Active {
             return Err("an update or shutdown is already in progress".into());
         }
-        self.store
-            .finish_recording_and_flush()
-            .map_err(|error| format!("could not save telemetry history: {error}"))?;
-        *writes = HistoryWrites::Updating;
+        state.0 = HistoryWrites::Updating;
         Ok(())
     }
 
     fn resume_after_failed_update(&self) {
-        let mut writes = self.writes.lock().unwrap();
-        if *writes == HistoryWrites::Updating {
-            *writes = HistoryWrites::Active;
+        let mut state = self.state.lock().unwrap();
+        if state.0 == HistoryWrites::Updating {
+            state.0 = HistoryWrites::Active;
         }
     }
 
     fn is_active(&self) -> bool {
-        *self.writes.lock().unwrap() == HistoryWrites::Active
+        self.state.lock().unwrap().0 == HistoryWrites::Active
     }
 
     fn close(&self) -> Result<(), String> {
-        let mut writes = self.writes.lock().unwrap();
-        if std::mem::replace(&mut *writes, HistoryWrites::Closed) == HistoryWrites::Active {
-            self.store.finish_recording_and_flush()?;
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.0, HistoryWrites::Active | HistoryWrites::Updating) {
+            state.1.finish_recording_and_flush()?;
         }
+        state.0 = HistoryWrites::Closed;
         Ok(())
     }
 }
@@ -1034,7 +1053,7 @@ pub struct StatPulseRuntime {
 }
 
 impl StatPulseRuntime {
-    pub fn initialize() -> Result<Arc<Self>, String> {
+    pub fn initialize(awaiting_history_handoff: bool) -> Result<Arc<Self>, String> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
@@ -1048,7 +1067,10 @@ impl StatPulseRuntime {
             .recover(&mut login_item)
             .map_err(|e| format!("configuration import recovery failed: {e}"))?;
 
-        let history = RuntimeHistory::new(app_data_dir.join("telemetry-history.json"));
+        let history = RuntimeHistory::new(
+            app_data_dir.join("telemetry-history.json"),
+            awaiting_history_handoff,
+        );
         let hooks_state = Arc::new(AgentHooksState::new(resolve_hook_socket_path(Some(
             &app_data_dir,
         ))));
@@ -1079,7 +1101,7 @@ impl StatPulseRuntime {
 
         let ports_list = ports::list_listening_ports_fast().unwrap_or_default();
         let ports_count = ports_list.len();
-        let initial_payload = history.store.get_payload("2m");
+        let initial_payload = history.get_payload("2m");
         let user_scripts = system_extras::list_user_scripts();
 
         let live = LiveData {
@@ -1357,7 +1379,6 @@ impl StatPulseRuntime {
         }
 
         let history_window = self.live.lock().unwrap().history_window.clone();
-        let history_payload = self.history.store.get_payload(&history_window);
 
         if tick.is_multiple_of(4) {
             let _pub_guard = self.publication.lock().unwrap();
@@ -1379,6 +1400,7 @@ impl StatPulseRuntime {
 
         {
             let mut live = self.live.lock().unwrap();
+            let history_payload = self.history.get_payload(&history_window);
             live.preferences = prefs;
             live.policy_settings = policy_settings;
             live.fan_actuation_status = snapshot.fan_actuation_status.clone();
@@ -1633,7 +1655,7 @@ impl StatPulseRuntime {
     }
 
     pub fn set_history_window(&self, window: &str) {
-        let payload = self.history.store.get_payload(window);
+        let payload = self.history.get_payload(window);
         {
             let mut live = self.live.lock().unwrap();
             live.history_window = payload.window;
@@ -1648,11 +1670,6 @@ impl StatPulseRuntime {
     pub fn toggle_recording(&self) {
         let active = self.live.lock().unwrap().recording_active;
         let Some(payload) = self.history.toggle_recording(!active) else {
-            if !self.history.is_active() {
-                self.live.lock().unwrap().status_message =
-                    Some("Recording is unavailable while an update is installing".into());
-                self.push_live_to_ui();
-            }
             return;
         };
         {
@@ -1671,7 +1688,14 @@ impl StatPulseRuntime {
 
     pub fn export_history_csv(&self) {
         let window = self.live.lock().unwrap().history_window.clone();
-        match self.history.store.export_history(&window, "csv") {
+        let result = self
+            .history
+            .state
+            .lock()
+            .unwrap()
+            .1
+            .export_history(&window, "csv");
+        match result {
             Ok(csv) => {
                 copy_to_macos_clipboard(&csv);
                 self.live.lock().unwrap().status_message =
@@ -2379,28 +2403,33 @@ impl StatPulseRuntime {
         let Some(app) = app else {
             return;
         };
-        if let Err(error) = self.history.pause_for_update() {
+        if let Err(error) = self.history.begin_update() {
             self.show_install_failure(error);
             return;
         }
-        let payload = self.history.store.get_payload("2m");
-        {
-            let mut live = self.live.lock().unwrap();
-            live.recording_active = payload.recording_active;
-            live.active_recording_samples = payload.active_recording_samples;
-            live.history_comparison = payload.comparison;
-        }
-        self.push_live_to_ui();
         shortcuts::clear();
         let runtime = self.clone();
-        std::thread::spawn(move || match app_update::install(&version) {
-            Ok(()) => app.quit(),
-            Err(error) => {
-                runtime.history.resume_after_failed_update();
-                runtime.refresh_shortcuts();
-                runtime.show_install_failure(error);
+        std::thread::spawn(move || {
+            match app_update::install(&version, || {
+                runtime
+                    .history
+                    .close()
+                    .map_err(|error| format!("could not save telemetry history: {error}"))
+            }) {
+                Ok(()) => app.quit(),
+                Err(error) => {
+                    runtime.history.resume_after_failed_update();
+                    runtime.refresh_shortcuts();
+                    runtime.show_install_failure(error);
+                }
             }
         });
+    }
+
+    pub fn accept_history_handoff(&self) {
+        self.history.accept_handoff();
+        let window = self.live.lock().unwrap().history_window.clone();
+        self.set_history_window(&window);
     }
 
     fn show_install_failure(&self, error: String) {
@@ -2530,7 +2559,7 @@ mod tests {
     fn closing_history_saves_samples_before_the_periodic_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
-        let history = RuntimeHistory::new(path.clone());
+        let history = RuntimeHistory::new(path.clone(), false);
         let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
         sample.ts_ms = clock::now_unix_ms();
         history.toggle_recording(true).unwrap();
@@ -2548,7 +2577,7 @@ mod tests {
 
         sample.temp += 10.0;
         history.record_sample(sample);
-        assert_eq!(history.store.get_payload("2m").samples.len(), 1);
+        assert_eq!(history.get_payload("2m").samples.len(), 1);
         history.close().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), saved);
     }
@@ -2557,22 +2586,37 @@ mod tests {
     fn update_handoff_preserves_the_replacements_history_and_resumes_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
-        let history = RuntimeHistory::new(path.clone());
+        let history = RuntimeHistory::new(path.clone(), false);
+        let replacement = RuntimeHistory::new(path.clone(), true);
         let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
         sample.ts_ms = clock::now_unix_ms();
-        history.record_sample(sample.clone());
-
-        history.pause_for_update().unwrap();
-        assert!(!history.is_active());
-        history.resume_after_failed_update();
-        sample.temp += 10.0;
         history.toggle_recording(true).unwrap();
         history.record_sample(sample.clone());
 
-        history.pause_for_update().unwrap();
-        let replacement = RuntimeHistory::new(path.clone());
-        let payload = replacement.store.get_payload("1h");
-        assert_eq!(payload.recent_sessions[0].sample_count, 1);
+        history.begin_update().unwrap();
+        assert!(!history.is_active());
+        let before = history.get_payload("2m");
+        sample.temp += 10.0;
+        history.record_sample(sample.clone());
+        assert!(replacement.toggle_recording(true).is_none());
+        replacement.record_sample(sample.clone());
+        assert!(replacement.get_payload("2m").samples.is_empty());
+        assert!(!path.exists());
+        history.resume_after_failed_update();
+        let after = history.get_payload("2m");
+        assert!(after.recording_active);
+        assert_eq!(
+            after.active_recording_started_ms,
+            before.active_recording_started_ms
+        );
+        assert_eq!(after.active_recording_samples, 2);
+        assert_eq!(after.recent_sessions.len(), before.recent_sessions.len());
+
+        history.begin_update().unwrap();
+        history.close().unwrap();
+        replacement.accept_handoff();
+        let payload = replacement.get_payload("1h");
+        assert_eq!(payload.recent_sessions[0].sample_count, 2);
         assert!(!payload.recording_active);
         assert_eq!(payload.samples[0].temp, sample.temp);
         assert!(history.toggle_recording(true).is_none());
