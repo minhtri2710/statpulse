@@ -58,9 +58,11 @@ fn main() {
         return;
     }
 
-    let headless = rune::is_headless();
-    let open_on_launch = headless || std::env::args().any(|arg| arg == "--open");
-    let runtime = if headless {
+    let use_fixture = rune::is_headless()
+        || (cfg!(any(debug_assertions, feature = "tooling"))
+            && std::env::args().any(|arg| arg == "--scene"));
+    let open_on_launch = use_fixture || std::env::args().any(|arg| arg == "--open");
+    let runtime = if use_fixture {
         None
     } else {
         match StatPulseRuntime::initialize() {
@@ -81,7 +83,7 @@ fn main() {
         .map(|rt| rt.snapshot_live())
         .unwrap_or_else(headless_fixture);
     let is_island_mode = initial_live.preferences.layout_density == LayoutDensity::DynamicIsland;
-    let open_normal_window = headless || (open_on_launch && !is_island_mode);
+    let open_normal_window = use_fixture || (open_on_launch && !is_island_mode);
     if let Some(rt) = &runtime {
         rt.window_visible
             .store(open_normal_window, std::sync::atomic::Ordering::SeqCst);
@@ -98,7 +100,7 @@ fn main() {
         ..AppSpec::new("StatPulse", initial_size, || AppState::new(None, headless_fixture(), true), view)
     })
     .init(move || {
-        let mut st = AppState::new(init_rt.clone(), init_live.clone(), headless);
+        let mut st = AppState::new(init_rt.clone(), init_live.clone(), use_fixture);
         st.window_visible = open_normal_window;
         st
     })
