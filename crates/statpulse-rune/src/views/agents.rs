@@ -2,7 +2,7 @@ use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
+use crate::views::{DETAIL_SIZE, SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 
@@ -116,21 +116,32 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             )),
             palette,
         ))
-        .child(kv_row(
-            "agents-bridge-srv",
-            "Unix Socket",
-            if hooks.server_running {
-                format!("Listening · {}", hooks.socket_path)
-            } else {
-                "Stopped".into()
-            },
-            if hooks.server_running {
-                palette.good
-            } else {
-                palette.text_secondary
-            },
-            palette,
-        ));
+        .child(
+            row()
+                .key("agents-bridge-srv")
+                .w_full()
+                .justify_between()
+                .items_start()
+                .gap(SPACE_MD)
+                .child(
+                    text("Unix Socket")
+                        .key("agents-bridge-srv-lbl")
+                        .font(text_style(DETAIL_SIZE, 400.0, palette))
+                        .color(palette.text_secondary),
+                )
+                .child(
+                    text(if hooks.server_running {
+                        format!("Listening · {}", hooks.socket_path)
+                    } else {
+                        "Stopped".into()
+                    })
+                    .key("agents-bridge-srv-val")
+                    .shrink()
+                    .wrap_anywhere()
+                    .font(text_style(DETAIL_SIZE, 600.0, palette))
+                    .color(if hooks.server_running { palette.good } else { palette.text_secondary }),
+                ),
+        );
     root = root.child(bridge_card);
 
     let Some(extras) = &data.extras else {

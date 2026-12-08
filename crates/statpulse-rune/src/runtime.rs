@@ -361,8 +361,19 @@ pub fn headless_fixture() -> LiveData {
     extras.silicon_power.gpu_mhz = 920;
     extras.silicon_power.dram_bw_gbps = 48.6;
     extras.homebrew_outdated = HomebrewOutdatedInfo {
-        count: 2,
-        packages: vec!["ripgrep".into(), "bat".into()],
+        count: 8,
+        packages: [
+            "ripgrep",
+            "bat",
+            "gstreamer",
+            "python@3.13",
+            "aws-session-manager-plugin",
+            "homebrew/cask-versions/microsoft-remote-desktop-beta",
+            "openssl@3",
+            "postgresql@16",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
     };
 
     extras.audio.output_volume = 62;
@@ -597,14 +608,14 @@ pub fn headless_fixture() -> LiveData {
                     phys_footprint_mb: Some(1310.0),
                 },
                 ProcessReading {
-                    name: "rust-analyzer".into(),
+                    name: "com.apple.WebKit.WebContent.Development".into(),
                     cpu_percent: 14.8,
                     memory_mb: 980.0,
-                    process_count: 1,
+                    process_count: 12,
                     primary_pid: 3180,
-                    is_paused: false,
+                    is_paused: true,
                     energy_mw: Some(1150.0),
-                    disk_io_bps: 0.0,
+                    disk_io_bps: 98_765_432.0,
                     phys_footprint_mb: Some(920.0),
                 },
                 ProcessReading {
@@ -774,7 +785,7 @@ pub fn headless_fixture() -> LiveData {
         },
         agent_hooks: AgentHookStatus {
             server_running: true,
-            socket_path: "~/.statpulse/hooks.sock".into(),
+            socket_path: "/Users/development/Library/Application Support/com.statpulse.development/agent-hooks.sock".into(),
             claude_hooks_installed: true,
             pending_approvals: vec![AgentApprovalRequest {
                 id: "req-1".into(),

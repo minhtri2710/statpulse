@@ -2,9 +2,9 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, hex};
 use crate::views::{
-    action_chip, card, format_memory_mb, kv_row, progress_bar, page, section_head, text_style,
+    SPACE_SM, action_chip, card, format_memory_mb, kv_row, progress_bar, page, section_head, text_style,
 };
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 use statpulse_core::application_preferences::contract::QuickSwitchId;
 
@@ -623,14 +623,26 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     }
 
     let brew_card = (extras.homebrew_outdated.count > 0).then(|| {
-        let mut pkgs_row = row().key("sys-brew-pkgs").w_full().gap(4.0);
+        let mut pkgs_row = row().key("sys-brew-pkgs").w_full().flex_wrap().gap(SPACE_SM);
         for (i, pkg) in extras.homebrew_outdated.packages.iter().take(6).enumerate() {
             pkgs_row = pkgs_row.child(
-                el().key(format!("sys-brew-pkg-{i}")).child(
-                    Badge::new(pkg.as_str())
-                        .variant(BadgeVariant::Warning)
-                        .build(kit),
-                ),
+                row()
+                    .key(format!("sys-brew-pkg-{i}"))
+                    .shrink()
+                    .center_y()
+                    .px(SPACE_SM)
+                    .py(2.5)
+                    .radius(2.0)
+                    .fill(kit.c.warning.bg)
+                    .border(0.5, kit.c.warning.border)
+                    .child(
+                        text(pkg)
+                            .key(format!("sys-brew-pkg-{i}-name"))
+                            .shrink()
+                            .wrap_anywhere()
+                            .font(TextStyle { line_height: kit.text_size(11.0), ..kit.ty.small_medium })
+                            .color(kit.c.warning.fg),
+                    ),
             );
         }
         let copy_brew = el()

@@ -3,7 +3,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{
-    DETAIL_SIZE, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page, section_head,
+    DETAIL_SIZE, SPACE_SM, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page, section_head,
     text_style,
 };
 use rune::{El, col, el, row, text};
@@ -207,11 +207,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
             let mut title_row = row()
                 .key(format!("apps-title-row-{idx}"))
+                .shrink()
                 .gap(5.0)
                 .center_y()
                 .child(
                     text(&p.name)
                         .key(format!("apps-name-{idx}"))
+                        .shrink()
+                        .wrap_anywhere()
                         .font(text_style(11.0, 600.0, palette))
                         .color(palette.text),
                 );
@@ -275,6 +278,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         row()
                             .key(format!("apps-top-{idx}"))
                             .w_full()
+                            .flex_wrap()
+                            .gap(SPACE_SM)
                             .justify_between()
                             .center_y()
                             .child(title_row)
@@ -288,6 +293,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             format_memory_mb(mem_mb)
                         ))
                         .key(format!("apps-stats-{idx}"))
+                        .wrap()
                         .font(text_style(DETAIL_SIZE, 400.0, palette))
                         .color(palette.text_secondary),
                     ),

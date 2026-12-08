@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
+use crate::views::{SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
 use crate::workspace;
 use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
@@ -23,9 +23,12 @@ fn switch_row(
         .w_full()
         .justify_between()
         .center_y()
+        .gap(SPACE_MD)
         .child(
             text(label)
                 .key(format!("{key}-lbl"))
+                .shrink()
+                .wrap()
                 .font(text_style(10.0, 500.0, palette))
                 .color(palette.text_secondary),
         )

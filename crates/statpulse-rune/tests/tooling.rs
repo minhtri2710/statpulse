@@ -175,6 +175,50 @@ fn dashboard_controls_stay_inside_their_rows_at_minimum_width() {
 
 #[cfg(unix)]
 #[test]
+fn long_content_stays_readable_at_minimum_width() {
+    let assert_inside = |tree: &serde_json::Value, container: &str, item: &str| {
+        let [cx, cy, cw, ch] = scene_rect(tree, container);
+        let [x, y, w, h] = scene_rect(tree, item);
+        assert!(x >= cx && x + w <= cx + cw + 0.02, "{item} overflows {container} horizontally");
+        assert!(y >= cy && y + h <= cy + ch + 0.02, "{item} overflows {container} vertically");
+    };
+
+    let system = scene_elements_with_args("system", &["--size", "360x1350"]);
+    for i in 0..6 {
+        let key = format!("sys-brew-pkg-{i}");
+        assert_inside(&system, "sys-brew-pkgs", &key);
+        assert_inside(&system, &key, &format!("{key}-name"));
+    }
+    let [_, first_y, _, _] = scene_rect(&system, "sys-brew-pkg-0");
+    let [_, last_y, _, last_height] = scene_rect(&system, "sys-brew-pkg-5");
+    assert!(last_y > first_y && last_height > 20.0, "long package names must wrap");
+
+    let apps = scene_elements_with_args("apps", &["--size", "360x650"]);
+    for item in ["apps-name-1", "apps-quit-1", "apps-cnt-1", "apps-paused-1", "apps-stats-1"] {
+        assert_inside(&apps, "apps-row-1-3180", item);
+    }
+    assert!(scene_rect(&apps, "apps-stats-1")[3] > 24.0, "process metadata must wrap");
+
+    let agents = scene_elements_with_args("agents", &["--size", "360x650"]);
+    let [label_x, _, label_width, label_height] = scene_rect(&agents, "agents-bridge-srv-lbl");
+    let [path_x, _, _, path_height] = scene_rect(&agents, "agents-bridge-srv-val");
+    assert!(path_x - (label_x + label_width) >= 7.98);
+    assert!(label_height < 20.0 && path_height > 24.0);
+    assert_inside(&agents, "agents-bridge-srv", "agents-bridge-srv-val");
+
+    let settings = scene_elements_with_args("settings", &["--size", "360x1350"]);
+    for key in ["set-at-perf", "set-prom-en"] {
+        let label = format!("{key}-lbl");
+        let switch = format!("{key}-sw");
+        let [label_x, _, label_width, _] = scene_rect(&settings, &label);
+        let [switch_x, ..] = scene_rect(&settings, &switch);
+        assert!(switch_x - (label_x + label_width) >= 7.98, "{key} has no label-to-switch gap");
+        assert_inside(&settings, key, &switch);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn home_prioritizes_attention_after_current_thermal_status() {
     for scene in ["home", "island-expanded"] {
         let tree = scene_elements(scene);
