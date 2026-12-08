@@ -20,7 +20,7 @@ use rune_kit::{Badge, BadgeVariant, Kit};
 use rune_motion::motion;
 use statpulse_core::system_extras::ProcessTarget;
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, QuickSwitchId,
+    ApplicationPreferenceChange, LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::hardware_telemetry::contract::FanActuationStatus;
 use statpulse_core::thermal_policy::contract::{
@@ -344,6 +344,14 @@ impl AppState {
 
     pub fn probe_localhost_ports(&mut self) {
         self.spawn_rt(|rt| rt.probe_localhost_ports());
+    }
+
+    pub fn select_workspace_mode(&mut self, value: LayoutDensity) {
+        if self.headless && value != LayoutDensity::DynamicIsland {
+            self.collapse_island();
+            self.window_visible = true;
+        }
+        self.apply_preference(ApplicationPreferenceChange::SetLayoutDensity { value });
     }
 
     pub fn apply_preference(&mut self, change: ApplicationPreferenceChange) {

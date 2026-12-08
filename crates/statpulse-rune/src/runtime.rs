@@ -1064,6 +1064,9 @@ impl StatPulseRuntime {
             });
             overlay.show();
         } else {
+            if self.island_expanded.swap(false, Ordering::SeqCst) {
+                overlay.update(|state, _| state.collapse_island());
+            }
             overlay.hide();
         }
     }
@@ -1249,7 +1252,14 @@ impl StatPulseRuntime {
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
+        let previous_layout = self.live.lock().unwrap().preferences.layout_density;
         let next = self.preferences.lock().unwrap().update(change)?;
+        let next_layout = next.layout_density;
+        let layout_changed = previous_layout != next_layout;
+        let show_window = layout_changed
+            && previous_layout == LayoutDensity::DynamicIsland
+            && self.island_expanded.load(Ordering::Relaxed)
+            && !self.window_visible.load(Ordering::Relaxed);
         let _ = self.telemetry_interval_tx.send(next.telemetry_interval_ms);
         self.prometheus.update(
             next.prometheus_exporter_enabled,
@@ -1265,6 +1275,17 @@ impl StatPulseRuntime {
                 .unwrap()
                 .layout_changed(live.preferences.layout_density, next.layout_density);
             live.preferences = next;
+        }
+        if layout_changed
+            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
+        {
+            if show_window {
+                self.window_visible.store(true, Ordering::SeqCst);
+                app.open();
+            }
+            if self.window_visible.load(Ordering::Relaxed) {
+                app.update(move |_, tx| tx.resize_window(layout_window_size(next_layout)));
+            }
         }
         self.push_live_to_ui();
         Ok(())

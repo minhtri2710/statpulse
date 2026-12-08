@@ -3,10 +3,11 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{DETAIL_SIZE, LABEL_SIZE, action_chip, card, section_head, text_style};
+use crate::workspace;
 use rune::{El, Key, Shadow, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 use rune_motion::motion;
-use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, PopoverLook};
+use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, LayoutDensity, PopoverLook};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub enum PaletteAction {
     PurgeRam,
     CleanOrphans,
     Look(PopoverLook),
+    Workspace(LayoutDensity),
     Refresh,
     CheckUpdate,
     ToggleHealthReport,
@@ -71,6 +73,14 @@ pub fn all_commands() -> Vec<PaletteCommand> {
         PaletteCommand { id: "act-refresh", category: "App", label: "Refresh Telemetry Snapshot", action: PaletteAction::Refresh },
         PaletteCommand { id: "act-update", category: "App", label: "Check for StatPulse Updates", action: PaletteAction::CheckUpdate },
     ]
+    .into_iter()
+    .chain(workspace::MODES.iter().map(|mode| PaletteCommand {
+        id: mode.id,
+        category: workspace::TITLE,
+        label: mode.label,
+        action: PaletteAction::Workspace(mode.density),
+    }))
+    .collect()
 }
 
 pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
@@ -132,6 +142,7 @@ fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::Look(value) => {
             s.apply_preference(ApplicationPreferenceChange::SetPopoverLook { value });
         }
+        PaletteAction::Workspace(value) => s.select_workspace_mode(value),
         PaletteAction::Refresh => s.trigger_refresh(),
         PaletteAction::CheckUpdate => s.check_for_update(),
         PaletteAction::ToggleHealthReport => {
@@ -336,6 +347,24 @@ mod tests {
             press(&mut rt, Key::Enter, plain);
             assert_eq!(rt.state.active_tab, AppTab::Volume);
             assert!(!rt.state.cmd_palette_open);
+        }
+    }
+
+    #[test]
+    fn palette_uses_the_shared_workspace_options_and_can_leave_island() {
+        let modes = filter_commands(workspace::TITLE);
+        assert_eq!(modes.len(), workspace::MODES.len());
+        let mut state = AppState::new(None, headless_fixture(), true);
+        for (cmd, mode) in modes.into_iter().zip(workspace::MODES) {
+            assert_eq!(cmd.label, mode.label);
+            state.live.preferences.layout_density = LayoutDensity::DynamicIsland;
+            state.island_expanded = true;
+            state.window_visible = false;
+            run_action(&mut state, cmd.action);
+            assert_eq!(state.live.preferences.layout_density, mode.density);
+            if mode.density != LayoutDensity::DynamicIsland {
+                assert!(!state.island_expanded && state.window_visible);
+            }
         }
     }
 }

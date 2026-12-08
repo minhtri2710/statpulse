@@ -8,8 +8,7 @@ use crate::views::{
 use rune::{El, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, ChartPalette, DynamicIslandDisplayMode, LayoutDensity,
-    TemperatureUnit,
+    ApplicationPreferenceChange, ChartPalette, TemperatureUnit,
 };
 
 const CHOICE_PADDING_Y: f32 = 6.0;
@@ -181,7 +180,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         tray_card = tray_card.child(r);
     }
 
-    // 3. Chart Palette, Layout Density, Dynamic Island Display, Temperature Unit
+    // 3. Chart Palette and Temperature Unit
     let layout_card = card("design-layout-card", palette)
         .child(section_head(
             "design-layout-head",
@@ -243,120 +242,14 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                         )),
                 ),
         )
-        .child(
-            row()
-                .key("design-density-row")
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(
-                    text("Density")
-                        .key("design-density-lbl")
-                        .font(text_style(10.0, 500.0, palette))
-                        .color(palette.text_secondary),
-                )
-                .child(
-                    row()
-                        .key("design-density-btns")
-                        .gap(4.0)
-                        .child(action_chip(
-                            "den-comf",
-                            "Comfortable",
-                            prefs.layout_density == LayoutDensity::Comfortable,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                                    value: LayoutDensity::Comfortable,
-                                });
-                            },
-                        ))
-                        .child(action_chip(
-                            "den-comp",
-                            "Compact",
-                            prefs.layout_density == LayoutDensity::Compact,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                                    value: LayoutDensity::Compact,
-                                });
-                            },
-                        ))
-                        .child(action_chip(
-                            "den-island",
-                            "Island",
-                            prefs.layout_density == LayoutDensity::DynamicIsland,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                                    value: LayoutDensity::DynamicIsland,
-                                });
-                            },
-                        )),
-                ),
-        )
-        .child(
-            row()
-                .key("design-island-disp-row")
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(
-                    text("Island")
-                        .key("design-island-disp-lbl")
-                        .font(text_style(10.0, 500.0, palette))
-                        .color(palette.text_secondary),
-                )
-                .child(
-                    row()
-                        .key("design-island-disp-btns")
-                        .gap(4.0)
-                        .child(action_chip(
-                            "isl-pri",
-                            "Primary",
-                            prefs.dynamic_island_display == DynamicIslandDisplayMode::Primary,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(
-                                    ApplicationPreferenceChange::SetDynamicIslandDisplay {
-                                        value: DynamicIslandDisplayMode::Primary,
-                                    },
-                                );
-                            },
-                        ))
-                        .child(action_chip(
-                            "isl-cur",
-                            "Cursor",
-                            prefs.dynamic_island_display == DynamicIslandDisplayMode::FollowCursor,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(
-                                    ApplicationPreferenceChange::SetDynamicIslandDisplay {
-                                        value: DynamicIslandDisplayMode::FollowCursor,
-                                    },
-                                );
-                            },
-                        ))
-                        .child(action_chip(
-                            "isl-all",
-                            "All",
-                            prefs.dynamic_island_display == DynamicIslandDisplayMode::AllDisplays,
-                            None,
-                            palette,
-                            |s| {
-                                s.apply_preference(
-                                    ApplicationPreferenceChange::SetDynamicIslandDisplay {
-                                        value: DynamicIslandDisplayMode::AllDisplays,
-                                    },
-                                );
-                            },
-                        )),
-                ),
-        )
+        .child(action_chip(
+            "design-workspace-settings",
+            "Workspace Mode Settings…",
+            false,
+            None,
+            palette,
+            |s| s.active_tab = crate::navigation::AppTab::Settings,
+        ))
         .child(
             row()
                 .key("design-unit-row")

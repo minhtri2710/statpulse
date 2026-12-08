@@ -127,3 +127,18 @@ fn unavailable_and_stale_sources_explain_what_to_do() {
         assert_eq!(element("action")["role"], "button");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_owns_the_named_workspace_choices() {
+    let tree = scene_elements("settings");
+    let elements = tree["elements"].as_array().unwrap();
+    for (key, label) in [
+        ("layout_comfortable", "Window"),
+        ("layout_compact", "Compact Window"),
+        ("layout_dynamic_island", "Dynamic Island"),
+    ] {
+        let element = elements.iter().find(|e| e["key"] == key).unwrap();
+        assert_eq!(element["label"], label);
+    }
+}

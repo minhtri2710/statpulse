@@ -2,10 +2,12 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
+use crate::workspace;
 use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, GlobalShortcutPreset, SUPPORTED_TELEMETRY_INTERVALS_MS,
+    ApplicationPreferenceChange, DynamicIslandDisplayMode, GlobalShortcutPreset, LayoutDensity,
+    SUPPORTED_TELEMETRY_INTERVALS_MS,
 };
 
 fn switch_row(
@@ -43,6 +45,51 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let prefs = &data.preferences;
     let launch_at_login = prefs.launch_at_login;
     let mic_shortcut = prefs.mic_mute_shortcut;
+
+    let mut modes = row().key("workspace-mode-options").gap(4.0);
+    for mode in workspace::MODES {
+        let selected = prefs.layout_density == mode.density;
+        modes = modes.child(
+            action_chip(mode.id, mode.label, selected, None, palette, move |s| {
+                s.select_workspace_mode(mode.density);
+            })
+            .a11y_selected(selected),
+        );
+    }
+    let mut workspace_card = card("set-workspace-card", palette)
+        .child(section_head(
+            "set-workspace-head",
+            workspace::TITLE,
+            None,
+            palette,
+        ))
+        .child(modes);
+    if prefs.layout_density == LayoutDensity::DynamicIsland {
+        let mut displays = row().key("workspace-display-options").gap(4.0);
+        for (key, label, value) in [
+            ("isl-pri", "Primary", DynamicIslandDisplayMode::Primary),
+            ("isl-cur", "Follow Cursor", DynamicIslandDisplayMode::FollowCursor),
+            ("isl-all", "All Displays", DynamicIslandDisplayMode::AllDisplays),
+        ] {
+            displays = displays.child(action_chip(
+                key,
+                label,
+                prefs.dynamic_island_display == value,
+                None,
+                palette,
+                move |s| {
+                    s.apply_preference(ApplicationPreferenceChange::SetDynamicIslandDisplay { value });
+                },
+            ));
+        }
+        workspace_card = workspace_card
+            .child(
+                text("Dynamic Island Display")
+                    .font(text_style(11.0, 500.0, palette))
+                    .color(palette.text_secondary),
+            )
+            .child(displays);
+    }
 
     // 1. General & Shortcuts
     let mut cadence_btns = row().key("set-cadence-btns").gap(4.0);
@@ -582,6 +629,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         );
 
     page("settings-root")
+        .child(workspace_card)
         .child(general_card)
         .child(tabs_card)
         .child(charge_card)

@@ -6,6 +6,7 @@ mod shell;
 mod theme;
 mod tray;
 mod views;
+mod workspace;
 
 use crate::navigation::AppTab;
 use crate::runtime::{StatPulseRuntime, headless_fixture};

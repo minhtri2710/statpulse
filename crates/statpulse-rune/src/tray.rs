@@ -1,9 +1,9 @@
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::shell::AppState;
-use crate::theme::layout_window_size;
+use crate::workspace;
 use rune::{AppHandle, Display, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
+    ApplicationPreferenceChange, MenuBarStyle, QuickSwitchId,
 };
 use statpulse_core::hardware_telemetry::contract::Availability;
 use statpulse_core::menu_bar;
@@ -132,24 +132,10 @@ pub fn build_tray_menu(data: &LiveData, window_visible: bool) -> Vec<TrayItem> {
     .enabled(prefs.enabled_features.fans);
 
     let layout_submenu = TrayItem::submenu(
-        "Layout",
-        [
-            TrayItem::check(
-                "layout_comfortable",
-                "Comfortable (420×700)",
-                prefs.layout_density == LayoutDensity::Comfortable,
-            ),
-            TrayItem::check(
-                "layout_compact",
-                "Compact (410×640)",
-                prefs.layout_density == LayoutDensity::Compact,
-            ),
-            TrayItem::check(
-                "layout_dynamic_island",
-                "Dynamic Island",
-                prefs.layout_density == LayoutDensity::DynamicIsland,
-            ),
-        ],
+        workspace::TITLE,
+        workspace::MODES.iter().map(|mode| {
+            TrayItem::check(mode.id, mode.label, prefs.layout_density == mode.density)
+        }),
     );
 
     let style_submenu = TrayItem::submenu("Menu Bar Style", style_items);
@@ -482,25 +468,12 @@ pub fn handle_tray_event(
                     rt.run_maintenance(&id);
                 });
             }
-            "layout_comfortable" | "layout_compact" | "layout_dynamic_island" => {
-                let density = match id.as_str() {
-                    "layout_compact" => LayoutDensity::Compact,
-                    "layout_dynamic_island" => LayoutDensity::DynamicIsland,
-                    _ => LayoutDensity::Comfortable,
-                };
+            id if let Some(mode) = workspace::MODES.iter().find(|mode| mode.id == id) => {
                 let rt = runtime.clone();
-                let app = app_handle.clone();
                 std::thread::spawn(move || {
-                    if rt
-                        .apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
-                            value: density,
-                        })
-                        .is_ok()
-                    {
-                        app.update(move |_, tx| {
-                            tx.resize_window(layout_window_size(density));
-                        });
-                    }
+                    let _ = rt.apply_preference(ApplicationPreferenceChange::SetLayoutDensity {
+                        value: mode.density,
+                    });
                 });
             }
             "toggle_traffic_light" => {
