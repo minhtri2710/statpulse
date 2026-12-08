@@ -896,6 +896,16 @@ fn periodic_charge_policy_active(
     prefs.enabled || prefs.heat_protection_enabled || runtime.last_applied_enabled == Some(false)
 }
 
+fn release_disabled_charge_hold(
+    runtime: &mut ChargePolicyRuntime,
+    enable_charging: impl FnOnce() -> Result<(), String>,
+) {
+    if runtime.last_applied_enabled == Some(false) && enable_charging().is_err() {
+        return;
+    }
+    *runtime = ChargePolicyRuntime::default();
+}
+
 fn reevaluate_awake_rules(
     awake: &Mutex<KeepAwakeManager>,
     enabled: bool,
@@ -1185,12 +1195,14 @@ impl StatPulseRuntime {
             self.policy.lock().unwrap().current()
         };
 
-        if prefs.enabled_features.devices
-            && let Availability::Available { value } = &snapshot.battery
-            && let Ok(mut charge) = self.charge_runtime.lock()
-            && periodic_charge_policy_active(&prefs.charge_limit, &charge)
-        {
-            charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
+        if let Ok(mut charge) = self.charge_runtime.lock() {
+            if !prefs.enabled_features.devices {
+                release_disabled_charge_hold(&mut charge, || client::set_charging_enabled(true));
+            } else if let Availability::Available { value } = &snapshot.battery
+                && periodic_charge_policy_active(&prefs.charge_limit, &charge)
+            {
+                charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
+            }
         }
 
         let extras = if win_visible {
@@ -2337,6 +2349,28 @@ mod tests {
         prefs.heat_protection_enabled = false;
         runtime.last_applied_enabled = Some(false);
         assert!(periodic_charge_policy_active(&prefs, &runtime));
+    }
+
+    #[test]
+    fn disabling_devices_retries_charging_restore_until_the_helper_confirms() {
+        let mut runtime = ChargePolicyRuntime {
+            holding: true,
+            last_applied_enabled: Some(false),
+            ..Default::default()
+        };
+        release_disabled_charge_hold(&mut runtime, || Err("helper unavailable".into()));
+        assert_eq!(runtime.last_applied_enabled, Some(false));
+        assert!(runtime.holding);
+
+        let mut enabled = false;
+        release_disabled_charge_hold(&mut runtime, || {
+            enabled = true;
+            Ok(())
+        });
+        assert!(enabled);
+        assert_eq!(runtime.last_applied_enabled, None);
+        assert!(!runtime.holding);
+        release_disabled_charge_hold(&mut runtime, || panic!("no charge hold to release"));
     }
 
     #[test]
