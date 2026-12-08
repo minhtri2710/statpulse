@@ -1014,9 +1014,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             )
     });
 
-    let mut root = page("home-view")
-        .child(utility_strip)
-        .child(hero_card);
+    let mut root = page("home-view").child(utility_strip).child(hero_card);
+    if let Some(attn) = attention_card {
+        root = root.child(attn);
+    }
     if let Some(cmp_card) = comparison_card {
         root = root.child(cmp_card);
     }
@@ -1031,9 +1032,6 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             .child(bento_row_1)
             .child(bento_row_2),
     );
-    if let Some(attn) = attention_card {
-        root = root.child(attn);
-    }
     root = root.child(fans_card).child(procs_card);
     if let Some(spec) = spectrum_card {
         root = root.child(spec);

@@ -96,3 +96,14 @@ fn system_storage_label_leaves_space_for_its_value() {
     let [value_x, ..] = scene_rect(&tree, "sys-ssd-smart-val");
     assert!(value_x - label_x - label_width >= 7.98);
 }
+
+#[cfg(unix)]
+#[test]
+fn home_prioritizes_attention_after_current_thermal_status() {
+    for scene in ["home", "island-expanded"] {
+        let tree = scene_elements(scene);
+        let y = |key| scene_rect(&tree, key)[1];
+        assert!(y("home-thermals") < y("home-attention"));
+        assert!(y("home-attention") < y("home-metrics"));
+    }
+}
