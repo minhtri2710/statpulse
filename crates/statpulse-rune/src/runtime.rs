@@ -1034,6 +1034,14 @@ impl StatPulseRuntime {
         self.sync_island(&data);
     }
 
+    pub fn collapse_island(&self) {
+        if self.island_expanded.swap(false, Ordering::SeqCst)
+            && let Some(overlay) = self.island_slot.lock().unwrap().as_ref()
+        {
+            overlay.update(|state, _| state.collapse_island());
+        }
+    }
+
     pub fn clear_island_alert(&self) {
         *self.island_alert.lock().unwrap() = None;
         let data = self.snapshot_live();

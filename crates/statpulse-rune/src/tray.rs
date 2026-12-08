@@ -517,6 +517,7 @@ fn toggle_popover_window(
         app_handle.hide();
     } else {
         runtime.window_visible.store(true, Ordering::SeqCst);
+        runtime.collapse_island();
         let tray_rect = tray_slot.lock().ok().and_then(|guard| {
             guard.as_ref().and_then(|tray| {
                 tray.set_highlighted(true);
