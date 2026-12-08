@@ -16,3 +16,6 @@ rune-motion = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent"] }

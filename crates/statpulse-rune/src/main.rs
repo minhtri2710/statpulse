@@ -110,6 +110,17 @@ fn main() {
     .release_gpu_when_closed()
     .wheel_glide(true)
     .trackpad_momentum(true)
+    .on_placement(|s, placement, _| {
+        if let Some(rt) = &s.runtime
+            && !placement.minimized
+            && !placement.full_screen
+            && placement.content_size.0 > 0
+            && placement.content_size.1 > 0
+        {
+            *rt.normal_window_size.lock().unwrap() = Some(placement.logical_content_size());
+        }
+        false
+    })
     .macos_window(MacWindowOptions::default().corner_radius(14.0).shadow(true))
     .window_options(WindowOptions {
         transparent: true,

@@ -1,7 +1,10 @@
 use crate::runtime::{LiveData, StatPulseRuntime};
 use crate::shell::AppState;
 use crate::theme::layout_window_size;
-use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::{
+    AppHandle, Display, DisplayTarget, OverlayPlacement, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec,
+};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
 };
@@ -535,27 +538,108 @@ fn toggle_popover_window(
         app_handle.hide();
     } else {
         runtime.window_visible.store(true, Ordering::SeqCst);
-        if let Ok(guard) = tray_slot.lock() {
-            if let Some(tray) = guard.as_ref() {
+        let tray_rect = tray_slot.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|tray| {
                 tray.set_highlighted(true);
-                if let Some([tx, ty, tw, th]) = tray.rect() {
-                    let density = runtime.snapshot_live().preferences.layout_density;
-                    let (win_w, _) = layout_window_size(density);
-                    // Position centered below the tray button in physical pixels (approx 2x scale fallback
-                    // if scale isn't directly queried here; Phase 4 refines multi-display positioning).
-                    let scale = rune::primary_display_scale().unwrap_or(2.0).max(1.0);
-                    let phys_w = (win_w * scale).round() as i32;
-                    let x = tx + (tw - phys_w) / 2;
-                    let y = ty + th + (6.0 * scale).round() as i32;
-                    app_handle.set_position((x.max(0), y.max(0)));
-                }
-            }
+                tray.rect()
+            })
+        });
+        let displays = rune::displays();
+        if let Some(display) = tray_display(&displays, tray_rect) {
+            let last_size = *runtime.normal_window_size.lock().unwrap();
+            let size = last_size.unwrap_or_else(|| {
+                layout_window_size(runtime.snapshot_live().preferences.layout_density)
+            });
+            let target = display
+                .id
+                .clone()
+                .map_or(DisplayTarget::Primary, DisplayTarget::Id);
+            app_handle.place(target, popover_frame(display, tray_rect, size));
+            // AppKit restores the saved origin when the autosave name is first assigned.
+            app_handle.update_if(|s, _| {
+                s.skip_frame_restore = true;
+                false
+            });
         }
         app_handle.open();
         let rt = runtime.clone();
         std::thread::spawn(move || {
             rt.refresh_now();
         });
+    }
+}
+
+fn tray_display(displays: &[Display], tray: Option<[i32; 4]>) -> Option<&Display> {
+    let primary = displays.iter().find(|d| d.primary).or(displays.first())?;
+    #[cfg(target_os = "macos")]
+    {
+        let pointer = objc2_app_kit::NSEvent::mouseLocation();
+        let [_, top, _, height] = primary.native_bounds();
+        let pointer_y = top + height - pointer.y;
+        if let Some(display) = displays
+            .iter()
+            .find(|d| contains_point(d.native_bounds(), pointer.x, pointer_y))
+        {
+            return Some(display);
+        }
+    }
+    tray.and_then(|rect| displays.iter().find(|d| tray_anchor(d, rect).is_some()))
+        .or(Some(primary))
+}
+
+fn contains_point([x, y, w, h]: [f64; 4], px: f64, py: f64) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
+}
+
+fn tray_anchor(display: &Display, [x, y, w, h]: [i32; 4]) -> Option<(f64, f64)> {
+    let center_x = (f64::from(x) + f64::from(w) / 2.0) / display.scale;
+    let center_y = (f64::from(y) + f64::from(h) / 2.0) / display.scale;
+    contains_point(display_bounds_in_points(display), center_x, center_y)
+        .then_some((center_x, (f64::from(y) + f64::from(h)) / display.scale))
+}
+
+fn display_bounds_in_points(display: &Display) -> [f64; 4] {
+    #[cfg(target_os = "macos")]
+    if display.id.is_some() {
+        return display.native_bounds();
+    }
+    let (x, y) = display.position;
+    let (w, h) = display.size;
+    [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]
+        .map(|value| value / display.scale)
+}
+
+fn popover_frame(display: &Display, tray: Option<[i32; 4]>, size: (f32, f32)) -> OverlayPlacement {
+    let ((x, y), (w, h)) = display.work_area();
+    let [screen_x, screen_y, _, _] = display_bounds_in_points(display);
+    let to_points = |value| value / display.scale;
+    let area = [
+        to_points(f64::from(x)) - screen_x,
+        to_points(f64::from(y)) - screen_y,
+        to_points(f64::from(w)),
+        to_points(f64::from(h)),
+    ];
+    let anchor = tray
+        .and_then(|rect| tray_anchor(display, rect))
+        .map(|(x, y)| (x - screen_x, y - screen_y));
+    fit_popover(area, anchor, size)
+}
+
+fn fit_popover(
+    [left, top, usable_w, usable_h]: [f64; 4],
+    anchor: Option<(f64, f64)>,
+    size: (f32, f32),
+) -> OverlayPlacement {
+    let width = f64::from(size.0).min(usable_w);
+    let height = f64::from(size.1).min(usable_h);
+    let (anchor_x, anchor_y) = anchor.unwrap_or((left + usable_w / 2.0, top));
+    let x = (anchor_x - width / 2.0 - left).clamp(0.0, usable_w - width) + left;
+    let y = (anchor_y + 6.0 - top).clamp(0.0, usable_h - height) + top;
+    OverlayPlacement::Rect {
+        x: x as f32,
+        y: y as f32,
+        width: width as f32,
+        height: height as f32,
     }
 }
 
@@ -571,6 +655,37 @@ pub fn _has_telemetry(data: &LiveData) -> bool {
 mod tests {
     use super::*;
     use crate::runtime::headless_fixture;
+
+    #[test]
+    fn popover_clamps_at_right_and_bottom_in_display_points() {
+        let frame = fit_popover(
+            [0.0, 38.0, 980.0, 720.0],
+            Some((950.0, 350.0)),
+            (560.0, 680.0),
+        );
+        assert_eq!(
+            frame,
+            OverlayPlacement::Rect {
+                x: 420.0,
+                y: 78.0,
+                width: 560.0,
+                height: 680.0,
+            }
+        );
+    }
+
+    #[test]
+    fn popover_shrinks_to_fit_the_usable_display() {
+        assert_eq!(
+            fit_popover([72.0, 28.0, 540.0, 600.0], None, (560.0, 680.0)),
+            OverlayPlacement::Rect {
+                x: 72.0,
+                y: 28.0,
+                width: 540.0,
+                height: 600.0,
+            }
+        );
+    }
 
     fn collect_ids(items: &[TrayItem], out: &mut Vec<String>) {
         for item in items {
