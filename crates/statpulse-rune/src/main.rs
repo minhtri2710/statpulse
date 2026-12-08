@@ -6,11 +6,13 @@ mod shell;
 mod theme;
 mod tray;
 mod views;
+#[cfg(target_os = "macos")]
+mod window_frame;
 mod workspace;
 
 use crate::navigation::AppTab;
 use crate::runtime::{StatPulseRuntime, headless_fixture};
-use crate::shell::{AppState, on_key, poll, view};
+use crate::shell::{AppState, on_key, view};
 use crate::theme::layout_window_size;
 use rune::{App, AppSpec, CloseResponse, ColorScheme, MacWindowOptions, Tray, WindowOptions};
 use statpulse_core::app_update::UpdateOffer;
@@ -120,7 +122,6 @@ fn main() {
     let init_live = initial_live.clone();
     let mut app = App::new(AppSpec {
         min_size: Some((360.0, 480.0)),
-        poll: Some(poll),
         on_key: Some(on_key),
         scenes: SCENES,
         ..AppSpec::new("StatPulse", initial_size, || AppState::new(None, headless_fixture(), true), view)
@@ -138,9 +139,13 @@ fn main() {
     .trackpad_momentum(true)
     .on_window(move |window| {
         if let Some(rt) = &window_rt
-            && let Some(frame) = rt.tray_open_frame.lock().unwrap().take()
         {
-            window.set_outer_frame(frame.position, frame.size);
+            let tray_frame = rt.tray_open_frame.lock().unwrap().take();
+            #[cfg(target_os = "macos")]
+            window_frame::remember(window, tray_frame.is_none());
+            if let Some(frame) = tray_frame {
+                window.set_outer_frame(frame.position, frame.size);
+            }
         }
     })
     .on_placement(|s, placement, _| {

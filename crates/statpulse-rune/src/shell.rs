@@ -38,7 +38,6 @@ pub struct AppState {
     pub cmd_palette_open: bool,
     pub window_visible: bool,
     pub headless: bool,
-    pub skip_frame_restore: bool,
     pub chart_hover: Option<usize>,
     pub fan_targets: HashMap<usize, i32>,
     pub rule_editor_open: bool,
@@ -88,7 +87,6 @@ impl AppState {
             cmd_palette_open: false,
             window_visible: headless,
             headless,
-            skip_frame_restore: false,
             chart_hover: None,
             fan_targets: HashMap::new(),
             rule_editor_open: false,
@@ -1803,13 +1801,6 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
-}
-
-pub fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
-    if !s.headless && !s.skip_frame_restore {
-        s.skip_frame_restore = rune_mac::remember_frame("StatPulseMain");
-    }
-    false
 }
 
 #[cfg(test)]

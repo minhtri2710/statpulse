@@ -3313,7 +3313,9 @@ dependencies = [
 name = "statpulse-rune"
 version = "1.8.3"
 dependencies = [
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rune",
  "rune-kit",
  "rune-mac",

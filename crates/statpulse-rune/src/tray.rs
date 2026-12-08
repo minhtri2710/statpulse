@@ -529,11 +529,6 @@ fn toggle_popover_window(
             let size = runtime.popover_size();
             *runtime.tray_open_frame.lock().unwrap() =
                 Some(popover_frame(display, tray_rect, size));
-            // AppKit restores the saved origin when the autosave name is first assigned.
-            app_handle.update_if(|s, _| {
-                s.skip_frame_restore = true;
-                false
-            });
         }
         app_handle.open();
         let rt = runtime.clone();
