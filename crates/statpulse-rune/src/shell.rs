@@ -508,8 +508,9 @@ impl AppState {
     }
 
     pub fn install_update(&mut self, version: impl Into<String>) {
-        let v = version.into();
-        self.spawn_rt(move |rt| rt.install_update(&v));
+        if let Some(runtime) = &self.runtime {
+            runtime.install_update(version.into());
+        }
     }
 
     pub fn discard_update(&mut self, version: impl Into<String>) {

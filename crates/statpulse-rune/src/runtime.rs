@@ -1,6 +1,7 @@
 use crate::island::{self, IslandAlert};
 use crate::navigation::{AppTab, TabCounts};
 use crate::shell::AppState;
+use crate::shortcuts;
 use crate::theme::layout_window_size;
 use crate::tray;
 use rune::{AppHandle, OverlayHandle, Tray};
@@ -972,25 +973,27 @@ impl RuntimeHistory {
         (*writes == HistoryWrites::Active).then(|| self.store.toggle_recording(start, None))
     }
 
-    fn handoff(&self, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        {
-            let mut writes = self.writes.lock().unwrap();
-            if *writes != HistoryWrites::Active {
-                return Err("an update or shutdown is already in progress".into());
-            }
-            self.store
-                .flush()
-                .map_err(|error| format!("could not save telemetry history: {error}"))?;
-            *writes = HistoryWrites::Updating;
+    fn pause_for_update(&self) -> Result<(), String> {
+        let mut writes = self.writes.lock().unwrap();
+        if *writes != HistoryWrites::Active {
+            return Err("an update or shutdown is already in progress".into());
         }
-        let result = install();
-        if result.is_err() {
-            let mut writes = self.writes.lock().unwrap();
-            if *writes == HistoryWrites::Updating {
-                *writes = HistoryWrites::Active;
-            }
+        self.store
+            .flush()
+            .map_err(|error| format!("could not save telemetry history: {error}"))?;
+        *writes = HistoryWrites::Updating;
+        Ok(())
+    }
+
+    fn resume_after_failed_update(&self) {
+        let mut writes = self.writes.lock().unwrap();
+        if *writes == HistoryWrites::Updating {
+            *writes = HistoryWrites::Active;
         }
-        result
+    }
+
+    fn is_active(&self) -> bool {
+        *self.writes.lock().unwrap() == HistoryWrites::Active
     }
 
     fn close(&self) -> Result<(), String> {
@@ -1238,6 +1241,7 @@ impl StatPulseRuntime {
     ) {
         *self.app_slot.lock().unwrap() = Some(app_handle.clone());
         *self.tray_slot.lock().unwrap() = Some(tray_slot);
+        shortcuts::attach(self, &self.preferences.lock().unwrap().current());
 
         power_management::register_power_events({
             let runtime = self.clone();
@@ -1432,6 +1436,9 @@ impl StatPulseRuntime {
         };
         let previous_layout = previous.layout_density;
         let next_layout = next.layout_density;
+        if shortcuts::changed(&previous, &next) {
+            self.refresh_shortcuts();
+        }
         let layout_changed = previous_layout != next_layout;
         let show_window = crate::workspace::opens_window(
             previous_layout,
@@ -2011,8 +2018,13 @@ impl StatPulseRuntime {
                 let next_prefs = reloaded_prefs.current();
                 let next_layout = next_prefs.layout_density;
                 let next_policy = reloaded_policy.current();
-                let previous_layout = self.layout_density();
+                let previous = self.preferences.lock().unwrap().current();
+                let previous_layout = previous.layout_density;
+                let shortcuts_changed = shortcuts::changed(&previous, &next_prefs);
                 *self.preferences.lock().unwrap() = reloaded_prefs;
+                if shortcuts_changed {
+                    self.refresh_shortcuts();
+                }
                 *self.policy.lock().unwrap() = reloaded_policy;
                 let _ = self
                     .telemetry_interval_tx
@@ -2357,18 +2369,62 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
-    pub fn install_update(&self, version: &str) {
+    pub fn install_update(self: &Arc<Self>, version: String) {
         let app = self.app_slot.lock().unwrap().clone();
-        let result = app
-            .ok_or_else(|| "application UI is not ready".to_string())
-            .and_then(|app| {
-                self.history.handoff(|| app_update::install(version))?;
-                app.quit();
-                Ok(())
+        let Some(app) = app else {
+            return;
+        };
+        if let Err(error) = self.history.pause_for_update() {
+            self.show_install_failure(error);
+            return;
+        }
+        shortcuts::clear();
+        let runtime = self.clone();
+        std::thread::spawn(move || match app_update::install(&version) {
+            Ok(()) => app.quit(),
+            Err(error) => {
+                runtime.history.resume_after_failed_update();
+                runtime.refresh_shortcuts();
+                runtime.show_install_failure(error);
+            }
+        });
+    }
+
+    fn show_install_failure(&self, error: String) {
+        self.live.lock().unwrap().status_message = Some(format!("Install failed: {error}"));
+        self.push_live_to_ui();
+    }
+
+    fn refresh_shortcuts(&self) {
+        if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            app.update(|state, _| {
+                if let Some(runtime) = &state.runtime
+                    && runtime.history.is_active()
+                {
+                    shortcuts::apply(&runtime.preferences.lock().unwrap().current());
+                }
             });
-        if let Err(error) = result {
-            self.live.lock().unwrap().status_message = Some(format!("Install failed: {error}"));
-            self.push_live_to_ui();
+        }
+    }
+
+    pub fn toggle_dashboard_shortcut(self: &Arc<Self>) {
+        if self.layout_density() == LayoutDensity::DynamicIsland {
+            if let Some(overlay) = self.island_slot.lock().unwrap().as_ref() {
+                overlay.update(|state, _| {
+                    if state.island_expanded {
+                        state.collapse_island();
+                    } else {
+                        state.expand_island();
+                        state.trigger_refresh();
+                    }
+                });
+            }
+        } else {
+            let app = self.app_slot.lock().unwrap().clone();
+            let tray_slot = self.tray_slot.lock().unwrap().clone();
+            if let (Some(app), Some(slot)) = (app, tray_slot) {
+                tray::toggle_popover_window(self, &app, &slot);
+            }
         }
     }
 
@@ -2488,26 +2544,22 @@ mod tests {
         sample.ts_ms = clock::now_unix_ms();
         history.record_sample(sample.clone());
 
-        assert_eq!(
-            history.handoff(|| Err("rollback".into())),
-            Err("rollback".into())
-        );
+        history.pause_for_update().unwrap();
+        assert!(!history.is_active());
+        history.resume_after_failed_update();
         sample.temp += 10.0;
         history.record_sample(sample.clone());
 
-        let replacement = history.handoff(|| {
-            let replacement = RuntimeHistory::new(path.clone());
-            assert_eq!(
-                replacement.store.get_payload("1h").samples[0].temp,
-                sample.temp
-            );
-            assert!(history.toggle_recording(true).is_none());
-            sample.temp += 10.0;
-            replacement.record_sample(sample.clone());
-            replacement.close().unwrap();
-            Ok(())
-        });
-        assert_eq!(replacement, Ok(()));
+        history.pause_for_update().unwrap();
+        let replacement = RuntimeHistory::new(path.clone());
+        assert_eq!(
+            replacement.store.get_payload("1h").samples[0].temp,
+            sample.temp
+        );
+        assert!(history.toggle_recording(true).is_none());
+        sample.temp += 10.0;
+        replacement.record_sample(sample.clone());
+        replacement.close().unwrap();
         history.close().unwrap();
         let restored = TelemetryHistoryStore::new(Some(path));
         assert_eq!(restored.get_payload("1h").samples[0].temp, sample.temp);

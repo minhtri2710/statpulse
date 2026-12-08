@@ -520,7 +520,7 @@ pub fn handle_tray_event(
     }
 }
 
-fn toggle_popover_window(
+pub(crate) fn toggle_popover_window(
     runtime: &Arc<StatPulseRuntime>,
     app_handle: &AppHandle<AppState>,
     tray_slot: &Arc<Mutex<Option<Tray>>>,

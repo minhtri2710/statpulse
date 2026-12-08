@@ -4,6 +4,7 @@ mod island;
 mod navigation;
 mod runtime;
 mod shell;
+mod shortcuts;
 mod theme;
 mod tray;
 mod views;
