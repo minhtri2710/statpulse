@@ -34,3 +34,65 @@ fn standalone_scene_reaches_rune_window_validation_without_live_runtime() {
         "{stderr}"
     );
 }
+
+#[cfg(unix)]
+fn scene_elements(scene: &str) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_statpulse-rune"))
+        .args(["--scene", scene, "--tree", "/dev/stdout"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn scene_rect(tree: &serde_json::Value, key: &str) -> [f64; 4] {
+    let rect = tree["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["key"] == key)
+        .unwrap()["rect"]
+        .as_array()
+        .unwrap();
+    [0, 1, 2, 3].map(|i| rect[i].as_f64().unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_uses_aligned_gutters_and_equal_metric_columns() {
+    let tree = scene_elements("home");
+    let rect = |key| scene_rect(&tree, key);
+
+    assert_eq!(rect("shell-rail")[2], 64.0);
+    assert_eq!(rect("tab-home")[3], 40.0);
+    assert_eq!(rect("shell-header")[3], 40.0);
+    assert_eq!(rect("shell-brand")[0], rect("tab-view-home")[0]);
+    let [x, y, width, height] = rect("bento-cpu");
+    assert!((rect("bento-gpu")[0] - (x + width) - 8.0).abs() < 0.02);
+    assert!((rect("bento-fan")[1] - (y + height) - 8.0).abs() < 0.02);
+    for (top, bottom) in [
+        ("bento-cpu", "bento-fan"),
+        ("bento-gpu", "bento-net"),
+        ("bento-mem", "bento-bat"),
+    ] {
+        let [top_x, _, top_width, _] = rect(top);
+        let [bottom_x, _, bottom_width, _] = rect(bottom);
+        assert_eq!(top_x, bottom_x);
+        assert!((top_width - width).abs() < 0.02);
+        assert_eq!(top_width, bottom_width);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn system_storage_label_leaves_space_for_its_value() {
+    let tree = scene_elements("system");
+    let [label_x, _, label_width, _] = scene_rect(&tree, "sys-ssd-smart-lbl");
+    let [value_x, ..] = scene_rect(&tree, "sys-ssd-smart-val");
+    assert!(value_x - label_x - label_width >= 7.98);
+}

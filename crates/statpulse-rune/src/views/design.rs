@@ -2,7 +2,9 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, all_looks, look_name, palette_for};
 use crate::tray::MENU_BAR_STYLES;
-use crate::views::{DETAIL_SIZE, action_chip, card, page, section_head, text_style};
+use crate::views::{
+    CONTROL_RADIUS, DETAIL_SIZE, SPACE_MD, action_chip, card, page, section_head, text_style,
+};
 use rune::{El, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch};
 use statpulse_core::application_preferences::contract::{
@@ -10,10 +12,7 @@ use statpulse_core::application_preferences::contract::{
     TemperatureUnit,
 };
 
-const CHOICE_GAP: f32 = 6.0;
-const CHOICE_PADDING_X: f32 = 8.0;
 const CHOICE_PADDING_Y: f32 = 6.0;
-const CHOICE_RADIUS: f32 = 7.0;
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let prefs = &data.preferences;
@@ -32,7 +31,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         let mut r = row()
             .key(format!("design-look-row-{row_idx}"))
             .w_full()
-            .gap(CHOICE_GAP);
+            .gap(SPACE_MD);
         for &look in chunk {
             let active = prefs.popover_look == look;
             let p = palette_for(look, prefs.chart_palette, load);
@@ -43,10 +42,10 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(6.0)
-                    .px(CHOICE_PADDING_X)
+                    .px(SPACE_MD)
                     .py(CHOICE_PADDING_Y)
                     .center_y()
-                    .radius(CHOICE_RADIUS)
+                    .radius(CONTROL_RADIUS)
                     .fill(if active {
                         palette.accent.alpha(0.18)
                     } else {
@@ -90,6 +89,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             name.to_string()
                         })
                         .key(format!("design-look-lbl-{look:?}"))
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
                         .font(text_style(
                             DETAIL_SIZE,
                             if active { 600.0 } else { 500.0 },
@@ -140,7 +142,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         let mut r = row()
             .key(format!("design-mbs-row-{row_idx}"))
             .w_full()
-            .gap(CHOICE_GAP);
+            .gap(SPACE_MD);
         for &(id, label, style) in chunk {
             let active = prefs.menu_bar_style == style;
             r = r.child(
@@ -148,9 +150,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .grow(1.0)
                     .min_w(0.0)
                     .center_y()
-                    .px(CHOICE_PADDING_X)
+                    .px(SPACE_MD)
                     .py(CHOICE_PADDING_Y)
-                    .radius(CHOICE_RADIUS)
+                    .radius(CONTROL_RADIUS)
                     .fill(if active {
                         palette.accent.alpha(0.18)
                     } else {
@@ -166,6 +168,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .child(
                         text(label)
                             .key(format!("design-mbs-{id}-lbl"))
+                            .truncate()
                             .font(text_style(
                                 DETAIL_SIZE,
                                 if active { 600.0 } else { 500.0 },

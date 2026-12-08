@@ -3,8 +3,8 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
-    action_chip, card, format_memory_mb, format_rate_bps, kv_row, mini_sparkline, page, progress_bar,
-    section_head, text_style,
+    CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card, format_memory_mb,
+    format_rate_bps, kv_row, mini_sparkline, page, progress_bar, section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -166,9 +166,9 @@ fn bento_tile(
         .label(tag)
         .grow(1.0)
         .min_w(0.0)
-        .gap(3.0)
-        .padding(7.5)
-        .radius(8.0)
+        .gap(SPACE_SM)
+        .padding(SPACE_MD)
+        .radius(CONTROL_RADIUS)
         .fill(palette.surface)
         .border(1.0, palette.card_border)
         .hover(palette.surface.brightness(1.18))
@@ -181,23 +181,28 @@ fn bento_tile(
                 .w_full()
                 .justify_between()
                 .center_y()
+                .gap(SPACE_SM)
                 .child(
                     text(tag)
                         .key(format!("{key}-tag"))
-                        .font(text_style(9.0, 700.0, palette))
+                        .font(text_style(LABEL_SIZE, 700.0, palette))
                         .color(palette.text_secondary),
                 )
                 .child(
                     text(sub_right)
                         .key(format!("{key}-sub"))
-                        .font(text_style(9.0, 500.0, palette).features("'tnum' 1"))
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .font(text_style(LABEL_SIZE, 500.0, palette).features("'tnum' 1"))
                         .color(palette.text_tertiary),
                 ),
         )
         .child(
             text(value)
                 .key(format!("{key}-val"))
-                .font(text_style(14.0, 700.0, palette).features("'tnum' 1"))
+                .truncate()
+                .font(text_style(TITLE_SIZE, 700.0, palette).features("'tnum' 1"))
                 .color(accent),
         )
         .child(mini_sparkline(format!("{key}-spk"), spark, accent, palette))
@@ -432,7 +437,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let bento_row_1 = row()
         .key("home-bento-1")
         .w_full()
-        .gap(6.0)
+        .gap(SPACE_MD)
         .child(bento_tile(
             "bento-cpu",
             "CPU",
@@ -467,7 +472,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let bento_row_2 = row()
         .key("home-bento-2")
         .w_full()
-        .gap(6.0)
+        .gap(SPACE_MD)
         .child(bento_tile(
             "bento-fan",
             "FANS",
@@ -1014,7 +1019,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     if let Some(hc) = health_card {
         root = root.child(hc);
     }
-    root = root.child(bento_row_1).child(bento_row_2);
+    root = root.child(
+        col()
+            .key("home-metrics")
+            .w_full()
+            .gap(SPACE_MD)
+            .child(bento_row_1)
+            .child(bento_row_2),
+    );
     if let Some(attn) = attention_card {
         root = root.child(attn);
     }

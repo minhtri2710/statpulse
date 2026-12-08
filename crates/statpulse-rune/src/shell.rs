@@ -8,6 +8,10 @@ use crate::theme::{LookPalette, ThermalLoad, hex, palette_for, rgba};
 use crate::views;
 use crate::views::apps::AppsSort;
 use crate::views::ports::PortsFilter;
+use crate::views::{
+    CONTROL_HEIGHT, CONTROL_LABEL_SIZE, CONTROL_RADIUS, DETAIL_SIZE, LABEL_SIZE, SPACE_MD,
+    SPACE_SM, TITLE_SIZE, WORKSPACE_INSET,
+};
 use rune::{
     Color, Current, Cx, El, Family, HelpKey, Icon, Key, KeyEvent, OverlayHandle, ScrollSpec,
     Shadow, SystemMaterial, TextEdit, TextStyle, Transition, Tx, col, el, row, text,
@@ -499,6 +503,12 @@ fn tab_icon(tab: AppTab) -> &'static Icon {
     }
 }
 
+const NAV_RAIL_WIDTH: f32 = 64.0;
+const NAV_ROW_HEIGHT: f32 = 40.0;
+const NAV_ICON_SIZE: f32 = 16.0;
+const HEADER_HEIGHT: f32 = 40.0;
+const HEADER_ICON_SIZE: f32 = 14.0;
+
 fn header_icon_button(
     key: &'static str,
     icon_ref: &'static Icon,
@@ -507,14 +517,14 @@ fn header_icon_button(
     palette: &LookPalette,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let radius = if palette.pill_buttons { 999.0 } else { 7.0 };
+    let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
     row()
         .key(key)
         .role("button")
         .label(a11y_label)
         .help(a11y_label)
         .help_keys(help_keys)
-        .size(24.0, 24.0)
+        .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
         .center()
         .radius(radius)
         .fill(palette.surface)
@@ -524,7 +534,7 @@ fn header_icon_button(
         .cursor(rune::Cursor::Pointer)
         .on_press_tx(on_press)
         .child(
-            rune::icon(icon_ref, 12.5)
+            rune::icon(icon_ref, HEADER_ICON_SIZE)
                 .key(format!("{key}-ico"))
                 .color(palette.text_tertiary),
         )
@@ -546,7 +556,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         ThermalLoad::Hot => palette.bad,
     };
 
-    // Left vertical navigation rail (56pt)
+    // Left vertical navigation rail
     let brand_badge = row()
         .key("rail-brand")
         .size(28.0, 28.0)
@@ -584,14 +594,14 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     for (idx, tab) in tabs.into_iter().enumerate() {
         let is_active = tab == active_tab;
         let badge_count = get_tab_badge(tab, counts);
-        let radius = if palette.pill_buttons { 999.0 } else { 8.0 };
+        let radius = if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS };
 
         let mut icon_wrap = row()
             .key(format!("rail-{}-ico-wrap", tab.id()))
             .gap(2.0)
             .center()
             .child(
-                rune::icon(tab_icon(tab), 13.5)
+                rune::icon(tab_icon(tab), NAV_ICON_SIZE)
                     .key(format!("rail-{}-ico", tab.id()))
                     .color(if is_active {
                         palette.accent
@@ -604,7 +614,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             icon_wrap = icon_wrap.child(
                 text(n.to_string())
                     .key(format!("rail-{}-badge", tab.id()))
-                    .font(text_style(8.0, 700.0, &palette).features("'tnum' 1"))
+                    .font(text_style(LABEL_SIZE, 700.0, &palette).features("'tnum' 1"))
                     .color(if is_active {
                         palette.accent
                     } else {
@@ -633,10 +643,9 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .role("tab")
             .label(tab.title())
             .help(tab.title())
-            .w(48.0)
-            .py(4.5)
+            .size(NAV_RAIL_WIDTH - 2.0 * SPACE_SM, NAV_ROW_HEIGHT)
             .gap(2.0)
-            .items_center()
+            .center()
             .radius(radius)
             .fill(if is_active {
                 palette.accent.alpha(0.14)
@@ -661,7 +670,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .child(
                 text(tab.label())
                     .key(format!("tab-{}-lbl", tab.id()))
-                    .font(text_style(8.5, if is_active { 600.0 } else { 500.0 }, &palette))
+                    .font(text_style(LABEL_SIZE, if is_active { 600.0 } else { 500.0 }, &palette))
                     .color(if is_active {
                         palette.accent
                     } else {
@@ -684,11 +693,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
 
     let mut rail = col()
         .key("shell-rail")
-        .w(56.0)
+        .w(NAV_RAIL_WIDTH)
         .h_full()
-        .py(8.0)
-        .px(4.0)
-        .gap(6.0)
+        .py(SPACE_MD)
+        .px(SPACE_SM)
+        .gap(SPACE_MD)
         .items_center()
         .fill(palette.rail)
         .border_sides([0.0, 1.0, 0.0, 0.0], palette.card_border)
@@ -706,7 +715,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         ThermalPolicyMode::Performance => "★ Perf",
         ThermalPolicyMode::Custom => "★ Custom",
     };
-    let mut header_right = row().key("shell-header-actions").gap(4.0).center_y();
+    let mut header_right = row().key("shell-header-actions").gap(SPACE_SM).center_y();
     if s.live.awake.keep_awake_active {
         header_right = header_right.child(
             row()
@@ -735,7 +744,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                             .unwrap_or_else(|| "Awake".into()),
                     )
                     .key("hdr-awake-txt")
-                    .font(text_style(9.0, 600.0, &palette).features("'tnum' 1"))
+                    .font(text_style(LABEL_SIZE, 600.0, &palette).features("'tnum' 1"))
                     .color(palette.warn),
                 ),
         );
@@ -764,10 +773,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     }
     header_right = header_right
         .child(
-            el().key("btn-cycle-policy")
-                .px(7.0)
-                .py(3.5)
-                .radius(if palette.pill_buttons { 999.0 } else { 6.0 })
+            row().key("btn-cycle-policy")
+                .px(SPACE_MD)
+                .min_h(CONTROL_HEIGHT)
+                .center()
+                .radius(if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS })
                 .fill(palette.surface)
                 .hover(palette.surface.brightness(1.25))
                 .border(1.0, palette.border)
@@ -777,7 +787,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(policy_short)
                         .key("btn-cycle-policy-t")
-                        .font(text_style(9.5, 600.0, &palette))
+                        .font(text_style(CONTROL_LABEL_SIZE, 600.0, &palette))
                         .color(palette.text_tertiary),
                 ),
         )
@@ -829,17 +839,20 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     let header = row()
         .key("shell-header")
         .w_full()
-        .h(38.0)
+        .h(HEADER_HEIGHT)
         .justify_between()
         .center_y()
-        .px(12.0)
+        .px(WORKSPACE_INSET)
+        .gap(SPACE_MD)
         .fill(palette.rail)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.card_border)
         .window_drag()
         .child(
             row()
                 .key("shell-brand")
-                .gap(7.0)
+                .gap(SPACE_SM)
+                .min_w(0.0)
+                .shrink()
                 .center_y()
                 .child(
                     el().key("shell-severity-dot")
@@ -858,14 +871,11 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(active_tab.title())
                         .key("shell-title")
-                        .font(text_style(12.5, 700.0, &palette))
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .font(text_style(TITLE_SIZE, 700.0, &palette))
                         .color(palette.text),
-                )
-                .child(
-                    text(format!("v{}", statpulse_core::APP_VERSION))
-                        .key("shell-version")
-                        .font(text_style(9.5, 500.0, &palette))
-                        .color(palette.text_secondary),
                 ),
         )
         .child(header_right);
@@ -899,8 +909,8 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(10.0)
-        .gap(8.0)
+        .padding(WORKSPACE_INSET)
+        .gap(SPACE_MD)
         .scroll(ScrollSpec::default());
 
     if let Some(msg) = &s.live.status_message {
@@ -918,7 +928,8 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .child(
                     text(msg.clone())
                         .key("shell-status-msg")
-                        .font(text_style(10.5, 500.0, &palette))
+                        .wrap()
+                        .font(text_style(DETAIL_SIZE, 500.0, &palette))
                         .color(palette.text),
                 ),
         );
@@ -993,7 +1004,7 @@ fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) 
         .w_full()
         .justify_between()
         .center_y()
-        .px(if oled { 18.0 } else { 12.0 })
+        .px(if oled { 18.0 } else { WORKSPACE_INSET })
         .py(if oled { 8.0 } else { 6.0 })
         .fill(if oled { hex(0x000000) } else { palette.rail })
         .border_sides([1.0, 0.0, 0.0, 0.0], palette.card_border)

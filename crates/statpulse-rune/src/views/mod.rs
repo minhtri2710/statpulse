@@ -21,10 +21,20 @@ use rune::{
 use rune_motion::motion;
 
 pub const LABEL_SIZE: f32 = 10.0;
-pub const DETAIL_SIZE: f32 = 10.5;
+pub const CONTROL_LABEL_SIZE: f32 = 11.0;
+pub const DETAIL_SIZE: f32 = 12.0;
+pub const SECTION_TITLE_SIZE: f32 = 13.0;
+pub const TITLE_SIZE: f32 = 15.0;
+pub const SPACE_SM: f32 = 4.0;
+pub const SPACE_MD: f32 = 8.0;
+pub const SPACE_LG: f32 = 12.0;
+pub const WORKSPACE_INSET: f32 = 16.0;
+pub const CONTROL_HEIGHT: f32 = 24.0;
+pub const CONTROL_RADIUS: f32 = 8.0;
+const CARD_RADIUS: f32 = 12.0;
 
 pub fn page(key: &'static str) -> El {
-    col().key(key).w_full().gap(10.0)
+    col().key(key).w_full().gap(SPACE_LG)
 }
 
 pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
@@ -39,9 +49,9 @@ pub fn card(key: impl Into<String>, palette: &LookPalette) -> El {
     col()
         .key(key.into())
         .w_full()
-        .gap(7.0)
-        .padding(10.0)
-        .radius(10.0)
+        .gap(SPACE_MD)
+        .padding(SPACE_LG)
+        .radius(CARD_RADIUS)
         .fill(palette.card)
         .gradient(palette.card.brightness(1.06), palette.card)
         .border(1.0, palette.card_border)
@@ -67,11 +77,15 @@ pub fn section_head(
         .w_full()
         .justify_between()
         .center_y()
+        .gap(SPACE_MD)
         .child(
-            text(title.into().to_ascii_uppercase())
+            text(title.into())
                 .key(format!("{key_s}-title"))
-                .font(text_style(LABEL_SIZE, 600.0, palette))
-                .color(palette.text_secondary),
+                .min_w(0.0)
+                .shrink()
+                .wrap()
+                .font(text_style(SECTION_TITLE_SIZE, 700.0, palette))
+                .color(palette.text),
         );
     if let Some(accessory) = right {
         r = r.child(accessory);
@@ -92,15 +106,22 @@ pub fn kv_row(
         .w_full()
         .justify_between()
         .center_y()
+        .gap(SPACE_MD)
         .child(
             text(label.into())
                 .key(format!("{key_s}-lbl"))
+                .min_w(0.0)
+                .shrink()
+                .wrap()
                 .font(text_style(DETAIL_SIZE, 400.0, palette))
                 .color(palette.text_secondary),
         )
         .child(
             text(value.into())
                 .key(format!("{key_s}-val"))
+                .min_w(0.0)
+                .shrink()
+                .wrap()
                 .font(text_style(DETAIL_SIZE, 600.0, palette))
                 .color(value_color),
         )
@@ -133,10 +154,11 @@ pub fn action_chip(
     };
     let fg = if active { tint } else { palette.text_tertiary };
 
-    el().key(key_s.clone())
-        .px(8.0)
-        .py(4.0)
-        .radius(if palette.pill_buttons { 999.0 } else { 6.0 })
+    row().key(key_s.clone())
+        .px(SPACE_MD)
+        .min_h(CONTROL_HEIGHT)
+        .center()
+        .radius(if palette.pill_buttons { 999.0 } else { CONTROL_RADIUS })
         .fill(bg)
         .hover(hover_bg)
         .border(1.0, border)
@@ -146,7 +168,7 @@ pub fn action_chip(
         .child(
             text(label.into())
                 .key(format!("{key_s}-txt"))
-                .font(text_style(LABEL_SIZE, 600.0, palette))
+                .font(text_style(CONTROL_LABEL_SIZE, 600.0, palette))
                 .color(fg),
         )
 }
