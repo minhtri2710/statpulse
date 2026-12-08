@@ -83,7 +83,8 @@ fn main() {
         .map(|rt| rt.snapshot_live())
         .unwrap_or_else(headless_fixture);
     let is_island_mode = initial_live.preferences.layout_density == LayoutDensity::DynamicIsland;
-    let open_normal_window = use_fixture || (open_on_launch && !is_island_mode);
+    let open_normal_window =
+        open_normal_window_on_launch(use_fixture, open_on_launch, is_island_mode);
     if let Some(rt) = &runtime {
         rt.window_visible
             .store(open_normal_window, std::sync::atomic::Ordering::SeqCst);
@@ -150,7 +151,7 @@ fn main() {
         CloseResponse::Close
     });
 
-    if !open_on_launch {
+    if !open_normal_window {
         app = app.windowless();
     }
 
@@ -186,4 +187,20 @@ fn main() {
         rt.shutdown();
     }
     drop(tray_slot.lock().unwrap().take());
+}
+
+fn open_normal_window_on_launch(use_fixture: bool, open_on_launch: bool, is_island_mode: bool) -> bool {
+    use_fixture || (open_on_launch && !is_island_mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_normal_window_on_launch;
+
+    #[test]
+    fn island_open_launch_does_not_create_the_normal_window() {
+        assert!(!open_normal_window_on_launch(false, true, true));
+        assert!(open_normal_window_on_launch(false, true, false));
+        assert!(open_normal_window_on_launch(true, true, true));
+    }
 }
