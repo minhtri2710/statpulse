@@ -1256,10 +1256,12 @@ impl StatPulseRuntime {
         let next = self.preferences.lock().unwrap().update(change)?;
         let next_layout = next.layout_density;
         let layout_changed = previous_layout != next_layout;
-        let show_window = layout_changed
-            && previous_layout == LayoutDensity::DynamicIsland
-            && self.island_expanded.load(Ordering::Relaxed)
-            && !self.window_visible.load(Ordering::Relaxed);
+        let show_window = crate::workspace::opens_window(
+            previous_layout,
+            next_layout,
+            self.island_expanded.load(Ordering::Relaxed),
+            self.window_visible.load(Ordering::Relaxed),
+        );
         let _ = self.telemetry_interval_tx.send(next.telemetry_interval_ms);
         self.prometheus.update(
             next.prometheus_exporter_enabled,
@@ -1288,6 +1290,10 @@ impl StatPulseRuntime {
             }
         }
         self.push_live_to_ui();
+        drop(_pub_guard);
+        if show_window {
+            self.refresh_now();
+        }
         Ok(())
     }
 
