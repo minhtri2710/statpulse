@@ -1470,7 +1470,10 @@ pub fn run() {
                 agent_hooks::resolve_hook_socket_path(Some(&app_data_dir)),
             ));
             _app.manage(hooks_state.clone());
-            agent_hooks::spawn_hook_server(hooks_state.clone(), tauri::async_runtime::handle().inner());
+            agent_hooks::spawn_hook_server(
+                hooks_state.clone(),
+                tauri::async_runtime::handle().inner(),
+            );
             let preferences =
                 ApplicationPreferencesModule::load(profile_files.clone(), login_item.clone())?;
             let (telemetry_interval, mut telemetry_interval_updates) =
