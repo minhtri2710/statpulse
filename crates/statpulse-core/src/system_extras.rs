@@ -31,7 +31,8 @@ pub use developer_tools::{
     set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
     unload_ollama_model, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown,
     AiTokenUsageSummary, ContainerItem, GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult,
-    OllamaModelItem, OrphanedProcessItem, ProcessInspection, QuickSwitchState, UserScriptCommand,
+    OllamaModelItem, OrphanedProcessItem, ProcessInspection, ProcessTarget, QuickSwitchState,
+    UserScriptCommand,
 };
 pub use devices::{
     collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,

@@ -18,6 +18,7 @@ use rune::{
 };
 use rune_kit::{Badge, BadgeVariant, Kit};
 use rune_motion::motion;
+use statpulse_core::system_extras::ProcessTarget;
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, QuickSwitchId,
 };
@@ -68,7 +69,11 @@ pub struct AppState {
 }
 
 enum PendingAction {
-    StopProcess { pid: u32, name: String },
+    StopProcess {
+        pid: u32,
+        name: String,
+        target: Option<ProcessTarget>,
+    },
     CleanOrphans,
     DustBlast,
 }
@@ -278,17 +283,32 @@ impl AppState {
     }
 
     pub fn terminate_process(&mut self, pid: u32, name: impl Into<String>) {
-        self.pending_action = Some(PendingAction::StopProcess { pid, name: name.into() });
+        let target = if self.runtime.is_some() {
+            match ProcessTarget::capture(pid) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    self.live.status_message = Some(format!("{err} Refresh before trying again."));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.pending_action = Some(PendingAction::StopProcess {
+            pid,
+            name: name.into(),
+            target,
+        });
     }
 
     fn confirm_pending_action(&mut self) {
         match self.pending_action.take() {
-            Some(PendingAction::StopProcess { pid, name }) => {
-                self.spawn_rt(move |rt| rt.terminate_process(pid, &name));
+            Some(PendingAction::StopProcess { name, target: Some(target), .. }) => {
+                self.spawn_rt(move |rt| rt.terminate_process(target, &name));
             }
             Some(PendingAction::CleanOrphans) => self.run_maintenance("maint_cleanup_orphans"),
             Some(PendingAction::DustBlast) => self.spawn_rt(|rt| rt.start_dust_blast()),
-            None => {}
+            Some(PendingAction::StopProcess { target: None, .. }) | None => {}
         }
     }
 
@@ -1494,7 +1514,7 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
 
 fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> El {
     let (title, message, confirm) = match action {
-        PendingAction::StopProcess { pid, name } => (
+        PendingAction::StopProcess { pid, name, .. } => (
             format!("Stop {name}?"),
             format!("This sends a termination signal to PID {pid}. Unsaved work may be lost."),
             "Stop Process",

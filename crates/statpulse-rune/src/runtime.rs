@@ -1606,8 +1606,9 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
-    pub fn terminate_process(&self, pid: u32, name: &str) {
-        let msg = match system_extras::terminate_user_process(pid) {
+    pub fn terminate_process(&self, target: system_extras::ProcessTarget, name: &str) {
+        let pid = target.pid();
+        let msg = match target.terminate() {
             Ok(()) => format!("Sent SIGTERM to {name} (PID {pid})"),
             Err(e) => format!("Terminate failed: {e}"),
         };
