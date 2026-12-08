@@ -3,7 +3,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{action_chip, card, section_head, text_style};
-use rune::{El, Shadow, TextEdit, col, row, text};
+use rune::{El, Key, Shadow, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 use rune_motion::motion;
 use statpulse_core::application_preferences::contract::{ApplicationPreferenceChange, PopoverLook};
@@ -85,11 +85,41 @@ pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
         .collect()
 }
 
-pub fn visible_matches(query: &str) -> Vec<PaletteCommand> {
+fn visible_matches(query: &str) -> Vec<PaletteCommand> {
     filter_commands(query).into_iter().take(8).collect()
 }
 
-pub fn run_action(s: &mut AppState, action: PaletteAction) {
+pub fn close(s: &mut AppState) {
+    s.cmd_palette_open = false;
+    s.cmd_selected_idx = 0;
+}
+
+fn on_key(s: &mut AppState, key: &Key) -> bool {
+    let matches = visible_matches(&s.cmd_query.text);
+    match key {
+        Key::Down if !matches.is_empty() => {
+            s.cmd_selected_idx = (s.cmd_selected_idx + 1) % matches.len();
+        }
+        Key::Up if !matches.is_empty() => {
+            s.cmd_selected_idx = if s.cmd_selected_idx == 0 {
+                matches.len() - 1
+            } else {
+                s.cmd_selected_idx - 1
+            };
+        }
+        Key::Enter => {
+            let idx = s.cmd_selected_idx.min(matches.len().saturating_sub(1));
+            if let Some(cmd) = matches.into_iter().nth(idx) {
+                run_action(s, cmd.action);
+            }
+        }
+        Key::Down | Key::Up => {}
+        _ => return false,
+    }
+    true
+}
+
+fn run_action(s: &mut AppState, action: PaletteAction) {
     match action {
         PaletteAction::Tab(tab) => s.active_tab = tab,
         PaletteAction::Thermal(mode) => s.select_thermal_mode(mode),
@@ -113,8 +143,7 @@ pub fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::StopFocus => s.stop_focus_timer(),
         PaletteAction::ExportProfile => s.export_profile_json(),
     }
-    s.cmd_palette_open = false;
-    s.cmd_selected_idx = 0;
+    close(s);
     s.cmd_query = TextEdit::default();
 }
 
@@ -141,13 +170,12 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
             inset: false,
         })
         .on_press(|_: &mut AppState| {})
+        .modal(true, close)
+        .on_key_preview(|s: &mut AppState, ev, _| on_key(s, &ev.key))
         .child(section_head(
             "cmd-palette-head",
             format!("Command Palette ({total_hits})"),
-            Some(action_chip("cmd-close", "Esc", false, None, palette, |s| {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
-            })),
+            Some(action_chip("cmd-close", "Esc", false, None, palette, close)),
             palette,
         ))
         .child(
@@ -155,10 +183,8 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 .label("Command palette query")
                 .placeholder("Jump to tab, preset, look, or action...")
                 .width(None)
-                .on_edit(|s: &mut AppState| {
-                    s.cmd_selected_idx = 0;
-                    &mut s.cmd_query
-                })
+                .on_edit(|s: &mut AppState| &mut s.cmd_query)
+                .on_change(|s: &mut AppState, _| s.cmd_selected_idx = 0)
                 .build(kit),
         );
 
@@ -234,6 +260,10 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::headless_fixture;
+    use crate::shell;
+    use rune::{App, AppSpec, Env, KeyEvent, Mods};
+    use statpulse_core::application_preferences::contract::LayoutDensity;
 
     #[test]
     fn filters_commands_by_query_and_category() {
@@ -244,5 +274,59 @@ mod tests {
         assert!(port_hits.iter().any(|c| c.id == "tab-ports"));
         assert!(filter_commands("nonexistent_xyz").is_empty());
         assert!(visible_matches("").len() <= 8);
+    }
+
+    #[test]
+    fn keyboard_open_focuses_search_and_enter_runs_the_match() {
+        for island_expanded in [false, true] {
+            let size = (460.0, 720.0);
+            let app = App::new(AppSpec {
+                on_key: Some(shell::on_key),
+                ..AppSpec::new(
+                    "StatPulse",
+                    size,
+                    || AppState::new(None, headless_fixture(), true),
+                    shell::view,
+                )
+            })
+            .init(move || {
+                let mut state = AppState::new(None, headless_fixture(), true);
+                state.island_expanded = island_expanded;
+                if island_expanded {
+                    state.live.preferences.layout_density = LayoutDensity::DynamicIsland;
+                }
+                state
+            });
+            let mut rt = app.headless_runtime(size, Env::default());
+            rt.frame(0.0);
+
+            let press = |rt: &mut rune::Runtime<AppState>, key, mods| {
+                rt.key(KeyEvent { key, mods });
+                rt.frame(1.0 / 60.0);
+            };
+            let cmd = Mods {
+                cmd: true,
+                ..Mods::default()
+            };
+            let plain = Mods::default();
+            press(&mut rt, Key::Command('k'), cmd);
+            assert!(rt.state.cmd_palette_open);
+
+            press(&mut rt, Key::Down, plain);
+            assert_eq!(rt.state.cmd_selected_idx, 1);
+            press(&mut rt, Key::Enter, plain);
+            assert_eq!(rt.state.active_tab, AppTab::Fans);
+            assert!(!rt.state.cmd_palette_open);
+
+            press(&mut rt, Key::Command('k'), cmd);
+            press(&mut rt, Key::Down, plain);
+            press(&mut rt, Key::Text("volume".into()), plain);
+            assert_eq!(rt.state.cmd_query.text, "volume");
+            assert_eq!(rt.state.cmd_selected_idx, 0);
+
+            press(&mut rt, Key::Enter, plain);
+            assert_eq!(rt.state.active_tab, AppTab::Volume);
+            assert!(!rt.state.cmd_palette_open);
+        }
     }
 }

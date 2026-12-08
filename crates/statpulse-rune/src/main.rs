@@ -53,33 +53,12 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
     }),
 ];
 
-fn is_headless_invocation() -> bool {
-    std::env::args().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--snap"
-                | "--scene"
-                | "--tree"
-                | "--script"
-                | "--list-scenes"
-                | "--list-windows"
-                | "--trace"
-                | "--strip"
-                | "--video"
-                | "--html"
-                | "--desktop"
-                | "--frames"
-                | "--first-pixels"
-        )
-    })
-}
-
 fn main() {
     if statpulse_core::mcp::maybe_handle_cli_args() {
         return;
     }
 
-    let headless = is_headless_invocation();
+    let headless = rune::is_headless();
     let open_on_launch = headless || std::env::args().any(|arg| arg == "--open");
     let runtime = if headless {
         None

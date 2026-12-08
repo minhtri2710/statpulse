@@ -1609,41 +1609,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.cmd_palette_open {
-        let matches = views::command_palette::visible_matches(&s.cmd_query.text);
-        match ev.key {
-            Key::Down => {
-                if !matches.is_empty() {
-                    s.cmd_selected_idx = (s.cmd_selected_idx + 1) % matches.len();
-                }
-                return true;
-            }
-            Key::Up => {
-                if !matches.is_empty() {
-                    s.cmd_selected_idx = if s.cmd_selected_idx == 0 {
-                        matches.len() - 1
-                    } else {
-                        s.cmd_selected_idx - 1
-                    };
-                }
-                return true;
-            }
-            Key::Enter => {
-                let idx = s.cmd_selected_idx.min(matches.len().saturating_sub(1));
-                if let Some(cmd) = matches.into_iter().nth(idx) {
-                    views::command_palette::run_action(s, cmd.action);
-                }
-                return true;
-            }
-            Key::Escape => {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
-                return true;
-            }
-            _ => {}
-        }
-    }
-
     match ev.key {
         Key::Command('q') => {
             if let Some(rt) = &s.runtime {
@@ -1683,11 +1648,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             false
         }
         Key::Escape => {
-            if s.update_modal_open {
+            if s.cmd_palette_open {
+                views::command_palette::close(s);
+            } else if s.update_modal_open {
                 s.update_modal_open = false;
-            } else if s.cmd_palette_open {
-                s.cmd_palette_open = false;
-                s.cmd_selected_idx = 0;
             } else if s.island_expanded {
                 s.collapse_island();
             } else {
