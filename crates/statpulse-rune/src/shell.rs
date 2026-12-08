@@ -1550,12 +1550,21 @@ fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> 
                     views::action_chip("action-cancel", "Cancel", false, None, palette, |s| {
                         s.pending_action = None;
                     })
+                    .tab_always(true)
                     .autofocus(),
                 )
-                .child(views::action_chip(
-                    "action-confirm", confirm, true, Some(palette.bad), palette,
-                    AppState::confirm_pending_action,
-                )),
+                .child(
+                    views::action_chip(
+                        "action-confirm",
+                        confirm,
+                        true,
+                        Some(palette.bad),
+                        palette,
+                        AppState::confirm_pending_action,
+                    )
+                    .tab_always(true)
+                    .press_on_return(),
+                ),
         )
 }
 
@@ -1814,6 +1823,7 @@ mod ux_tests {
                 s
             });
             let mut rt = app.headless_runtime(size, Env::default());
+            rt.set_full_keyboard_access(false);
             rt.frame(0.0);
             rt.click("attn-orp-clean");
             rt.frame(0.1);
@@ -1825,8 +1835,19 @@ mod ux_tests {
             assert!(rt.state.window_visible);
             assert_eq!(rt.state.island_expanded, island_expanded);
 
-            rt.click("attn-exp-open");
+            rt.click("attn-orp-clean");
             rt.frame(0.3);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            assert!(rt.state.pending_action.is_some());
+            rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+            rt.frame(0.4);
+            assert_eq!(rt.presented_focus_key(), Some("action-confirm"));
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(0.5);
+            assert!(rt.state.pending_action.is_none());
+
+            rt.click("attn-exp-open");
+            rt.frame(0.6);
             assert_eq!(rt.state.active_tab, AppTab::Ports);
             assert_eq!(rt.state.ports_filter, PortsFilter::Exposed);
         }
