@@ -3,7 +3,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
-    action_chip, card, format_memory_mb, format_rate_bps, kv_row, mini_sparkline, progress_bar,
+    action_chip, card, format_memory_mb, format_rate_bps, kv_row, mini_sparkline, page, progress_bar,
     section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
@@ -1005,10 +1005,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             )
     });
 
-    let mut root = col()
-        .key("home-view")
-        .w_full()
-        .gap(7.0)
+    let mut root = page("home-view")
         .child(utility_strip)
         .child(hero_card);
     if let Some(cmp_card) = comparison_card {

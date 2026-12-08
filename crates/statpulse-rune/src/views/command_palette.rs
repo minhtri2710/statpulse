@@ -2,7 +2,7 @@ use crate::navigation::AppTab;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{DETAIL_SIZE, LABEL_SIZE, action_chip, card, section_head, text_style};
 use rune::{El, Key, Shadow, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 use rune_motion::motion;
@@ -229,7 +229,11 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .child(
                         text(cmd.label)
                             .key(format!("cmd-item-{}-lbl", cmd.id))
-                            .font(text_style(10.5, if selected { 600.0 } else { 500.0 }, palette))
+                            .font(text_style(
+                                DETAIL_SIZE,
+                                if selected { 600.0 } else { 500.0 },
+                                palette,
+                            ))
                             .color(palette.text),
                     )
                     .child(
@@ -240,13 +244,13 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             .child(
                                 text(cmd.category)
                                     .key(format!("cmd-item-{}-cat", cmd.id))
-                                    .font(text_style(9.0, 600.0, palette))
+                                    .font(text_style(LABEL_SIZE, 600.0, palette))
                                     .color(palette.accent),
                             )
                             .child(
                                 text(if selected { "↵" } else { "" })
                                     .key(format!("cmd-item-{}-ret", cmd.id))
-                                    .font(text_style(9.5, 700.0, palette))
+                                    .font(text_style(LABEL_SIZE, 700.0, palette))
                                     .color(palette.text_secondary),
                             ),
                     ),

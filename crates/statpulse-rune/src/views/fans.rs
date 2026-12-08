@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{action_chip, card, page, section_head, text_style};
 use rune::{
     Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text,
 };
@@ -729,10 +729,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         );
     }
 
-    col()
-        .key("fans-view")
-        .w_full()
-        .gap(8.0)
+    page("fans-view")
         .child(policy_card)
         .child(chart_card)
         .child(fans_card)

@@ -1,13 +1,13 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
+use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, Progress};
 use statpulse_core::application_preferences::contract::ApplicationPreferenceChange;
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
-    let mut root = col().key("devices-root").w_full().gap(10.0);
+    let mut root = page("devices-root");
 
     // 1. Battery Health & Power Adapter
     let mut charge_limit = data.preferences.charge_limit;

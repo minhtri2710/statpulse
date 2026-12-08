@@ -20,6 +20,13 @@ use rune::{
 };
 use rune_motion::motion;
 
+pub const LABEL_SIZE: f32 = 10.0;
+pub const DETAIL_SIZE: f32 = 10.5;
+
+pub fn page(key: &'static str) -> El {
+    col().key(key).w_full().gap(10.0)
+}
+
 pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
     let mut style = TextStyle::new(size, weight);
     if palette.mono_font {
@@ -63,7 +70,7 @@ pub fn section_head(
         .child(
             text(title.into().to_ascii_uppercase())
                 .key(format!("{key_s}-title"))
-                .font(TextStyle::new(9.5, 600.0))
+                .font(text_style(LABEL_SIZE, 600.0, palette))
                 .color(palette.text_secondary),
         );
     if let Some(accessory) = right {
@@ -88,13 +95,13 @@ pub fn kv_row(
         .child(
             text(label.into())
                 .key(format!("{key_s}-lbl"))
-                .font(text_style(10.5, 400.0, palette))
+                .font(text_style(DETAIL_SIZE, 400.0, palette))
                 .color(palette.text_secondary),
         )
         .child(
             text(value.into())
                 .key(format!("{key_s}-val"))
-                .font(text_style(10.5, 600.0, palette))
+                .font(text_style(DETAIL_SIZE, 600.0, palette))
                 .color(value_color),
         )
 }
@@ -139,7 +146,7 @@ pub fn action_chip(
         .child(
             text(label.into())
                 .key(format!("{key_s}-txt"))
-                .font(text_style(9.5, 600.0, palette))
+                .font(text_style(LABEL_SIZE, 600.0, palette))
                 .color(fg),
         )
 }

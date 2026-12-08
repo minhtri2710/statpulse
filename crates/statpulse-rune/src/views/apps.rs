@@ -2,7 +2,8 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{
-    action_chip, card, format_memory_mb, format_rate_bps, kv_row, section_head, text_style,
+    DETAIL_SIZE, action_chip, card, format_memory_mb, format_rate_bps, kv_row, page, section_head,
+    text_style,
 };
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
@@ -106,7 +107,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .build(kit),
         );
 
-    let mut root = col().key("apps-root").w_full().gap(10.0).child(controls_card);
+    let mut root = page("apps-root").child(controls_card);
 
     // 2. Orphaned dev servers alert banner
     if !orphaned.is_empty() {
@@ -274,7 +275,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             format_memory_mb(mem_mb)
                         ))
                         .key(format!("apps-stats-{idx}"))
-                        .font(text_style(9.5, 400.0, palette))
+                        .font(text_style(DETAIL_SIZE, 400.0, palette))
                         .color(palette.text_secondary),
                     ),
             );

@@ -2,13 +2,18 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, all_looks, look_name, palette_for};
 use crate::tray::MENU_BAR_STYLES;
-use crate::views::{action_chip, card, section_head, text_style};
-use rune::{El, col, el, row, text};
+use crate::views::{DETAIL_SIZE, action_chip, card, page, section_head, text_style};
+use rune::{El, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, ChartPalette, DynamicIslandDisplayMode, LayoutDensity,
     TemperatureUnit,
 };
+
+const CHOICE_GAP: f32 = 6.0;
+const CHOICE_PADDING_X: f32 = 8.0;
+const CHOICE_PADDING_Y: f32 = 6.0;
+const CHOICE_RADIUS: f32 = 7.0;
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let prefs = &data.preferences;
@@ -24,7 +29,10 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
     ));
 
     for (row_idx, chunk) in looks.chunks(2).enumerate() {
-        let mut r = row().key(format!("design-look-row-{row_idx}")).w_full().gap(6.0);
+        let mut r = row()
+            .key(format!("design-look-row-{row_idx}"))
+            .w_full()
+            .gap(CHOICE_GAP);
         for &look in chunk {
             let active = prefs.popover_look == look;
             let p = palette_for(look, prefs.chart_palette, load);
@@ -35,10 +43,10 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(6.0)
-                    .px(8.0)
-                    .py(6.0)
+                    .px(CHOICE_PADDING_X)
+                    .py(CHOICE_PADDING_Y)
                     .center_y()
-                    .radius(7.0)
+                    .radius(CHOICE_RADIUS)
                     .fill(if active {
                         palette.accent.alpha(0.18)
                     } else {
@@ -82,7 +90,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                             name.to_string()
                         })
                         .key(format!("design-look-lbl-{look:?}"))
-                        .font(text_style(10.0, if active { 700.0 } else { 500.0 }, palette))
+                        .font(text_style(
+                            DETAIL_SIZE,
+                            if active { 600.0 } else { 500.0 },
+                            palette,
+                        ))
                         .color(if active { palette.text } else { palette.text_secondary }),
                     ),
             );
@@ -125,18 +137,22 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         );
 
     for (row_idx, chunk) in MENU_BAR_STYLES.chunks(2).enumerate() {
-        let mut r = row().key(format!("design-mbs-row-{row_idx}")).w_full().gap(5.0);
+        let mut r = row()
+            .key(format!("design-mbs-row-{row_idx}"))
+            .w_full()
+            .gap(CHOICE_GAP);
         for &(id, label, style) in chunk {
             let active = prefs.menu_bar_style == style;
             r = r.child(
                 el().key(format!("design-mbs-{id}"))
                     .grow(1.0)
                     .min_w(0.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(6.0)
+                    .center_y()
+                    .px(CHOICE_PADDING_X)
+                    .py(CHOICE_PADDING_Y)
+                    .radius(CHOICE_RADIUS)
                     .fill(if active {
-                        palette.accent.alpha(0.20)
+                        palette.accent.alpha(0.18)
                     } else {
                         palette.surface
                     })
@@ -150,7 +166,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     .child(
                         text(label)
                             .key(format!("design-mbs-{id}-lbl"))
-                            .font(text_style(10.0, if active { 600.0 } else { 500.0 }, palette))
+                            .font(text_style(
+                                DETAIL_SIZE,
+                                if active { 600.0 } else { 500.0 },
+                                palette,
+                            ))
                             .color(if active { palette.text } else { palette.text_secondary }),
                     ),
             );
@@ -381,10 +401,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                 ),
         );
 
-    col()
-        .key("design-root")
-        .w_full()
-        .gap(10.0)
+    page("design-root")
         .child(look_card)
         .child(tray_card)
         .child(layout_card)

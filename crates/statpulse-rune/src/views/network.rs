@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, format_rate_bps, kv_row, section_head, text_style};
+use crate::views::{action_chip, card, format_rate_bps, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, LineChart};
 
@@ -329,7 +329,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         }
     }
 
-    let mut root = col().key("net-root").w_full().gap(10.0).child(summary_card);
+    let mut root = page("net-root").child(summary_card);
     if let Some(chart) = chart_card {
         root = root.child(chart);
     }

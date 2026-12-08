@@ -2,7 +2,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, hex};
 use crate::views::{
-    action_chip, card, format_memory_mb, kv_row, progress_bar, section_head, text_style,
+    action_chip, card, format_memory_mb, kv_row, progress_bar, page, section_head, text_style,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -657,10 +657,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             .child(pkgs_row)
     });
 
-    let mut root = col()
-        .key("system-view")
-        .w_full()
-        .gap(8.0)
+    let mut root = page("system-view")
         .child(mem_card)
         .child(silicon_card)
         .child(storage_card)

@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
+use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
 
@@ -16,7 +16,7 @@ pub fn format_tokens(n: u64) -> String {
 }
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
-    let mut root = col().key("agents-root").w_full().gap(10.0);
+    let mut root = page("agents-root");
     let hooks = &data.agent_hooks;
 
     // 1. Pending Approvals (high priority)

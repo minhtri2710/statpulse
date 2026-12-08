@@ -1,7 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, section_head, text_style};
+use crate::views::{DETAIL_SIZE, action_chip, card, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
 use statpulse_core::ports::ListeningPort;
@@ -277,16 +277,16 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     .child(
                         text(meta_parts.join(" · "))
                             .key(format!("port-meta-{}-{}", p.port, p.pid))
-                            .font(text_style(9.5, 400.0, palette))
+                            .w_full()
+                            .wrap()
+                            .font(text_style(DETAIL_SIZE, 400.0, palette))
                             .color(palette.text_secondary),
                     ),
             );
         }
     }
 
-    col().key("ports-root")
-        .w_full()
-        .gap(10.0)
+    page("ports-root")
         .child(controls_card)
         .child(list_card)
 }

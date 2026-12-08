@@ -1,8 +1,8 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, kv_row, section_head, text_style};
-use rune::{El, TextEdit, col, el, row, text};
+use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
+use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, GlobalShortcutPreset, SUPPORTED_TELEMETRY_INTERVALS_MS,
@@ -581,10 +581,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 )),
         );
 
-    col()
-        .key("settings-root")
-        .w_full()
-        .gap(10.0)
+    page("settings-root")
         .child(general_card)
         .child(tabs_card)
         .child(charge_card)
