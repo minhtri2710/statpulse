@@ -324,16 +324,27 @@ impl TelemetryHistoryStore {
         }
     }
 
-    pub fn flush(&self) -> Result<(), String> {
-        let Some(ref path) = self.persist_path else {
-            return Ok(());
-        };
-        let data = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.samples_since_persist = 0;
-            snapshot_persisted(&guard)
-        };
-        write_persisted_atomic(path, &data)
+    pub fn finish_recording_and_flush(&self) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = snapshot_persisted(&guard);
+        let summary = guard
+            .active_recording
+            .as_ref()
+            .filter(|recording| !recording.samples.is_empty())
+            .map(summarize_recording);
+        if let Some(summary) = &summary {
+            data.recent_sessions.insert(0, summary.clone());
+            data.recent_sessions.truncate(MAX_RECORDED_SESSIONS);
+        }
+        if let Some(path) = &self.persist_path {
+            write_persisted_atomic(path, &data)?;
+        }
+        if let Some(recording) = guard.active_recording.take().filter(|_| summary.is_some()) {
+            guard.last_session_samples = recording.samples;
+        }
+        guard.recent_sessions = data.recent_sessions;
+        guard.samples_since_persist = 0;
+        Ok(())
     }
 }
 

@@ -979,7 +979,7 @@ impl RuntimeHistory {
             return Err("an update or shutdown is already in progress".into());
         }
         self.store
-            .flush()
+            .finish_recording_and_flush()
             .map_err(|error| format!("could not save telemetry history: {error}"))?;
         *writes = HistoryWrites::Updating;
         Ok(())
@@ -999,7 +999,7 @@ impl RuntimeHistory {
     fn close(&self) -> Result<(), String> {
         let mut writes = self.writes.lock().unwrap();
         if std::mem::replace(&mut *writes, HistoryWrites::Closed) == HistoryWrites::Active {
-            self.store.flush()?;
+            self.store.finish_recording_and_flush()?;
         }
         Ok(())
     }
@@ -1648,6 +1648,11 @@ impl StatPulseRuntime {
     pub fn toggle_recording(&self) {
         let active = self.live.lock().unwrap().recording_active;
         let Some(payload) = self.history.toggle_recording(!active) else {
+            if !self.history.is_active() {
+                self.live.lock().unwrap().status_message =
+                    Some("Recording is unavailable while an update is installing".into());
+                self.push_live_to_ui();
+            }
             return;
         };
         {
@@ -2378,6 +2383,14 @@ impl StatPulseRuntime {
             self.show_install_failure(error);
             return;
         }
+        let payload = self.history.store.get_payload("2m");
+        {
+            let mut live = self.live.lock().unwrap();
+            live.recording_active = payload.recording_active;
+            live.active_recording_samples = payload.active_recording_samples;
+            live.history_comparison = payload.comparison;
+        }
+        self.push_live_to_ui();
         shortcuts::clear();
         let runtime = self.clone();
         std::thread::spawn(move || match app_update::install(&version) {
@@ -2520,6 +2533,7 @@ mod tests {
         let history = RuntimeHistory::new(path.clone());
         let mut sample = build_history_sample(&headless_fixture().telemetry.unwrap(), None);
         sample.ts_ms = clock::now_unix_ms();
+        history.toggle_recording(true).unwrap();
         history.record_sample(sample.clone());
         assert!(!path.exists());
 
@@ -2527,6 +2541,10 @@ mod tests {
         let saved = std::fs::read(&path).unwrap();
         let restored = TelemetryHistoryStore::new(Some(path.clone()));
         assert_eq!(restored.get_payload("1h").samples.len(), 1);
+        assert_eq!(
+            restored.get_payload("1h").recent_sessions[0].sample_count,
+            1
+        );
 
         sample.temp += 10.0;
         history.record_sample(sample);
@@ -2548,14 +2566,15 @@ mod tests {
         assert!(!history.is_active());
         history.resume_after_failed_update();
         sample.temp += 10.0;
+        history.toggle_recording(true).unwrap();
         history.record_sample(sample.clone());
 
         history.pause_for_update().unwrap();
         let replacement = RuntimeHistory::new(path.clone());
-        assert_eq!(
-            replacement.store.get_payload("1h").samples[0].temp,
-            sample.temp
-        );
+        let payload = replacement.store.get_payload("1h");
+        assert_eq!(payload.recent_sessions[0].sample_count, 1);
+        assert!(!payload.recording_active);
+        assert_eq!(payload.samples[0].temp, sample.temp);
         assert!(history.toggle_recording(true).is_none());
         sample.temp += 10.0;
         replacement.record_sample(sample.clone());
