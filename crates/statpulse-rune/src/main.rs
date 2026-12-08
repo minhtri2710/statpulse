@@ -1,3 +1,4 @@
+mod deep_link;
 mod icons;
 mod island;
 mod navigation;
@@ -15,7 +16,7 @@ use crate::runtime::{StatPulseRuntime, headless_fixture};
 use crate::shell::{AppState, on_key, view};
 use crate::theme::layout_window_size;
 use rune::{App, AppSpec, CloseResponse, ColorScheme, MacWindowOptions, Tray, WindowOptions};
-use statpulse_core::app_update::UpdateOffer;
+use statpulse_core::app_update::{self, UpdateOffer};
 use statpulse_core::application_preferences::contract::LayoutDensity;
 use std::sync::{Arc, Mutex};
 
@@ -86,6 +87,7 @@ static SCENES: &[(&str, fn(&mut AppState))] = &[
 ];
 
 fn main() {
+    app_update::capture_launch_marker();
     if statpulse_core::mcp::maybe_handle_cli_args() {
         return;
     }
@@ -143,6 +145,7 @@ fn main() {
     .release_gpu_when_closed()
     .wheel_glide(true)
     .trackpad_momentum(true)
+    .on_open_url(deep_link::open)
     .on_window(move |window| {
         if let Some(rt) = &window_rt
         {
@@ -193,15 +196,17 @@ fn main() {
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     if let Some(rt) = &runtime {
         let handle = app.handle();
+        let mut tray_ready = false;
         match tray::build_tray(rt, handle.clone(), &tray_slot) {
             Ok(tray) => {
                 *tray_slot.lock().unwrap() = Some(tray);
+                tray_ready = true;
             }
             Err(err) => {
                 eprintln!("statpulse-rune: tray unavailable: {err}");
             }
         }
-        rt.attach_ui(handle, tray_slot.clone());
+        rt.attach_ui(handle.clone(), tray_slot.clone());
         let island_handle = app.overlay(
             island::build_overlay_spec(),
             AppState::new(Some(rt.clone()), initial_live, false),
@@ -214,6 +219,10 @@ fn main() {
                 st.expand_island();
             }
         });
+        if tray_ready {
+            app_update::native_ready();
+            handle.update(|_, _| app_update::ui_ready());
+        }
     }
 
     app.run();

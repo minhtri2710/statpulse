@@ -137,7 +137,7 @@ impl AppState {
         }
     }
 
-    fn spawn_rt(&self, f: impl FnOnce(Arc<StatPulseRuntime>) + Send + 'static) {
+    pub(crate) fn spawn_rt(&self, f: impl FnOnce(Arc<StatPulseRuntime>) + Send + 'static) {
         if let Some(rt) = &self.runtime {
             let rt = rt.clone();
             std::thread::spawn(move || f(rt));

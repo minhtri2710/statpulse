@@ -1107,6 +1107,28 @@ impl StatPulseRuntime {
         }
     }
 
+    pub fn present_deep_link(
+        self: &Arc<Self>,
+        navigate: impl FnOnce(&mut AppState) + Send + 'static,
+    ) {
+        if self.layout_density() == LayoutDensity::DynamicIsland
+            && let Some(overlay) = self.island_slot.lock().unwrap().as_ref()
+        {
+            overlay.update(move |state, _| {
+                navigate(state);
+                state.expand_island();
+            });
+        } else if let Some(app) = self.app_slot.lock().unwrap().as_ref() {
+            app.update(move |state, _| navigate(state));
+            self.window_visible.store(true, Ordering::SeqCst);
+            app.open();
+        } else {
+            return;
+        }
+        let rt = self.clone();
+        std::thread::spawn(move || rt.refresh_now());
+    }
+
     pub fn clear_island_alert(&self) {
         *self.island_alert.lock().unwrap() = None;
         let data = self.snapshot_live();
@@ -2031,6 +2053,28 @@ impl StatPulseRuntime {
         live.macos_power_mode = mode;
         drop(live);
         self.push_live_to_ui();
+    }
+
+    pub fn charge_top_up(&self) {
+        let prefs = self.preferences.lock().unwrap().current();
+        if !prefs.enabled_features.devices {
+            return;
+        }
+        let battery = self.live.lock().unwrap().battery().cloned();
+        if let Some(battery) = battery {
+            let mut charge = self.charge_runtime.lock().unwrap();
+            charge.top_up_active = true;
+            charge_policy::enforce_charge_policy(&prefs.charge_limit, &battery, &mut charge);
+        }
+    }
+
+    pub fn change_power_mode(&self, mode: &'static str) {
+        let message = match client::set_power_mode(mode) {
+            Ok(()) => format!("Power mode set to {mode}"),
+            Err(e) => format!("Power mode change failed: {e}"),
+        };
+        self.live.lock().unwrap().status_message = Some(message);
+        self.refresh_devices();
     }
 
     pub fn set_audio_volume(&self, out: Option<u8>, inp: Option<u8>, muted: Option<bool>) {
