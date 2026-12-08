@@ -105,13 +105,27 @@ fn system_storage_label_leaves_space_for_its_value() {
 
 #[cfg(unix)]
 #[test]
-fn dust_blast_status_wraps_inside_the_compact_dashboard() {
-    let tree = scene_elements_with_args("fans-dust-status", &["--size", "430x650"]);
-    let [banner_x, _, banner_width, banner_height] = scene_rect(&tree, "shell-status-banner");
-    let [text_x, _, text_width, text_height] = scene_rect(&tree, "shell-status-msg");
-    assert!(text_x >= banner_x && text_x + text_width <= banner_x + banner_width);
-    assert!(banner_x + banner_width <= 430.0);
-    assert!(text_height > 24.0 && text_height < banner_height);
+fn dust_blast_status_wraps_at_compact_and_minimum_widths() {
+    for (size, width) in [("430x650", 430.0), ("360x650", 360.0)] {
+        let tree = scene_elements_with_args("fans-dust-status", &["--size", size]);
+        let [banner_x, _, banner_width, banner_height] = scene_rect(&tree, "shell-status-banner");
+        let [text_x, _, text_width, text_height] = scene_rect(&tree, "shell-status-msg");
+        assert!(text_x >= banner_x && text_x + text_width <= banner_x + banner_width);
+        assert!(banner_x + banner_width <= width);
+        assert!(text_height > 24.0 && text_height < banner_height);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn thermal_history_title_clears_range_controls_at_minimum_width() {
+    let tree = scene_elements_with_args("fans", &["--size", "360x650"]);
+    let [_, title_y, _, title_height] = scene_rect(&tree, "fans-chart-head-title");
+    for chip in ["win-2m", "win-1h", "win-24h", "win-7d", "win-rec"] {
+        let [x, y, width, _] = scene_rect(&tree, chip);
+        assert!(title_y + title_height <= y, "{chip} overlaps the title");
+        assert!(x + width <= 360.0, "{chip} extends beyond the window");
+    }
 }
 
 #[cfg(unix)]

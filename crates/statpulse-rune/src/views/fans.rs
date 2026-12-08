@@ -152,6 +152,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let win = data.history_window.as_str();
     let window_pills = row()
         .key("fans-win-pills")
+        .w_full()
+        .flex_wrap()
         .gap(4.0)
         .child(action_chip("win-2m", "2m", win == "2m", None, palette, |s| {
             s.set_history_window("2m")
@@ -205,9 +207,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(section_head(
             "fans-chart-head",
             "Thermal History",
-            Some(window_pills),
+            None,
             palette,
         ))
+        .child(window_pills)
         .child(chart_el);
 
     // 3. Per-fan speed controls
