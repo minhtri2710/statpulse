@@ -125,6 +125,10 @@ fn unavailable_and_stale_sources_explain_what_to_do() {
         assert_eq!(element("badge")["text"], badge);
         assert!(element("reason")["text"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(element("action")["role"], "button");
+        if scene == "home-no-smc" {
+            let footer = elements.iter().find(|e| e["key"] == "shell-footer-smc-lbl").unwrap();
+            assert_eq!(footer["text"], "SMC: Limited");
+        }
     }
 }
 

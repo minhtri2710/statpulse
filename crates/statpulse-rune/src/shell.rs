@@ -22,7 +22,7 @@ use statpulse_core::system_extras::ProcessTarget;
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, QuickSwitchId,
 };
-use statpulse_core::hardware_telemetry::contract::FanActuationStatus;
+use statpulse_core::hardware_telemetry::contract::Availability;
 use statpulse_core::thermal_policy::contract::{
     ThermalPolicyMode, ThermalRule, ThermalTarget,
 };
@@ -986,8 +986,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     body = body.child(body_content);
 
     // Footer bar (matching .pp-foot)
-    let smc_ok = s.live.telemetry.is_some();
-    let footer = render_footer(s, smc_ok, &palette, false);
+    let footer = render_footer(s, &palette, false);
 
     let main_col = col()
         .key("shell-main-col")
@@ -1008,7 +1007,10 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         .child(main_col)
 }
 
-fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) -> El {
+fn render_footer(s: &AppState, palette: &LookPalette, oled: bool) -> El {
+    let smc_ok = s.live.telemetry.as_ref().is_some_and(|snapshot| {
+        matches!(snapshot.temperatures, Availability::Available { .. })
+    });
     let self_cost_txt = s
         .live
         .extras
@@ -1046,7 +1048,6 @@ fn render_footer(s: &AppState, smc_ok: bool, palette: &LookPalette, oled: bool) 
             .color(palette.text_secondary)
     };
 
-    let _ = FanActuationStatus::Ready;
     row()
         .key("shell-footer")
         .w_full()
@@ -1457,7 +1458,6 @@ pub fn render_island_workspace(s: &AppState) -> El {
             .child(inner),
     );
 
-    let smc_ok = s.live.telemetry.is_some();
     col()
         .key("island-workspace")
         .w_full()
@@ -1467,7 +1467,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .child(activity_bar)
         .child(nav_box)
         .child(body)
-        .child(render_footer(s, smc_ok, &palette, true))
+        .child(render_footer(s, &palette, true))
 }
 
 pub fn render_island_workspace_host(s: &AppState) -> El {
