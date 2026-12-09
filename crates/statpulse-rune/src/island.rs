@@ -47,6 +47,28 @@ pub fn island_pill_dimensions(
     (w, h)
 }
 
+pub fn overlay_canvas_size(
+    expanded: bool,
+    has_notch: bool,
+    alert_active: bool,
+    approval_active: bool,
+) -> (f32, f32) {
+    if expanded {
+        (ISLAND_CANVAS_WIDTH, ISLAND_CANVAS_HEIGHT)
+    } else {
+        let (w, h) = island_pill_dimensions(has_notch, alert_active, approval_active);
+        (w + if has_notch { 24.0 } else { 12.0 }, h + 10.0)
+    }
+}
+
+pub fn overlay_input_for_expanded(expanded: bool) -> OverlayInput {
+    if expanded {
+        OverlayInput::Regions
+    } else {
+        OverlayInput::All
+    }
+}
+
 pub fn display_target_for_mode(mode: DynamicIslandDisplayMode) -> (DisplayTarget, bool) {
     match mode {
         DynamicIslandDisplayMode::Primary => (DisplayTarget::Primary, false),
@@ -549,10 +571,10 @@ fn render_morph_shell(s: &AppState, palette: &LookPalette, interactive: bool) ->
         .hold_landing_width()
         .box_shadow(Shadow {
             x: 0.0,
-            y: if expanded { 14.0 } else { 4.0 },
-            blur: if expanded { 30.0 } else { 14.0 },
+            y: if expanded { 14.0 } else { 2.0 },
+            blur: if expanded { 30.0 } else { 8.0 },
             spread: 0.0,
-            color: Color::BLACK.alpha(if expanded { 0.65 } else { 0.40 }),
+            color: Color::BLACK.alpha(if expanded { 0.65 } else { 0.35 }),
             inset: false,
         })
         .child(render_notch_strip(s, &s.live, s.island_has_notch, palette));
@@ -687,7 +709,7 @@ pub fn render_preview(live: &LiveData, palette: &LookPalette, _kit: &Kit) -> El 
 pub fn build_overlay_spec() -> ConfiguredOverlay<AppState> {
     OverlaySpec::new(
         "StatPulseIsland",
-        (ISLAND_CANVAS_WIDTH, ISLAND_CANVAS_HEIGHT),
+        overlay_canvas_size(false, true, false, false),
         view,
     )
     .options(OverlayOptions {
@@ -700,11 +722,12 @@ pub fn build_overlay_spec() -> ConfiguredOverlay<AppState> {
         display: DisplayTarget::Primary,
         follow_pointer: false,
         level: OverlayLevel::AboveStatus,
-        input: OverlayInput::Regions,
+        input: overlay_input_for_expanded(false),
         keys: KeyPolicy::OnDemand,
-        prewarm: true,
+        prewarm: false,
         ..Default::default()
     })
+    .release_gpu_when_hidden()
     .wheel_glide(true)
     .trackpad_momentum(true)
     .on_key(shell::on_key)
@@ -724,6 +747,29 @@ mod tests {
         assert_eq!(island_pill_dimensions(false, false, false), (330.0, 34.0));
         assert_eq!(island_pill_dimensions(false, true, false), (330.0, 60.0));
         assert_eq!(island_pill_dimensions(false, false, true), (360.0, 64.0));
+    }
+
+    #[test]
+    fn computes_tight_collapsed_and_full_expanded_canvas_sizes() {
+        assert_eq!(
+            overlay_canvas_size(false, true, false, false),
+            (512.0, 44.0)
+        );
+        assert_eq!(overlay_canvas_size(false, true, true, false), (512.0, 70.0));
+        assert_eq!(
+            overlay_canvas_size(false, false, false, false),
+            (342.0, 44.0)
+        );
+        assert_eq!(
+            overlay_canvas_size(true, true, false, false),
+            (ISLAND_CANVAS_WIDTH, ISLAND_CANVAS_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn selects_all_input_when_collapsed_and_regions_when_expanded() {
+        assert_eq!(overlay_input_for_expanded(false), OverlayInput::All);
+        assert_eq!(overlay_input_for_expanded(true), OverlayInput::Regions);
     }
 
     #[test]

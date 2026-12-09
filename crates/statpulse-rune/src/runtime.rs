@@ -4,7 +4,7 @@ use crate::shell::AppState;
 use crate::shortcuts;
 use crate::theme::layout_window_size;
 use crate::tray;
-use rune::{AppHandle, OverlayHandle, Tray};
+use rune::{AppHandle, OverlayHandle, OverlayInput, Tray};
 use statpulse_core::agent_hooks::{
     self, AgentApprovalRequest, AgentHookSessionState, AgentHookStatus, AgentHooksState,
     resolve_hook_socket_path,
@@ -1046,9 +1046,12 @@ pub struct StatPulseRuntime {
     pub normal_window_size: Mutex<NormalWindowSize>,
     pub tray_open_frame: Mutex<Option<tray::PopoverFrame>>,
     pub island_expanded: AtomicBool,
+    island_collapsing: AtomicBool,
     app_slot: Mutex<Option<AppHandle<AppState>>>,
     tray_slot: Mutex<Option<Arc<Mutex<Option<Tray>>>>>,
     island_slot: Mutex<Option<OverlayHandle<AppState>>>,
+    last_island_canvas_size: Mutex<Option<(f32, f32)>>,
+    last_island_input: Mutex<Option<OverlayInput>>,
     island_alert: Mutex<Option<IslandAlert>>,
     next_alert_id: AtomicU64,
     focus_epoch: AtomicU64,
@@ -1151,9 +1154,12 @@ impl StatPulseRuntime {
             normal_window_size: Mutex::default(),
             tray_open_frame: Mutex::new(None),
             island_expanded: AtomicBool::new(false),
+            island_collapsing: AtomicBool::new(false),
             app_slot: Mutex::new(None),
             tray_slot: Mutex::new(None),
             island_slot: Mutex::new(None),
+            last_island_canvas_size: Mutex::new(None),
+            last_island_input: Mutex::new(None),
             island_alert: Mutex::new(None),
             next_alert_id: AtomicU64::new(1),
             focus_epoch: AtomicU64::new(0),
@@ -1177,16 +1183,72 @@ impl StatPulseRuntime {
         self.preferences.lock().unwrap().current().layout_density
     }
 
-    pub fn set_island_expanded(&self, expanded: bool) {
+    fn resize_island_if_needed(&self, overlay: &OverlayHandle<AppState>, size: (f32, f32)) {
+        let mut last = self.last_island_canvas_size.lock().unwrap();
+        if *last != Some(size) {
+            *last = Some(size);
+            overlay.resize(size);
+        }
+    }
+
+    fn set_island_input_if_needed(&self, overlay: &OverlayHandle<AppState>, input: OverlayInput) {
+        let mut last = self.last_island_input.lock().unwrap();
+        if *last != Some(input) {
+            *last = Some(input);
+            overlay.set_input(input);
+        }
+    }
+
+    fn collapsed_island_canvas_size(&self, data: &LiveData, alert_active: bool) -> (f32, f32) {
+        island::overlay_canvas_size(
+            false,
+            true,
+            alert_active,
+            !data.agent_hooks.pending_approvals.is_empty(),
+        )
+    }
+
+    pub fn set_island_expanded(self: &Arc<Self>, expanded: bool) {
         self.island_expanded.store(expanded, Ordering::SeqCst);
-        if !expanded {
+        if expanded {
+            self.island_collapsing.store(false, Ordering::SeqCst);
+            if let Some(overlay) = self.island_slot.lock().unwrap().as_ref() {
+                self.resize_island_if_needed(
+                    overlay,
+                    (island::ISLAND_CANVAS_WIDTH, island::ISLAND_CANVAS_HEIGHT),
+                );
+                self.set_island_input_if_needed(overlay, island::overlay_input_for_expanded(true));
+            }
+        } else {
+            self.island_collapsing.store(true, Ordering::SeqCst);
             let data = self.snapshot_live();
             self.sync_island(&data);
+            let runtime = self.clone();
+            self.tokio.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                if runtime.island_expanded.load(Ordering::SeqCst) {
+                    return;
+                }
+                runtime.island_collapsing.store(false, Ordering::SeqCst);
+                let data = runtime.snapshot_live();
+                let alert_active = runtime.island_alert.lock().unwrap().is_some();
+                let size = runtime.collapsed_island_canvas_size(&data, alert_active);
+                if let Some(overlay) = runtime.island_slot.lock().unwrap().as_ref() {
+                    runtime.resize_island_if_needed(overlay, size);
+                    runtime.set_island_input_if_needed(
+                        overlay,
+                        island::overlay_input_for_expanded(false),
+                    );
+                }
+            });
         }
     }
 
     pub fn attach_island(&self, handle: OverlayHandle<AppState>) {
         *self.island_slot.lock().unwrap() = Some(handle);
+        *self.last_island_canvas_size.lock().unwrap() = None;
+        *self.last_island_input.lock().unwrap() = None;
+        self.island_collapsing.store(false, Ordering::SeqCst);
         let data = self.snapshot_live();
         self.sync_island(&data);
     }
@@ -1247,6 +1309,13 @@ impl StatPulseRuntime {
                 island::display_target_for_mode(data.preferences.dynamic_island_display);
             overlay.set_display(target);
             overlay.set_follow_pointer(follow);
+            if !self.island_expanded.load(Ordering::SeqCst)
+                && !self.island_collapsing.load(Ordering::SeqCst)
+            {
+                let size = self.collapsed_island_canvas_size(data, alert_opt.is_some());
+                self.resize_island_if_needed(overlay, size);
+                self.set_island_input_if_needed(overlay, island::overlay_input_for_expanded(false));
+            }
             let data_clone = data.clone();
             overlay.update(move |st, _| {
                 st.live = data_clone;

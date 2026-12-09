@@ -257,8 +257,48 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
   - `island_collapsed` median `<= 1.67%` 1-core
   - `island_expanded_home` median `<= 11.0%` 1-core
 - **Field GUI (`scripts/perf/field-run.sh`)**:
-  - `collapsed`: `statpulse_cpu_pct <= 8.0%`, end footprint `<= 60.0 MB` (`--max-cpu-pct 8.0 --max-footprint-mb 60.0`)
-  - `expanded`: `statpulse_cpu_pct <= 6.0%`, end footprint `<= 70.0 MB` (`--max-cpu-pct 6.0 --max-footprint-mb 70.0`)
+  - `collapsed`: `statpulse_cpu_pct <= 6.5%`, end footprint `<= 35.0 MB` (`--max-cpu-pct 6.5 --max-footprint-mb 35.0`)
+  - `expanded`: `statpulse_cpu_pct <= 4.5%`, end footprint `<= 55.0 MB` (`--max-cpu-pct 4.5 --max-footprint-mb 55.0`)
+
+## Round 2 Optimization Pass (`92dc355`, Dynamic Island Canvas & Pointer Polling)
+
+### Round 2 Baselines (`92dc355`, Apple M1 Max, AC Power)
+
+- **Field GUI (`scripts/perf/field-run.sh`, isolated `HOME`, 30 s after 50 s warm-up)**:
+  - `collapsed` (`dynamic_island`, 3 × 30 s): `statpulse_cpu_pct` median **`5.29% [4.93–7.46]`**, end footprint **`46.8 MB`**, peak **`48.2 MB`** (guard run: `6.35%`, `44.9 MB` end / `45.0 MB` peak).
+  - `expanded` (`comfortable` Home, 1 × 30 s): `statpulse_cpu_pct` **`3.00%`**, end footprint **`45.6 MB`**, peak **`52.0 MB`**.
+- **Unstripped Profile Diagnosis (`sample` 15 s on `StatPulse.app` collapsed)**:
+  - `Windows::about_to_wait` (`41` samples) → `OverlayHost::about_to_wait` → Rune's `PointerState::observe` polling at 120 Hz (`1/120 s` timer via `mk_timer_arm` `43` samples, `_kernelrpc_mach_port_extract_member_trap` `28`, `__CFRunLoopDoTimer` `14`) solely because `OverlayInput::Regions` enables continuous pointer hit-region polling whenever the pill is visible.
+  - Full-size collapsed overlay canvas (`584 × 688`) with `prewarm: true` allocated an oversized Metal drawable while collapsed (~`47 MB` footprint).
+
+### Round 2 Attempt Log
+
+| # | Area | Idea | Baseline -> Result | Verdict | Reason |
+| --- | --- | --- | --- | --- | --- |
+| R2-1 | UI / GPU (`island.rs`, `runtime.rs`) | Tight collapsed overlay canvas (`516 × 58` vs `584 × 688`, `prewarm: false`, `.release_gpu_when_hidden()`, resize before expand and 350 ms after collapse) | `collapsed` end footprint: **`46.8 MB` -> `27.5 MB [26.2–27.8]` (`-41.2%`)**, peak **`48.2 MB` -> `27.8 MB [27.2–28.5]`**; `expanded` end `45.6 -> 39.0 MB` (`2.76%` CPU); `collapsed` CPU `6.22% [5.59–8.35]` | Kept | Non-overlapping `-41.2%` physical footprint reduction while preserving expand/collapse morph |
+| R2-2 | Island UI diff (`island.rs`, `runtime.rs`) | Early `CollapsedPillKey` diffing with `watts_tenths` and wave-bar rounding + guarded overlay `show`/`set_display` | `collapsed` CPU: `6.22% [5.59–8.35]` -> `7.39% [5.62–7.59]` | Reverted | Volatile watts/rx/mem tenths invalidated key nearly every tick; overlapping/worse CPU |
+| R2-3a | Collectors (`runtime.rs`) | Gate `collect_devices_snapshot`, `read_macos_power_mode`, `list_listening_ports_fast`, and `history.get_payload` while collapsed | `collapsed` CPU: `6.22% [5.59–8.35]` -> `5.99% [5.92–6.82]`, end footprint `26.4 MB [25.8–26.5]` | Reverted | CPU range overlapped R2-1 while 120 Hz pointer polling dominated |
+| R2-3b | Tray & UI wakeups (`tray.rs`, `runtime.rs`) | Skip every-1.5s tray menu rebuild and hidden-window `app_handle.update` | `collapsed` CPU: `6.22% [5.59–8.35]` -> `6.05% [5.02–6.16]`, end footprint `26.3 MB [25.1–26.3]` | Reverted | CPU range overlapped R2-1 |
+| R2-4 | Overlay input (`island.rs`, `runtime.rs`) | Switch collapsed overlay to `OverlayInput::All` on a tighter `512 × 44` (`342 × 44` no-notch) canvas (`OverlayInput::Regions` when expanded), fixing `island_collapsing` resize timing | `collapsed` CPU: `6.22% [5.59–8.35]` -> **`5.06% [3.93–5.19]`** (guard **`3.73%`**), `expanded`: **`2.53%`** (guard **`2.86%`**), collapsed end footprint **`27.6 MB [27.0–28.9]`**; unstripped 15s `sample`: `3.15%` (`mk_timer_arm` `43 -> 0`) | Kept | Non-overlapping CPU improvement (`[3.93–5.19]` vs `[5.59–8.35]`); completely disarms Rune's 120 Hz pointer polling timer while idle |
+| R2-5 | Collectors over R2-4 (`runtime.rs`) | Gate `devices`, `power_mode`, `ports`, and `history.get_payload` when hidden/collapsed, refreshing via `refresh_now` on open/expand | `collapsed` CPU: `5.06% [3.93–5.19]` -> `4.83% [4.49–5.26]`, footprint `28.2 MB [27.9–75.2]` (`112.4 MB` peak on Run 1) | Reverted | Overlapping CPU ranges (`[4.49–5.26]` vs `[3.93–5.19]`) |
+| R2-6 | Wake trimming over R2-4 (`tray.rs`, `runtime.rs`) | Cache `TrayMenuKey` (`tray.set_menu` skipped unless structural menu changes), cache `set_display`/`show`/`hide`, skip hidden `app_handle.update` | `collapsed` CPU: `5.06% [3.93–5.19]` -> `4.99% [4.66–8.19]`, footprint `32.0 MB [29.8–45.3]` | Reverted | Overlapping CPU and higher footprint; `overlay.update` still ran every tick |
+| R2-7 | Pill diff over R2-4 (`island.rs`, `runtime.rs`) | `CollapsedPillKey` diffing + whole-degree `render_wave_bars` rounding | `collapsed` CPU: `5.06% [3.93–5.19]` -> `4.19% [3.66–29.4]` (Run 1 hover-expanded to `106.1 MB`, Runs 2–3 `3.66%` / `4.19%`) | Reverted | Combined with R2-8a below; alone still left other main-thread wakes active |
+| R2-8a | Combined wake silence (`island.rs`, `tray.rs`, `runtime.rs`) | Combine R2-7 `CollapsedPillKey` + `TrayMenuKey` + cached `set_display`/`show`/`hide` + hidden-window skip | `collapsed` CPU: `5.06% [3.93–5.19]` -> `4.86% [4.43–5.23]`, end footprint `31.0 MB [28.9–32.6]` | Reverted | Overlapping CPU (`[4.43–5.23]` vs `[3.93–5.19]`) because live `watts`/`rx` metrics fluctuate every tick |
+
+### Round 2 Final Guard Verification (Stripped Bundle, R2-1 + R2-4)
+
+- `collapsed` (`field-run.sh --max-cpu-pct 6.5 --max-footprint-mb 35.0`): **`3.73%` CPU** (`1.12s` / `30.0s`), end footprint **`29.8 MB`**, peak **`29.8 MB`** (**PASS**).
+- `expanded` (`field-run.sh --max-cpu-pct 4.5 --max-footprint-mb 55.0`): **`2.86%` CPU** (`0.86s` / `30.0s`), end footprint **`44.7 MB`**, peak **`46.8 MB`** (**PASS**).
+- `build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`: release warm rebuild **`54.8s`**, `statpulse-rune` **`22,863,984 bytes`**, `fan-actuation-daemon` **`500,496 bytes`** (**PASS**).
+
+### Combined Cumulative Summary (`v2.0.0` `66d2f65` -> Round 1 `92dc355` -> Round 2)
+
+| Metric | Source | `v2.0.0` (`66d2f65`) | Round 1 (`92dc355`) | Round 2 Final (R2-1 + R2-4) | Total Change vs `66d2f65` |
+| --- | --- | --- | --- | --- | --- |
+| `collapsed` Field CPU | `field-run.sh` (3×30s) | `22.34% [21.83–23.16]` | `5.29% [4.93–7.46]` | **`5.06% [3.93–5.19]`** (guard **`3.73%`**) | **`-77.4%`** (median) |
+| `collapsed` Field RAM | `field-run.sh` (end / peak) | `44.5 MB` / `45.9 MB` | `46.8 MB` / `48.2 MB` | **`27.6 MB`** / **`29.4 MB`** (guard `29.8 MB`) | **`-38.0%`** (`-41.0%` vs R1) |
+| `expanded` Field CPU | `field-run.sh` (30s) | `2.69%` | `3.00%` | **`2.53%`** (guard `2.86%`) | **`-5.9%`** |
+| `statpulse-rune` / `daemon` | `build-metrics.sh` | `22,863,920 B` / `500,496 B` | `22,863,888 B` / `500,496 B` | `22,863,984 B` / `500,496 B` | Unchanged (within budget) |
 
 ## How to Re-run
 
@@ -274,7 +314,7 @@ scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000
 
 # 4. Field run with budget guards (quit installed StatPulse.app first, relaunch afterwards)
 osascript -e 'quit app "StatPulse"'
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120 --max-cpu-pct 8.0 --max-footprint-mb 60.0
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120 --max-cpu-pct 6.0 --max-footprint-mb 70.0
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120 --max-cpu-pct 6.5 --max-footprint-mb 35.0
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120 --max-cpu-pct 4.5 --max-footprint-mb 55.0
 open -a /Applications/StatPulse.app
 ```
