@@ -508,12 +508,19 @@ impl AppState {
     }
 
     pub fn install_update(&mut self, version: impl Into<String>) {
+        if self.live.update_installing {
+            return;
+        }
         if let Some(runtime) = &self.runtime {
+            self.live.update_installing = true;
             runtime.install_update(version.into());
         }
     }
 
     pub fn discard_update(&mut self, version: impl Into<String>) {
+        if self.live.update_installing {
+            return;
+        }
         let v = version.into();
         self.update_modal_open = false;
         self.live.update_offer = None;
@@ -1549,7 +1556,9 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
             .on_press(|s: &mut AppState| {
                 s.cmd_palette_open = false;
                 s.cmd_selected_idx = 0;
-                s.update_modal_open = false;
+                if !s.live.update_installing {
+                    s.update_modal_open = false;
+                }
             })
             .child(
                 el().key("di-modal-frame")
@@ -1632,8 +1641,18 @@ fn render_update_modal(s: &AppState, palette: &LookPalette) -> Option<El> {
     let ver_dl = offer.version.clone();
     let ver_inst = offer.version.clone();
     let ver_disc = offer.version.clone();
+    let is_installing = s.live.update_installing;
     let is_ready = s.live.update_ready_version.as_deref() == Some(offer.version.as_str());
-    let action_btn = if is_ready {
+    let action_btn = if is_installing {
+        views::action_chip(
+            "upd-installing",
+            "Installing...",
+            true,
+            Some(palette.warn),
+            palette,
+            |_| {},
+        )
+    } else if is_ready {
         views::action_chip(
             "upd-install",
             "Install & Relaunch",
@@ -1662,6 +1681,18 @@ fn render_update_modal(s: &AppState, palette: &LookPalette) -> Option<El> {
         )
     };
 
+    let mut actions_row = row().key("upd-modal-acts").gap(4.0).child(action_btn);
+    if !is_installing {
+        actions_row = actions_row.child(views::action_chip(
+            "upd-later",
+            "Later",
+            false,
+            None,
+            palette,
+            move |s| s.discard_update(&ver_disc),
+        ));
+    }
+
     let mut modal = views::card("shell-update-modal", palette)
         .border(1.5, palette.accent)
         .box_shadow(Shadow {
@@ -1676,20 +1707,7 @@ fn render_update_modal(s: &AppState, palette: &LookPalette) -> Option<El> {
         .child(views::section_head(
             "upd-modal-head",
             format!("Update Available · v{}", offer.version),
-            Some(
-                row()
-                    .key("upd-modal-acts")
-                    .gap(4.0)
-                    .child(action_btn)
-                    .child(views::action_chip(
-                        "upd-later",
-                        "Later",
-                        false,
-                        None,
-                        palette,
-                        move |s| s.discard_update(&ver_disc),
-                    )),
-            ),
+            Some(actions_row),
             palette,
         ))
         .child(
@@ -1744,7 +1762,9 @@ pub fn render_workspace_host(s: &AppState, is_island_host: bool) -> El {
             .on_press(|s: &mut AppState| {
                 s.cmd_palette_open = false;
                 s.cmd_selected_idx = 0;
-                s.update_modal_open = false;
+                if !s.live.update_installing {
+                    s.update_modal_open = false;
+                }
             })
             .child(
                 el().key("modal-frame")
@@ -1837,7 +1857,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.cmd_palette_open {
                 views::command_palette::close(s);
             } else if s.update_modal_open {
-                s.update_modal_open = false;
+                if !s.live.update_installing {
+                    s.update_modal_open = false;
+                }
             } else if s.island_expanded {
                 s.collapse_island();
             } else {
@@ -1940,5 +1962,52 @@ mod ux_tests {
         };
         assert!(on_key(&mut state, &event, &mut tx));
         assert_eq!(state.active_tab, AppTab::Settings);
+    }
+
+    #[test]
+    fn update_modal_shows_installing_and_blocks_discard() {
+        let size = (640.0, 650.0);
+        let app = App::new(AppSpec {
+            on_key: Some(on_key),
+            ..AppSpec::new(
+                "StatPulse",
+                size,
+                || AppState::new(None, headless_fixture(), true),
+                view,
+            )
+        })
+        .init(|| {
+            let mut s = AppState::new(None, headless_fixture(), true);
+            s.live.update_offer = Some(statpulse_core::app_update::UpdateOffer {
+                version: "2.0.1".into(),
+                name: "StatPulse v2.0.1".into(),
+                body: "Bug fixes".into(),
+                published_at: None,
+                release_url: "https://github.com/minhtri2710/statpulse/releases/tag/v2.0.1".into(),
+            });
+            s.live.update_ready_version = Some("2.0.1".into());
+            s.update_modal_open = true;
+            s
+        });
+        let mut rt = app.headless_runtime(size, Env::default());
+        rt.frame(0.0);
+        assert!(rt.presented_pose("upd-install").is_some());
+        assert!(rt.presented_pose("upd-later").is_some());
+        assert!(rt.presented_pose("upd-installing").is_none());
+
+        rt.update(|s, _| s.live.update_installing = true);
+        rt.frame(0.1);
+        assert!(rt.presented_pose("upd-installing").is_some());
+        assert!(rt.presented_pose("upd-install").is_none());
+        assert!(rt.presented_pose("upd-later").is_none());
+
+        rt.state.discard_update("2.0.1");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.2);
+        assert!(rt.state.update_modal_open);
+        assert!(rt.state.live.update_offer.is_some());
     }
 }

@@ -114,6 +114,7 @@ pub struct LiveData {
     pub update_offer: Option<UpdateOffer>,
     pub update_checking: bool,
     pub update_preparing: bool,
+    pub update_installing: bool,
     pub update_ready_version: Option<String>,
 }
 
@@ -163,6 +164,7 @@ impl Default for LiveData {
             update_offer: None,
             update_checking: false,
             update_preparing: false,
+            update_installing: false,
             update_ready_version: None,
         }
     }
@@ -884,6 +886,7 @@ pub fn headless_fixture() -> LiveData {
         update_offer: None,
         update_checking: false,
         update_preparing: false,
+        update_installing: false,
         update_ready_version: None,
     }
 }
@@ -2410,6 +2413,12 @@ impl StatPulseRuntime {
             return;
         }
         shortcuts::clear();
+        {
+            let mut live = self.live.lock().unwrap();
+            live.update_installing = true;
+            live.status_message = Some(format!("Installing StatPulse v{version}..."));
+        }
+        self.push_live_to_ui();
         let runtime = self.clone();
         std::thread::spawn(move || {
             match app_update::install(&version, || {
@@ -2422,7 +2431,7 @@ impl StatPulseRuntime {
                 Err(error) => {
                     runtime.history.resume_after_failed_update();
                     runtime.refresh_shortcuts();
-                    runtime.show_install_failure(error);
+                    runtime.finish_install_failure(error);
                 }
             }
         });
@@ -2437,6 +2446,15 @@ impl StatPulseRuntime {
 
     fn show_install_failure(&self, error: String) {
         self.live.lock().unwrap().status_message = Some(format!("Install failed: {error}"));
+        self.push_live_to_ui();
+    }
+
+    fn finish_install_failure(&self, error: String) {
+        {
+            let mut live = self.live.lock().unwrap();
+            live.update_installing = false;
+            live.status_message = Some(format!("Install failed: {error}"));
+        }
         self.push_live_to_ui();
     }
 
@@ -2474,6 +2492,9 @@ impl StatPulseRuntime {
     }
 
     pub fn discard_update(&self, version: &str) {
+        if self.live.lock().unwrap().update_installing {
+            return;
+        }
         let _ = app_update::discard(version);
         let mut live = self.live.lock().unwrap();
         live.update_offer = None;
