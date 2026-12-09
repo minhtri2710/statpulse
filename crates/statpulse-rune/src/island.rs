@@ -10,7 +10,7 @@ use rune::{
     TextStyle, Transition, Tx, canvas, col, el, row, text,
 };
 use rune_kit::Kit;
-use rune_motion::{Beat, Easing, Sequence, motion};
+use rune_motion::motion;
 use statpulse_core::application_preferences::contract::DynamicIslandDisplayMode;
 use statpulse_core::clock;
 use statpulse_core::menu_bar;
@@ -20,18 +20,6 @@ pub const ISLAND_CANVAS_WIDTH: f32 = 584.0;
 pub const ISLAND_CANVAS_HEIGHT: f32 = 688.0;
 pub const ISLAND_EXPANDED_WIDTH: f32 = 560.0;
 pub const ISLAND_EXPANDED_HEIGHT: f32 = 668.0;
-
-const WAVE_BEATS: &[Beat] = &[
-    Beat::new(0.0).scale(0.50).opacity(0.60),
-    Beat::new(0.55)
-        .scale(1.0)
-        .opacity(1.0)
-        .easing(Easing::EASE_IN_OUT),
-    Beat::new(1.1)
-        .scale(0.50)
-        .opacity(0.60)
-        .easing(Easing::EASE_IN_OUT),
-];
 
 #[derive(Clone, Debug)]
 pub struct IslandAlert {
@@ -90,17 +78,12 @@ fn render_wave_bars(cpu: Option<f64>, accent: Color) -> El {
     let mut wave = row().key("di-wave").gap(1.5).h(12.0).items_end();
     for (i, w) in weights.iter().enumerate() {
         let h = (3.5 + pct * w * 8.5).clamp(3.5, 12.0);
-        let seq = Sequence::new(WAVE_BEATS)
-            .repeating()
-            .delay(i as f64 * 0.16)
-            .fps(30.0);
         wave = wave.child(
             el().key(format!("di-wave-{i}"))
                 .w(2.0)
                 .h(h)
                 .radius(1.0)
-                .fill(accent.alpha(0.78 + w * 0.22))
-                .sequence(seq),
+                .fill(accent.alpha(0.78 + w * 0.22)),
         );
     }
     wave

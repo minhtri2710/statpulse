@@ -215,6 +215,51 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | Collapsed `App-*.js` initial chunk (`npm run build`) | `70.82 kB` (gzip `22.42 kB`) | `16.81 kB` (gzip `6.19 kB`) | **`-76.3%` (`-72.4%` gzip)** |
 | `statpulse` / `fan-actuation-daemon` (`--release --bins`) | `10,524,432 B` / `472,816 B` | `10,574,896 B` / `472,736 B` | `+0.48%` / `-0.02%` (within budget) |
 
+## v2.0.0 Native Rune Optimization Pass (`66d2f65`)
+
+### Baselines (`66d2f65`, Apple M1 Max, AC Power)
+
+- **Field GUI (`scripts/perf/field-run.sh`, isolated `HOME`, 30 s after 50 s warm-up)**:
+  - `collapsed` (`dynamic_island`, 3 × 30 s): `statpulse_cpu_pct` median **`22.34% [21.83–23.16]`** (`6.71s [6.56–6.96]`), end footprint **`44.5 MB [44.0–44.7]`**, peak **`45.9 MB [45.1–46.5]`**.
+  - `expanded` (`comfortable` Home, 1 × 30 s): `statpulse_cpu_pct` **`2.69%`** (`0.81s`), end footprint **`37.1 MB`**, peak **`52.2 MB`**.
+  - Live `/Applications/StatPulse.app` `v2.0.0` (25 min uptime, before fix): `27.00%` CPU over 31.04 s (`8.380s`), `72.6–76.3 MB` physical footprint (`118.7 MB` peak); `sample` (10 s) showed `703 / 3001` main-thread samples (23.4%) in `_CFRunLoopDoObservers` plus continuous `CVDisplayLink` and Metal queue activity driven by the 30 FPS repeating wave bars.
+- **Lab CPU (`PERF_PROBE_SECS=30 scripts/perf/probe.sh 2`, `statpulse-core` collectors only)**:
+  - `island_collapsed`: `0.383s [0.363–0.402]` (`1.275% [1.210–1.340]` 1-core; `0.146s` self + `0.237s` children).
+  - `island_expanded_home`: `0.792s [0.786–0.798]` (`2.640% [2.620–2.660]` 1-core; `0.479s` self + `0.312s` children).
+  - Note: per `test-proof-debt-audit`, `probe.sh` is a `statpulse-core` collector micro-benchmark and does not observe Rune UI/Metal CPU; `scripts/perf/field-run.sh` owns real application CPU and memory budgets.
+- **Build & Binary Size (`scripts/perf/build-metrics.sh --runs 1`)**:
+  - Release warm rebuild: `48.7s`; Dev warm rebuild: `1.4s`.
+  - `statpulse-rune` (release arm64): `22,863,920 bytes`; `fan-actuation-daemon` (release arm64): `500,496 bytes`.
+
+### Attempt Log
+
+| # | Area | Idea | Baseline -> Result | Verdict | Reason |
+| --- | --- | --- | --- | --- | --- |
+| 1 | UI / GPU (`island.rs`) | Remove infinite 30 FPS `Sequence` (`WAVE_BEATS`) from `render_wave_bars` while keeping live CPU-proportional bar heights | `collapsed` CPU: `22.34% [21.83–23.16]` (`6.71s [6.56–6.96]`) -> `5.29% [4.93–7.46]` (`1.59s [1.48–2.24]`, **`-76.3%`**); guard run `6.35%`, `44.9 MB` end / `45.0 MB` peak | Kept | Non-overlapping CPU improvement (`[4.93–7.46]` vs `[21.83–23.16]`); stops continuous 30 FPS `CVDisplayLink`/Metal idle redraws; all workspace tests pass |
+| 2 | Tray & UI wakeups (`tray.rs`, `runtime.rs`) | Skip unconditional every-1.5s tray menu rebuild, hidden window updates, and repeated `overlay.show()`/`set_display()` calls | `collapsed` CPU: `5.29% [4.93–7.46]` -> `7.16% [6.45–8.35]` (`2.15s [1.94–2.51]`), end footprint `45.1 MB [45.0–54.6]` (peak `73.7 MB`) | Reverted | Median CPU worsened (`5.29% -> 7.16%`) with overlapping ranges |
+| 3 | Runtime collectors (`runtime.rs`, `shell.rs`) | Gate `collect_devices_snapshot()`, `list_listening_ports_fast()`, and `history.get_payload()` while collapsed | `collapsed` CPU: `5.29% [4.93–7.46]` -> `6.72% [6.69–6.98]` (`2.02s [2.01–2.10]`), end footprint `43.8 MB [43.7–45.0]`; `expanded`: `2.90%` | Reverted | Primary CPU metric did not beat `5.29%` (overlapping ranges) |
+| 4 | Release profile (`Cargo.toml`) | Switch `[profile.release]` to `opt-level = 3`, `lto = true`, `codegen-units = 1` (removing `opt-level = "s"`, `lto = "thin"`, `panic = "abort"`) | Release rebuild: `48.7s` -> `153.0s` (`+214%`); `statpulse-rune`: `22,863,920 B` -> `26,614,784 B` (`+16.4%`); `fan-actuation-daemon`: `500,496 B` -> `455,616 B` | Reverted | Binary grew `+3.75 MB` (`+16.4%`) and release rebuild tripled |
+
+### Before vs After Summary (`66d2f65` -> Kept Exp 1)
+
+| Metric | Source | `66d2f65` Baseline | Final Kept | Change |
+| --- | --- | --- | --- | --- |
+| `collapsed` Field CPU | `field-run.sh` (3×30s) | `22.34% [21.83–23.16]` | `5.29% [4.93–7.46]` (guard `6.35%`) | **`-76.3%`** |
+| `expanded` Field CPU | `field-run.sh` (30s) | `2.69%` | `3.00%` | Within run variance |
+| `collapsed` Field RAM | `field-run.sh` (end / peak) | `44.5 MB` / `45.9 MB` | `44.9 MB` / `45.0 MB` (guard) | Within noise |
+| `statpulse-rune` / `fan-actuation-daemon` | `build-metrics.sh` | `22,863,920 B` / `500,496 B` | `22,863,888 B` / `500,496 B` | Unchanged (within budget) |
+
+### Rune-Native Budgets
+
+- **Release Binary Size**: `statpulse-rune` (`--release --bins`) `<= 24,000,000 bytes`, `fan-actuation-daemon <= 550,000 bytes` — guard: `scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`
+- **Build Time**: Release warm rebuild `<= 180 s`, Dev warm rebuild `<= 3.5 s` — guard: `scripts/perf/build-metrics.sh`
+- **Lab CPU (`statpulse-core` collectors, `scripts/perf/probe.sh`)**:
+  - `island_collapsed` median `<= 1.67%` 1-core
+  - `island_expanded_home` median `<= 11.0%` 1-core
+- **Field GUI (`scripts/perf/field-run.sh`)**:
+  - `collapsed`: `statpulse_cpu_pct <= 8.0%`, end footprint `<= 60.0 MB` (`--max-cpu-pct 8.0 --max-footprint-mb 60.0`)
+  - `expanded`: `statpulse_cpu_pct <= 6.0%`, end footprint `<= 70.0 MB` (`--max-cpu-pct 6.0 --max-footprint-mb 70.0`)
+
 ## How to Re-run
 
 ```bash
@@ -225,11 +270,11 @@ scripts/perf/probe.sh
 cargo test --locked --release -p statpulse-core --lib perf_probe::collector_breakdown -- --ignored --nocapture --test-threads=1
 
 # 3. Build time & binary sizes
-scripts/perf/build-metrics.sh
+scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000
 
-# 4. Field run (quit installed StatPulse.app first, relaunch afterwards)
+# 4. Field run with budget guards (quit installed StatPulse.app first, relaunch afterwards)
 osascript -e 'quit app "StatPulse"'
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120 --max-cpu-pct 8.0 --max-footprint-mb 60.0
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120 --max-cpu-pct 6.0 --max-footprint-mb 70.0
 open -a /Applications/StatPulse.app
 ```
