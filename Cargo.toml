@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/statpulse-core", "crates/statpulse-rune"]
 
 [workspace.package]
-version = "1.8.3"
+version = "2.0.0"
 
 [profile.release]
 opt-level = "s"
