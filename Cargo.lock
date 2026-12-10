@@ -2849,15 +2849,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-mac"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=14eed39274b322f7fb42c60799d9338245d90a1d#14eed39274b322f7fb42c60799d9338245d90a1d"
-dependencies = [
- "objc2 0.6.5",
- "rune-notify",
-]
-
-[[package]]
 name = "rune-media"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=14eed39274b322f7fb42c60799d9338245d90a1d#14eed39274b322f7fb42c60799d9338245d90a1d"
@@ -2891,22 +2882,6 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=14eed39274b322f7fb42c60799d9338245d90a1d#14eed39274b322f7fb42c60799d9338245d90a1d"
-
-[[package]]
-name = "rune-notify"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=14eed39274b322f7fb42c60799d9338245d90a1d#14eed39274b322f7fb42c60799d9338245d90a1d"
-dependencies = [
- "async-channel",
- "async-io",
- "block2 0.6.2",
- "futures-lite",
- "objc2 0.6.5",
- "windows",
- "windows-core",
- "windows-registry",
- "zbus",
-]
 
 [[package]]
 name = "rune-spell"
@@ -3294,7 +3269,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "statpulse-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "cc",
  "libc",
@@ -3310,14 +3285,13 @@ dependencies = [
 
 [[package]]
 name = "statpulse-rune"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rune",
  "rune-kit",
- "rune-mac",
  "rune-motion",
  "serde",
  "serde_json",
