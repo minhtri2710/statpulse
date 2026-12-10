@@ -1171,10 +1171,10 @@ impl StatPulseRuntime {
         let initial_awake = awake_mgr.status();
         let initial_snap = statpulse_core::telemetry_snapshot();
         let mut temp_history = Vec::new();
-        if let Availability::Available { value } = &initial_snap.temperatures {
-            if let Some(cpu) = value.cpu_celsius {
-                temp_history.push(cpu);
-            }
+        if let Availability::Available { value } = &initial_snap.temperatures
+            && let Some(cpu) = value.cpu_celsius
+        {
+            temp_history.push(cpu);
         }
 
         let ports_list = ports::list_listening_ports_fast().unwrap_or_default();
@@ -1527,35 +1527,35 @@ impl StatPulseRuntime {
         self.history
             .record_sample(build_history_sample(&snapshot, extras.as_ref()));
 
-        if prefs.alerts.enabled {
-            if let Ok(mut evaluator) = self.alerts.lock() {
-                let fired = evaluator.evaluate(
-                    clock::now_unix_ms(),
-                    &prefs.alerts,
-                    &prefs.enabled_features,
-                    &snapshot,
-                    extras.as_ref(),
-                );
-                for alert in fired {
-                    if prefs.alerts.native_notifications {
-                        statpulse_core::alerts::send_macos_notification(
-                            &alert.title,
-                            alert.detail.as_deref(),
-                        );
-                    }
-                    let id = self.next_alert_id.fetch_add(1, Ordering::Relaxed);
-                    let tab = alert
-                        .tab
-                        .and_then(|tid| AppTab::ALL.iter().copied().find(|t| t.id() == tid));
-                    *self.island_alert.lock().unwrap() = Some(IslandAlert {
-                        id,
-                        title: alert.title,
-                        detail: alert.detail,
-                        tone: alert.tone,
-                        tab,
-                        expires_at_ms: clock::now_unix_ms() + 4_200,
-                    });
+        if prefs.alerts.enabled
+            && let Ok(mut evaluator) = self.alerts.lock()
+        {
+            let fired = evaluator.evaluate(
+                clock::now_unix_ms(),
+                &prefs.alerts,
+                &prefs.enabled_features,
+                &snapshot,
+                extras.as_ref(),
+            );
+            for alert in fired {
+                if prefs.alerts.native_notifications {
+                    statpulse_core::alerts::send_macos_notification(
+                        &alert.title,
+                        alert.detail.as_deref(),
+                    );
                 }
+                let id = self.next_alert_id.fetch_add(1, Ordering::Relaxed);
+                let tab = alert
+                    .tab
+                    .and_then(|tid| AppTab::ALL.iter().copied().find(|t| t.id() == tid));
+                *self.island_alert.lock().unwrap() = Some(IslandAlert {
+                    id,
+                    title: alert.title,
+                    detail: alert.detail,
+                    tone: alert.tone,
+                    tab,
+                    expires_at_ms: clock::now_unix_ms() + 4_200,
+                });
             }
         }
 
@@ -1597,13 +1597,13 @@ impl StatPulseRuntime {
             live.preferences = prefs;
             live.policy_settings = policy_settings;
             live.fan_actuation_status = snapshot.fan_actuation_status.clone();
-            if let Availability::Available { value } = &snapshot.temperatures {
-                if let Some(cpu) = value.cpu_celsius {
-                    live.temp_history.push(cpu);
-                    if live.temp_history.len() > MAX_TRAY_HISTORY_POINTS {
-                        let excess = live.temp_history.len() - MAX_TRAY_HISTORY_POINTS;
-                        live.temp_history.drain(..excess);
-                    }
+            if let Availability::Available { value } = &snapshot.temperatures
+                && let Some(cpu) = value.cpu_celsius
+            {
+                live.temp_history.push(cpu);
+                if live.temp_history.len() > MAX_TRAY_HISTORY_POINTS {
+                    let excess = live.temp_history.len() - MAX_TRAY_HISTORY_POINTS;
+                    live.temp_history.drain(..excess);
                 }
             }
             live.telemetry = Some(snapshot);
@@ -2070,16 +2070,15 @@ impl StatPulseRuntime {
 
     pub fn install_fan_actuation_helper(&self) {
         let mut msg = None;
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(resources) = exe
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(resources) = exe
                 .parent()
                 .and_then(|p| p.parent())
                 .map(|contents| contents.join("Resources/fan-actuation"))
-            {
-                match installer::install(&resources, false) {
-                    Ok(_) => msg = Some("Fan actuation daemon installed".into()),
-                    Err(e) => msg = Some(format!("Helper install failed: {e}")),
-                }
+        {
+            match installer::install(&resources, false) {
+                Ok(_) => msg = Some("Fan actuation daemon installed".into()),
+                Err(e) => msg = Some(format!("Helper install failed: {e}")),
             }
         }
         let status = client::status();
@@ -2781,17 +2780,16 @@ impl StatPulseRuntime {
     pub fn push_live_to_ui(&self) {
         let mut data = self.snapshot_live();
         data.preferences.layout_density = self.layout_density();
-        if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref() {
-            if let Ok(guard) = tray_arc.lock() {
-                if let Some(tray_handle) = guard.as_ref() {
-                    tray::sync_tray_presentation(
-                        tray_handle,
-                        &data,
-                        &self.last_tray_icon_hash,
-                        &self.last_tray_title,
-                    );
-                }
-            }
+        if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref()
+            && let Ok(guard) = tray_arc.lock()
+            && let Some(tray_handle) = guard.as_ref()
+        {
+            tray::sync_tray_presentation(
+                tray_handle,
+                &data,
+                &self.last_tray_icon_hash,
+                &self.last_tray_title,
+            );
         }
         self.sync_island(&data);
         if self.window_visible.load(Ordering::Relaxed)
@@ -2802,6 +2800,91 @@ impl StatPulseRuntime {
                 state.window_visible = true;
             });
         }
+    }
+}
+
+fn build_history_sample(
+    snap: &HardwareTelemetrySnapshot,
+    extras: Option<&SystemExtrasSnapshot>,
+) -> HistorySample {
+    let temp = match &snap.temperatures {
+        Availability::Available { value } => value.cpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let gpu_temp = match &snap.temperatures {
+        Availability::Available { value } => value.gpu_celsius.unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let fan_rpm = match &snap.fans {
+        Availability::Available { value } => {
+            value.first().map(|f| f.speed_rpm as f64).unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    let cpu = match &snap.top_processes {
+        Availability::Available { value } => {
+            value.iter().map(|p| p.cpu_percent).sum::<f64>().min(100.0)
+        }
+        _ => 0.0,
+    };
+    let bat_power = match &snap.battery {
+        Availability::Available { value } => value.power_watts,
+        _ => None,
+    };
+    let sys_power = extras
+        .map(|e| e.silicon_power.package_watts)
+        .filter(|w| *w > 0.0)
+        .or(bat_power)
+        .unwrap_or(0.0);
+    let mem_pct = extras
+        .map(|e| {
+            if e.memory.total_gb > 0.0 {
+                (e.memory.used_gb / e.memory.total_gb * 100.0).min(100.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let (net_down_kbps, net_up_kbps) = extras
+        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
+        .map(|e| {
+            (
+                Some(e.network.rx_bytes_per_sec / 1024.0),
+                Some(e.network.tx_bytes_per_sec / 1024.0),
+            )
+        })
+        .unwrap_or((None, None));
+    HistorySample {
+        ts_ms: snap.captured_at_unix_ms,
+        temp,
+        cpu,
+        mem_pct,
+        fan_rpm,
+        sys_power,
+        gpu_pct: gpu_temp,
+        net_down_kbps,
+        net_up_kbps,
+    }
+}
+
+fn desktop_profile_path() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    home.join("Desktop/statpulse-profile.json")
+}
+
+pub fn copy_to_macos_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
     }
 }
 
@@ -3082,90 +3165,5 @@ mod tests {
         assert_eq!(effective_tick_interval_ms(1_500, false), 1_500);
         assert_eq!(effective_tick_interval_ms(1_500, true), 4_000);
         assert_eq!(effective_tick_interval_ms(5_000, true), 5_000);
-    }
-}
-
-fn build_history_sample(
-    snap: &HardwareTelemetrySnapshot,
-    extras: Option<&SystemExtrasSnapshot>,
-) -> HistorySample {
-    let temp = match &snap.temperatures {
-        Availability::Available { value } => value.cpu_celsius.unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let gpu_temp = match &snap.temperatures {
-        Availability::Available { value } => value.gpu_celsius.unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let fan_rpm = match &snap.fans {
-        Availability::Available { value } => {
-            value.first().map(|f| f.speed_rpm as f64).unwrap_or(0.0)
-        }
-        _ => 0.0,
-    };
-    let cpu = match &snap.top_processes {
-        Availability::Available { value } => {
-            value.iter().map(|p| p.cpu_percent).sum::<f64>().min(100.0)
-        }
-        _ => 0.0,
-    };
-    let bat_power = match &snap.battery {
-        Availability::Available { value } => value.power_watts,
-        _ => None,
-    };
-    let sys_power = extras
-        .map(|e| e.silicon_power.package_watts)
-        .filter(|w| *w > 0.0)
-        .or(bat_power)
-        .unwrap_or(0.0);
-    let mem_pct = extras
-        .map(|e| {
-            if e.memory.total_gb > 0.0 {
-                (e.memory.used_gb / e.memory.total_gb * 100.0).min(100.0)
-            } else {
-                0.0
-            }
-        })
-        .unwrap_or(0.0);
-    let (net_down_kbps, net_up_kbps) = extras
-        .filter(|e| matches!(e.network.counter_sample, Some(Ok(_))))
-        .map(|e| {
-            (
-                Some(e.network.rx_bytes_per_sec / 1024.0),
-                Some(e.network.tx_bytes_per_sec / 1024.0),
-            )
-        })
-        .unwrap_or((None, None));
-    HistorySample {
-        ts_ms: snap.captured_at_unix_ms,
-        temp,
-        cpu,
-        mem_pct,
-        fan_rpm,
-        sys_power,
-        gpu_pct: gpu_temp,
-        net_down_kbps,
-        net_up_kbps,
-    }
-}
-
-fn desktop_profile_path() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-    home.join("Desktop/statpulse-profile.json")
-}
-
-pub fn copy_to_macos_clipboard(text: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
     }
 }

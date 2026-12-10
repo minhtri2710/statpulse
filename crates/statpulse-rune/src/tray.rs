@@ -6,7 +6,6 @@ use rune::{AppHandle, Display, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, LayoutDensity, MenuBarStyle, QuickSwitchId,
 };
-use statpulse_core::hardware_telemetry::contract::Availability;
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,12 +269,14 @@ pub fn presentation_tray_icon(data: &LiveData) -> TrayIcon {
         return default_tray_icon();
     };
     let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
-    if let Some((rgba, w, h)) = presentation.icon_rgba {
-        if w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize {
-            return TrayIcon::rgba(w, h, rgba)
-                .point_size(w as f32 / 2.0, h as f32 / 2.0)
-                .template(presentation.icon_is_template);
-        }
+    if let Some((rgba, w, h)) = presentation.icon_rgba
+        && w > 0
+        && h > 0
+        && rgba.len() == (w * h * 4) as usize
+    {
+        return TrayIcon::rgba(w, h, rgba)
+            .point_size(w as f32 / 2.0, h as f32 / 2.0)
+            .template(presentation.icon_is_template);
     }
     default_tray_icon()
 }
@@ -391,10 +392,10 @@ pub fn handle_tray_event(
             let mut data = runtime.snapshot_live();
             data.preferences.layout_density = runtime.layout_density();
             let visible = runtime.window_visible.load(Ordering::Relaxed);
-            if let Ok(guard) = tray_slot.lock() {
-                if let Some(tray) = guard.as_ref() {
-                    tray.set_menu(build_tray_menu(&data, visible));
-                }
+            if let Ok(guard) = tray_slot.lock()
+                && let Some(tray) = guard.as_ref()
+            {
+                tray.set_menu(build_tray_menu(&data, visible));
             }
         }
         TrayEvent::Menu(id) => match id.as_str() {
@@ -525,10 +526,10 @@ pub(crate) fn toggle_popover_window(
     let currently_visible = app_handle.is_visible();
     if currently_visible {
         runtime.window_visible.store(false, Ordering::SeqCst);
-        if let Ok(guard) = tray_slot.lock() {
-            if let Some(tray) = guard.as_ref() {
-                tray.set_highlighted(false);
-            }
+        if let Ok(guard) = tray_slot.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            tray.set_highlighted(false);
         }
         app_handle.hide();
     } else {
@@ -626,14 +627,6 @@ fn fit_popover(
         position: (x, y),
         size: (width as f32, height as f32),
     }
-}
-
-/// Ensures `Availability` stays cleanly used across builds without dead warnings.
-pub fn _has_telemetry(data: &LiveData) -> bool {
-    matches!(
-        &data.telemetry,
-        Some(snap) if matches!(snap.temperatures, Availability::Available { .. })
-    )
 }
 
 #[cfg(test)]

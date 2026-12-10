@@ -21,7 +21,9 @@ use statpulse_core::app_update::{self, UpdateOffer};
 use statpulse_core::application_preferences::contract::LayoutDensity;
 use std::sync::{Arc, Mutex};
 
-static SCENES: &[(&str, fn(&mut AppState))] = &[
+type SceneEntry = (&'static str, fn(&mut AppState));
+
+static SCENES: &[SceneEntry] = &[
     ("home", |s| s.active_tab = AppTab::Home),
     ("home-no-smc", |s| {
         s.live.telemetry.as_mut().unwrap().temperatures =

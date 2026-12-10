@@ -9,6 +9,7 @@ use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
 use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_thermal_curve_shape(
     low_c: f64,
     high_c: f64,

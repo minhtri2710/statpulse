@@ -18,7 +18,10 @@ Single-context repo:
 ├── CONTEXT.md
 ├── docs/adr/
 │   ├── 0002-rust-owned-hardware-telemetry-snapshot.md
-│   └── 0003-rust-owned-thermal-policy.md
+│   ├── 0003-rust-owned-thermal-policy.md
+│   ├── 0004-rust-owned-application-preferences.md
+│   ├── 0005-administrator-installed-fan-actuation-helper.md
+│   └── 0006-privileged-hardware-actuation-and-charge-limit.md
 └── crates/
     ├── statpulse-core/
     └── statpulse-rune/

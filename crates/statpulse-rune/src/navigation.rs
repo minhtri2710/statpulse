@@ -158,9 +158,11 @@ mod tests {
 
     #[test]
     fn always_keeps_home_and_settings_and_filters_disabled_tabs() {
-        let mut features = EnabledFeatures::default();
-        features.fans = false;
-        features.agents = false;
+        let features = EnabledFeatures {
+            fans: false,
+            agents: false,
+            ..EnabledFeatures::default()
+        };
         let tabs = filter_enabled_tabs(&features);
         assert!(tabs.contains(&AppTab::Home));
         assert!(tabs.contains(&AppTab::Settings));

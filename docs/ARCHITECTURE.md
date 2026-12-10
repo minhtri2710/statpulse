@@ -9,7 +9,7 @@
 
 ## Native runtime
 
-The runtime samples hardware, applies Thermal policy, enforces charge limits through the helper, and updates history and the tray. Visible dashboards get full system extras; the collapsed pill uses the lighter collector. `ProfileFiles` atomically persists preferences and policy under `~/Library/Application Support/com.statpulse.app`. The telemetry contracts explicitly distinguish `available`, `not_present`, and `unavailable`; hardware control must not use invented readings.
+The runtime samples hardware, applies Thermal policy, enforces charge limits through the helper, and updates history and the tray. Visible dashboards collect tab-scoped system extras (`ExtrasSections`), the collapsed pill uses the lighter collector, and CLI/MCP requests full extras. `ProfileFiles` atomically persists preferences and policy under `~/Library/Application Support/com.statpulse.app`. The telemetry contracts explicitly distinguish `available`, `not_present`, and `unavailable`; hardware control must not use invented readings.
 
 The app runs as a macOS accessory (`LSUIElement`), and the menu bar icon supplies dashboard placement and access to Workspace Mode. Rune overlays host the Dynamic Island without using a separate process. The updater verifies and stages the replacement bundle and waits for a native startup acknowledgment before committing the replacement.
 

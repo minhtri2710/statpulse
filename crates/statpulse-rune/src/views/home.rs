@@ -159,6 +159,7 @@ fn policy_segment(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bento_tile(
     key: &'static str,
     tag: &'static str,

@@ -18,7 +18,7 @@ Download the latest `.dmg` installer from [GitHub Releases](https://github.com/m
 
 **Upgrading from v1.3.0 to v1.3.1+:** Export your profile from Settings before replacing the app, then import it in the new version to keep preferences and thermal rules. The bundle ID (`com.statpulse.app`) uses a separate data directory; the old one is not moved or deleted. If your MCP client uses the old executable path, copy the new configuration from Agents.
 
-**Upgrading from the Tauri app to Rune:** Use `brew upgrade --cask statpulse` once the tap publishes the Rune release, or replace `StatPulse.app` with the new release. The app identifier, data directory, CLI path, and fan helper service are unchanged.
+**Upgrading from the Tauri app to Rune:** Run `brew upgrade --cask statpulse` or replace `StatPulse.app` from [GitHub Releases](https://github.com/minhtri2710/statpulse/releases). The app identifier, data directory, CLI path, and fan helper service are unchanged.
 
 ---
 
@@ -83,7 +83,7 @@ The project includes GitHub Actions workflows:
 
 For Homebrew, the cask must pin the SHA-256 of the **same Universal DMG bytes that GitHub serves**, not the app archive or a separate rebuild. Compare the release asset's `digest` with the cask's `sha256` before updating `minhtri2710/tap`; a CI rebuild can have a different digest from a local candidate of the same version.
 
-Publish the first Rune release under a new version by updating `[workspace.package].version` in `Cargo.toml` and creating the matching tag. Leave the existing v1.8.3 release and cask checksum in place until the new asset is available.
+Publish a new release by updating `[workspace.package].version` in `Cargo.toml`, pushing the matching `v<version>` tag for `build-macos.yml`, and updating `Casks/statpulse.rb` with the published Universal DMG `sha256`.
 
 ---
 
@@ -98,7 +98,9 @@ Writing fan speed target values (`F*Tg`, `F*Md` / `F*md`, `Ftst`) on modern macO
 
 ## 📄 Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Detailed developer & system architecture guide.
+- [CONTEXT.md](CONTEXT.md): Canonical domain glossary.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Developer & system architecture guide.
+- [docs/performance.md](docs/performance.md): Performance budgets, benchmarks, and optimization log.
 
 ---
 
