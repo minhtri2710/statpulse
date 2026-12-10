@@ -32,6 +32,40 @@ impl AppTab {
         Self::Settings,
     ];
 
+    pub const fn to_index(self) -> u8 {
+        match self {
+            Self::Home => 0,
+            Self::Fans => 1,
+            Self::System => 2,
+            Self::Apps => 3,
+            Self::Network => 4,
+            Self::Devices => 5,
+            Self::Volume => 6,
+            Self::Ports => 7,
+            Self::Agents => 8,
+            Self::Awake => 9,
+            Self::Design => 10,
+            Self::Settings => 11,
+        }
+    }
+
+    pub const fn from_index(idx: u8) -> Self {
+        match idx {
+            1 => Self::Fans,
+            2 => Self::System,
+            3 => Self::Apps,
+            4 => Self::Network,
+            5 => Self::Devices,
+            6 => Self::Volume,
+            7 => Self::Ports,
+            8 => Self::Agents,
+            9 => Self::Awake,
+            10 => Self::Design,
+            11 => Self::Settings,
+            _ => Self::Home,
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Home => "home",

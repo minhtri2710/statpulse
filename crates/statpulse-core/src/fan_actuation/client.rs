@@ -157,7 +157,9 @@ pub fn charge_control_status() -> Result<(bool, Option<bool>, String), String> {
 }
 
 pub fn set_charging_enabled(enabled: bool) -> Result<(), String> {
-    expect_ok(command(FanCommand::SetChargingEnabled { enabled })?)
+    let res = expect_ok(command(FanCommand::SetChargingEnabled { enabled })?);
+    crate::smc::invalidate_tray_battery_cache();
+    res
 }
 
 pub fn set_power_mode(mode: &str) -> Result<(), String> {

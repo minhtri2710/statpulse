@@ -305,7 +305,6 @@ fn fnv1a_icon(rgba: &[u8], w: u32, h: u32, template: bool) -> u64 {
 pub fn sync_tray_presentation(
     tray: &Tray,
     data: &LiveData,
-    window_visible: bool,
     last_icon_hash: &AtomicU64,
     last_title: &Mutex<Option<String>>,
 ) {
@@ -352,8 +351,6 @@ pub fn sync_tray_presentation(
             let _ = tray.set_icon(default_tray_icon());
         }
     }
-
-    tray.set_menu(build_tray_menu(data, window_visible));
 }
 
 pub fn build_tray(
@@ -406,7 +403,7 @@ pub fn handle_tray_event(
                 toggle_popover_window(runtime, app_handle, tray_slot);
             }
             "settings" => {
-                app_handle.update(|state, _| state.active_tab = AppTab::Settings);
+                app_handle.update(|state, _| state.set_tab(AppTab::Settings));
                 if app_handle.is_visible() {
                     runtime.collapse_island();
                     app_handle.open();

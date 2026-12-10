@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const TRAY_CHASSIS_TTL: Duration = Duration::from_millis(4500);
+const TRAY_BATTERY_TTL: Duration = Duration::from_millis(4500);
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -151,6 +152,8 @@ static SUPPORTED_GPU_SENSORS: OnceLock<Vec<DiscoveredTempSensor>> = OnceLock::ne
 static SUPPORTED_CHASSIS_SENSORS: OnceLock<Vec<DiscoveredTempSensor>> = OnceLock::new();
 type TrayChassisCache = Option<(Instant, Vec<(String, String, f64)>)>;
 static TRAY_CHASSIS_CACHE: OnceLock<Mutex<TrayChassisCache>> = OnceLock::new();
+type TrayBatteryCache = Option<(Instant, Option<BatteryReading>)>;
+static TRAY_BATTERY_CACHE: OnceLock<Mutex<TrayBatteryCache>> = OnceLock::new();
 static DISCOVERED_SYSTEM_POWER_KEY: OnceLock<Option<u32>> = OnceLock::new();
 static DISCOVERED_CPU_POWER_KEY: OnceLock<Option<u32>> = OnceLock::new();
 static CACHED_FAN_COUNT: OnceLock<i32> = OnceLock::new();
@@ -713,6 +716,42 @@ pub fn get_battery_reading() -> Result<Option<BatteryReading>, String> {
     }
 }
 
+pub fn invalidate_tray_battery_cache() {
+    if let Some(cache) = TRAY_BATTERY_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn collect_tray_battery_with_cache(
+    cache: &Mutex<TrayBatteryCache>,
+    now: Instant,
+    read_live: impl FnOnce() -> Result<Option<BatteryReading>, String>,
+) -> Result<Option<BatteryReading>, String> {
+    let cached = cache.lock().ok().and_then(|guard| {
+        let (at, reading) = guard.as_ref()?;
+        (now.saturating_duration_since(*at) < TRAY_BATTERY_TTL).then(|| reading.clone())
+    });
+    if let Some(reading) = cached {
+        return Ok(reading);
+    }
+
+    let reading = read_live()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, reading.clone()));
+    }
+    Ok(reading)
+}
+
+/// Tray telemetry path: reuses recent `BatteryReading` within `TRAY_BATTERY_TTL`
+/// (invalidated immediately on charge-control writes) to avoid querying
+/// `IOPSCopyPowerSourcesInfo()` + `IORegistryEntryCreateCFProperties` every 1.5s.
+pub fn get_tray_battery_reading() -> Result<Option<BatteryReading>, String> {
+    let cache = TRAY_BATTERY_CACHE.get_or_init(|| Mutex::new(None));
+    collect_tray_battery_with_cache(cache, Instant::now(), get_battery_reading)
+}
+
 #[cfg(test)]
 mod tests {
     use super::collect_fan_readings;
@@ -921,5 +960,51 @@ mod tests {
             t_tray_total[n / 2],
             t_pwr[n / 2],
         );
+    }
+
+    #[test]
+    fn tray_battery_cache_reuses_within_ttl_and_refreshes_on_expiry() {
+        use super::{collect_tray_battery_with_cache, TrayBatteryCache, TRAY_BATTERY_TTL};
+        use crate::hardware_telemetry::contract::BatteryReading;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let cache: Mutex<TrayBatteryCache> = Mutex::new(None);
+        let t0 = Instant::now();
+        let mut calls = 0_usize;
+        let sample = |pct: i32| BatteryReading {
+            charge_percent: Some(pct),
+            temperature_celsius: Some(31.0),
+            is_charging: Some(false),
+            cycle_count: Some(114),
+            power_watts: Some(12.0),
+        };
+
+        let r1 = collect_tray_battery_with_cache(&cache, t0, || {
+            calls += 1;
+            Ok(Some(sample(95)))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(r1.charge_percent, Some(95));
+        assert_eq!(calls, 1);
+
+        let r2 = collect_tray_battery_with_cache(&cache, t0 + TRAY_BATTERY_TTL / 2, || {
+            calls += 1;
+            Ok(Some(sample(94)))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(r2.charge_percent, Some(95));
+        assert_eq!(calls, 1);
+
+        let r3 = collect_tray_battery_with_cache(&cache, t0 + TRAY_BATTERY_TTL, || {
+            calls += 1;
+            Ok(Some(sample(94)))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(r3.charge_percent, Some(94));
+        assert_eq!(calls, 2);
     }
 }

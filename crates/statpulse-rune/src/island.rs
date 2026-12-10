@@ -7,7 +7,7 @@ use crate::views::format_rate_bps;
 use rune::{
     Align, Color, ConfiguredOverlay, Cx, DisplayTarget, El, KeyPolicy, OverlayInput, OverlayLevel,
     OverlayOptions, OverlayPlacement, OverlaySpec, Path, ScreenEdge, Shadow, Shape, ShapeGradient,
-    TextStyle, Transition, Tx, canvas, col, el, row, text,
+    Spring, TextStyle, Transition, Tx, canvas, col, el, row, text,
 };
 use rune_kit::Kit;
 use rune_motion::motion;
@@ -213,6 +213,7 @@ fn render_notch_strip(s: &AppState, live: &LiveData, has_notch: bool, palette: &
         .justify_between()
         .center_y()
         .fill(hex(0x000000))
+        .motion(Spring::NONE)
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut AppState| {
             if s.island_expanded {
@@ -240,7 +241,7 @@ fn render_notch_strip(s: &AppState, live: &LiveData, has_notch: bool, palette: &
                             inset: false,
                         }),
                 )
-                .child(render_wave_bars(cpu, palette.accent))
+                .child(render_wave_bars(cpu.map(|c| c.round()), palette.accent))
                 .child(
                     text(format!("{cpu_short}/{gpu_short} {fan_txt}"))
                         .key("island-left-txt")
@@ -414,7 +415,7 @@ fn render_collapsed_extras(
                         .cursor(rune::Cursor::Pointer)
                         .on_press(move |s: &mut AppState| {
                             if let Some(t) = al_tab {
-                                s.active_tab = t;
+                                s.set_tab(t);
                             }
                             s.expand_island();
                         })
@@ -567,7 +568,7 @@ fn render_morph_shell(s: &AppState, palette: &LookPalette, interactive: bool) ->
             [0.0, 0.75, 0.75, 0.75],
             rgba(255, 255, 255, if expanded { 0.14 } else { 0.10 }),
         )
-        .motion(motion::MORPH)
+        .frame_motion(motion::MORPH)
         .hold_landing_width()
         .box_shadow(Shadow {
             x: 0.0,
@@ -643,7 +644,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut ear_row = row()
         .key("island-ear-row")
         .items_start()
-        .motion(motion::MORPH);
+        .frame_motion(motion::MORPH);
     if s.island_has_notch {
         ear_row = ear_row.child(render_notch_ear("island-ear-left", true, ear_color));
     }
@@ -728,6 +729,7 @@ pub fn build_overlay_spec() -> ConfiguredOverlay<AppState> {
         ..Default::default()
     })
     .release_gpu_when_hidden()
+    .frame_latency(1)
     .wheel_glide(true)
     .trackpad_momentum(true)
     .on_key(shell::on_key)

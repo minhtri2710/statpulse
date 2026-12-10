@@ -67,7 +67,44 @@ const SLEEP_ASSERTION_TYPES: &[&str] = &[
     "NoIdleSleepAssertion",
 ];
 
+pub fn sleep_assertions_from_native(
+    raw: &[crate::macos_bridge::NativeSleepAssertion],
+) -> Vec<SleepAssertion> {
+    let mut seen: HashSet<(u32, String)> = HashSet::new();
+    let mut assertions = Vec::new();
+    for item in raw {
+        let Some(assertion_type) = SLEEP_ASSERTION_TYPES
+            .iter()
+            .find(|kind| item.assertion_type.contains(*kind))
+            .map(|kind| (*kind).to_string())
+        else {
+            continue;
+        };
+        let reason = if item.reason.trim().is_empty() {
+            assertion_type.clone()
+        } else {
+            item.reason.trim().to_string()
+        };
+        if seen.insert((item.pid, reason.clone())) {
+            assertions.push(SleepAssertion {
+                pid: item.pid,
+                process_name: item.process_name.clone(),
+                assertion_type,
+                reason,
+            });
+        }
+    }
+    assertions
+}
+
 pub fn read_sleep_assertions() -> Vec<SleepAssertion> {
+    if let Some(native) = crate::macos_bridge::list_sleep_assertions_native() {
+        return sleep_assertions_from_native(&native);
+    }
+    read_sleep_assertions_pmset()
+}
+
+fn read_sleep_assertions_pmset() -> Vec<SleepAssertion> {
     let Ok(output) = Command::new("/usr/bin/pmset")
         .args(["-g", "assertions"])
         .output()
@@ -309,6 +346,10 @@ impl KeepAwakeManager {
     }
 
     pub fn status(&mut self) -> AwakeStatus {
+        self.status_without_assertions(read_sleep_assertions())
+    }
+
+    pub fn status_without_assertions(&mut self, assertions: Vec<SleepAssertion>) -> AwakeStatus {
         self.refresh();
         let keep_awake_active = self.child.is_some();
         let remaining_seconds = if keep_awake_active {
@@ -325,7 +366,7 @@ impl KeepAwakeManager {
                 None
             },
             remaining_seconds,
-            assertions: read_sleep_assertions(),
+            assertions,
             rules: self.rules,
             auto_rule_reason: self.auto_rule_reason.clone(),
         }
@@ -457,5 +498,66 @@ Kernel Assertions: 0x104=USB,MAGICWAKE
             KeepAwakeManager::caffeinate_args(4242, Some(1800)),
             vec!["-di", "-w", "4242", "-t", "1800"]
         );
+    }
+
+    #[test]
+    fn status_without_assertions_preserves_supplied_assertions_and_state() {
+        let mut mgr = KeepAwakeManager::with_rules(KeepAwakeRules {
+            while_on_ac: true,
+            ..Default::default()
+        });
+        let child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        mgr.child = Some(child);
+        mgr.duration_seconds = Some(600);
+        mgr.expires_at = Some(Instant::now() + Duration::from_secs(600));
+
+        let supplied = vec![SleepAssertion {
+            pid: 563,
+            process_name: "powerd".into(),
+            assertion_type: "PreventUserIdleSystemSleep".into(),
+            reason: "Test assertion".into(),
+        }];
+        let status = mgr.status_without_assertions(supplied.clone());
+        assert!(status.keep_awake_active);
+        assert_eq!(status.duration_seconds, Some(600));
+        assert!(status.remaining_seconds.is_some());
+        assert_eq!(status.assertions, supplied);
+        assert!(status.rules.while_on_ac);
+
+        mgr.stop();
+    }
+
+    #[test]
+    fn sleep_assertions_from_native_filters_and_deduplicates() {
+        let raw = vec![
+            crate::macos_bridge::NativeSleepAssertion {
+                pid: 563,
+                created_for_pid: None,
+                is_audio_in: false,
+                process_name: "powerd".into(),
+                assertion_type: "PreventUserIdleSystemSleep".into(),
+                reason: "Powerd Hold".into(),
+            },
+            crate::macos_bridge::NativeSleepAssertion {
+                pid: 563,
+                created_for_pid: None,
+                is_audio_in: false,
+                process_name: "powerd".into(),
+                assertion_type: "UserIsActive".into(),
+                reason: "ignored".into(),
+            },
+            crate::macos_bridge::NativeSleepAssertion {
+                pid: 563,
+                created_for_pid: None,
+                is_audio_in: false,
+                process_name: "powerd".into(),
+                assertion_type: "PreventUserIdleSystemSleep".into(),
+                reason: "Powerd Hold".into(),
+            },
+        ];
+        let parsed = sleep_assertions_from_native(&raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, 563);
+        assert_eq!(parsed[0].reason, "Powerd Hold");
     }
 }

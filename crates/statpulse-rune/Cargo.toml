@@ -11,7 +11,6 @@ tooling = ["rune/tooling"]
 statpulse-core = { path = "../statpulse-core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "png", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d", default-features = false }
-rune-mac = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }

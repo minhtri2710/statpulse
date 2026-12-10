@@ -265,7 +265,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             false,
             None,
             palette,
-            |s| s.active_tab = crate::navigation::AppTab::Settings,
+            |s| s.set_tab(crate::navigation::AppTab::Settings),
         ))
         .child(
             row()

@@ -101,6 +101,16 @@ pub struct NativeQuickSwitchState {
     pub show_desktop_icons: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeSleepAssertion {
+    pub pid: u32,
+    pub created_for_pid: Option<u32>,
+    pub is_audio_in: bool,
+    pub process_name: String,
+    pub assertion_type: String,
+    pub reason: String,
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::{AppleSiliconMetrics, NativeAudioDevice, NativeWifiReading};
@@ -235,6 +245,23 @@ mod native {
         valid: u8,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeSleepAssertionC {
+        pid: u32,
+        created_for_pid: u32,
+        is_audio_in: u8,
+        process_name: [c_char; 128],
+        assertion_type: [c_char; 64],
+        reason: [c_char; 256],
+    }
+
+    impl Default for NativeSleepAssertionC {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
     extern "C" {
         fn sp_sample_apple_silicon_metrics(out: *mut AppleSiliconMetricsC) -> c_int;
         fn sp_read_thermal_pressure_level() -> c_int;
@@ -281,6 +308,11 @@ mod native {
         ) -> c_int;
         fn sp_list_tunnel_process_args_native(out: *mut c_char, max_bytes: c_int) -> c_int;
         fn sp_read_quick_switch_state_native(out: *mut NativeQuickSwitchC) -> c_int;
+        fn sp_list_sleep_assertions_native(
+            out: *mut NativeSleepAssertionC,
+            max_count: c_int,
+        ) -> c_int;
+        fn sp_is_display_asleep_or_locked() -> c_int;
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -633,6 +665,39 @@ mod native {
             None
         }
     }
+
+    pub fn list_sleep_assertions_native() -> Option<Vec<super::NativeSleepAssertion>> {
+        let mut raw = vec![NativeSleepAssertionC::default(); 256];
+        let count =
+            unsafe { sp_list_sleep_assertions_native(raw.as_mut_ptr(), raw.len() as c_int) };
+        if count < 0 {
+            return None;
+        }
+        let n = (count as usize).min(raw.len());
+        Some(
+            raw.into_iter()
+                .take(n)
+                .map(|r| super::NativeSleepAssertion {
+                    pid: r.pid,
+                    created_for_pid: (r.created_for_pid > 0).then_some(r.created_for_pid),
+                    is_audio_in: r.is_audio_in != 0,
+                    process_name: unsafe { CStr::from_ptr(r.process_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                    assertion_type: unsafe { CStr::from_ptr(r.assertion_type.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                    reason: unsafe { CStr::from_ptr(r.reason.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                })
+                .collect(),
+        )
+    }
+
+    pub fn is_display_asleep_or_locked() -> bool {
+        unsafe { sp_is_display_asleep_or_locked() != 0 }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -738,15 +803,24 @@ mod native {
     pub fn read_quick_switch_state_native() -> Option<super::NativeQuickSwitchState> {
         None
     }
+
+    pub fn list_sleep_assertions_native() -> Option<Vec<super::NativeSleepAssertion>> {
+        None
+    }
+
+    pub fn is_display_asleep_or_locked() -> bool {
+        false
+    }
 }
 
 pub use native::{
     audio_mixer_supported, cleanup_audio_taps, get_input_mute_native, get_native_audio_volume,
-    is_any_camera_active_native, is_any_mic_active_native, list_audio_devices,
-    list_audio_processes, list_bluetooth_devices_native, list_tunnel_process_args_native,
-    list_uid_processes_native, post_user_notification, read_native_apfs_space,
-    read_native_thermal_pressure, read_native_wifi, read_now_playing_mediaremote, read_proc_rusage,
-    read_quick_switch_state_native, rebind_audio_taps_to_default_output, register_global_hotkey,
-    register_mic_mute_hotkey, sample_apple_silicon_metrics, set_app_audio_volume,
-    set_default_audio_device, set_input_mute_native, set_native_audio_volume,
+    is_any_camera_active_native, is_any_mic_active_native, is_display_asleep_or_locked,
+    list_audio_devices, list_audio_processes, list_bluetooth_devices_native,
+    list_sleep_assertions_native, list_tunnel_process_args_native, list_uid_processes_native,
+    post_user_notification, read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
+    read_now_playing_mediaremote, read_proc_rusage, read_quick_switch_state_native,
+    rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
+    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
+    set_input_mute_native, set_native_audio_volume,
 };

@@ -259,14 +259,70 @@ fn sample_memory(vm_stat_raw: &str, swap_raw: &str) -> MemoryMetrics {
     memory
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtrasSections {
+    pub storage_deep: bool,
+    pub system_host: bool,
+    pub containers: bool,
+    pub agents_deep: bool,
+    pub network_deep: bool,
+    pub ai_tokens: bool,
+}
+
+impl ExtrasSections {
+    pub const fn core_only() -> Self {
+        Self {
+            storage_deep: false,
+            system_host: false,
+            containers: false,
+            agents_deep: false,
+            network_deep: false,
+            ai_tokens: false,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            storage_deep: true,
+            system_host: true,
+            containers: true,
+            agents_deep: true,
+            network_deep: true,
+            ai_tokens: true,
+        }
+    }
+
+    pub const fn covers(self, req: Self) -> bool {
+        (!req.storage_deep || self.storage_deep)
+            && (!req.system_host || self.system_host)
+            && (!req.containers || self.containers)
+            && (!req.agents_deep || self.agents_deep)
+            && (!req.network_deep || self.network_deep)
+            && (!req.ai_tokens || self.ai_tokens)
+    }
+}
+
 // One coalescing cache for both collectors: a single mutex serializes the
 // lookup, the collection, and the publish, so concurrent callers can never
-// run two cold collectors at once. A Pill entry never satisfies a Full
-// request; a Full entry satisfies either.
-#[derive(Clone, Copy, PartialEq)]
+// run two cold collectors at once. A Pill entry never satisfies a Scoped or
+// Full request; a Full entry satisfies all requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExtrasScope {
     Pill,
+    Scoped(ExtrasSections),
     Full,
+}
+
+impl ExtrasScope {
+    const fn satisfies(self, req: Self) -> bool {
+        match (self, req) {
+            (Self::Full, _) => true,
+            (Self::Pill, Self::Pill) => true,
+            (Self::Scoped(_), Self::Pill) => true,
+            (Self::Scoped(a), Self::Scoped(b)) => a.covers(b),
+            _ => false,
+        }
+    }
 }
 
 pub(super) struct ExtrasCache {
@@ -294,8 +350,7 @@ impl ExtrasCache {
     fn fresh(&self, scope: ExtrasScope) -> Option<SystemExtrasSnapshot> {
         let guard = self.entry.read().unwrap_or_else(|e| e.into_inner());
         let (ts, saved_scope, cached) = guard.as_ref()?;
-        (ts.elapsed() < Self::TTL && (*saved_scope == ExtrasScope::Full || *saved_scope == scope))
-            .then(|| cached.clone())
+        (ts.elapsed() < Self::TTL && saved_scope.satisfies(scope)).then(|| cached.clone())
     }
 
     // Callers queue behind an in-flight collection and reuse its result.
@@ -689,7 +744,18 @@ fn collect_pill_extras_uncached(
 }
 
 pub fn collect_system_extras() -> SystemExtrasSnapshot {
-    EXTRAS_CACHE.get(ExtrasScope::Full, |_| collect_system_extras_uncached())
+    collect_system_extras_scoped(ExtrasSections::all())
+}
+
+pub fn collect_system_extras_scoped(sections: ExtrasSections) -> SystemExtrasSnapshot {
+    let scope = if sections == ExtrasSections::all() {
+        ExtrasScope::Full
+    } else {
+        ExtrasScope::Scoped(sections)
+    };
+    EXTRAS_CACHE.get(scope, |prior| {
+        collect_system_extras_uncached(prior, sections)
+    })
 }
 
 /// Just the fields the Prometheus / CSV exporters read. A fresh full snapshot
@@ -764,7 +830,129 @@ pub fn collect_ai_usage_snapshot() -> (
     })
 }
 
-fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
+fn collect_storage_section(
+    enabled: bool,
+    deep: bool,
+    prior: Option<&SystemExtrasSnapshot>,
+) -> (
+    Vec<RebuildableCacheItem>,
+    SsdHealthMetrics,
+    u32,
+    HomebrewOutdatedInfo,
+) {
+    if !enabled {
+        return (
+            Vec::new(),
+            SsdHealthMetrics::default(),
+            0,
+            HomebrewOutdatedInfo::default(),
+        );
+    }
+    if deep {
+        return (
+            storage::scan_rebuildable_caches(),
+            storage::collect_ssd_health(),
+            count_apfs_snapshots(),
+            storage::collect_homebrew_outdated(),
+        );
+    }
+    if let Some(p) = prior {
+        (
+            p.caches.clone(),
+            p.ssd_health.clone(),
+            p.disk.apfs_snapshots_count,
+            p.homebrew_outdated.clone(),
+        )
+    } else {
+        (
+            Vec::new(),
+            SsdHealthMetrics::default(),
+            0,
+            HomebrewOutdatedInfo::default(),
+        )
+    }
+}
+
+fn collect_network_section(
+    enabled: bool,
+    deep: bool,
+    memsize_bytes: u64,
+    prior: Option<&SystemExtrasSnapshot>,
+) -> NetworkSnapshot {
+    if !enabled {
+        return NetworkSnapshot::default();
+    }
+    if deep {
+        return network::collect_network_snapshot();
+    }
+    let mut net = prior
+        .map(|p| p.network.clone())
+        .unwrap_or_else(|| default_extras_snapshot(memsize_bytes).network);
+    if !network::sample_network_traffic_native(&mut net) {
+        let raw = cmd_stdout("/usr/sbin/netstat", &["-ibn"]).unwrap_or_default();
+        network::sample_network_traffic(&raw, &mut net);
+    }
+    network::copy_cached_diagnostics(&mut net);
+    net
+}
+
+fn collect_runtimes_section(
+    features: &EnabledFeatures,
+    agents_deep: bool,
+    containers_section: bool,
+    prior: Option<&SystemExtrasSnapshot>,
+) -> (Vec<OllamaModelItem>, Vec<ContainerItem>) {
+    let models = if !features.agents {
+        Vec::new()
+    } else if agents_deep {
+        developer_tools::collect_ollama_models()
+    } else {
+        prior.map(|p| p.ollama_models.clone()).unwrap_or_default()
+    };
+    let containers = if !(features.agents || features.ports) {
+        Vec::new()
+    } else if containers_section {
+        developer_tools::collect_containers()
+    } else {
+        prior.map(|p| p.containers.clone()).unwrap_or_default()
+    };
+    (models, containers)
+}
+
+fn collect_host_section(
+    features: &EnabledFeatures,
+    system_host: bool,
+    ai_tokens: bool,
+    prior: Option<&SystemExtrasSnapshot>,
+) -> (Vec<LaunchAgentItem>, QuickSwitchState, AiTokenUsageSummary) {
+    let (launch_agents, quick_switches) = if !features.system {
+        (Vec::new(), QuickSwitchState::default())
+    } else if system_host {
+        (
+            developer_tools::collect_launch_agents(),
+            developer_tools::read_quick_switch_state(),
+        )
+    } else if let Some(p) = prior {
+        (p.launch_agents.clone(), p.quick_switches.clone())
+    } else {
+        (Vec::new(), QuickSwitchState::default())
+    };
+
+    let tokens = if !features.agents {
+        AiTokenUsageSummary::default()
+    } else if ai_tokens {
+        developer_tools::collect_ai_token_usage()
+    } else {
+        prior.map(|p| p.ai_token_usage.clone()).unwrap_or_default()
+    };
+
+    (launch_agents, quick_switches, tokens)
+}
+
+fn collect_system_extras_uncached(
+    prior: Option<&SystemExtrasSnapshot>,
+    sections: ExtrasSections,
+) -> SystemExtrasSnapshot {
     let memsize_bytes = physical_memory_bytes();
     let features = current_enabled_features();
     let need_ports = features.ports || features.agents || features.apps;
@@ -812,23 +1000,8 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         (launch_agents, quick_switches, ai_token_usage),
     ) = if is_swr_blocking_mode() {
         std::thread::scope(|s| {
-            let storage_h = s.spawn(|| {
-                if features.system {
-                    (
-                        storage::scan_rebuildable_caches(),
-                        storage::collect_ssd_health(),
-                        count_apfs_snapshots(),
-                        storage::collect_homebrew_outdated(),
-                    )
-                } else {
-                    (
-                        Vec::new(),
-                        SsdHealthMetrics::default(),
-                        0,
-                        HomebrewOutdatedInfo::default(),
-                    )
-                }
-            });
+            let storage_h =
+                s.spawn(|| collect_storage_section(features.system, sections.storage_deep, prior));
             let procs_h = s.spawn(|| {
                 (
                     if features.agents {
@@ -852,40 +1025,23 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
                 )
             });
             let network_h = s.spawn(|| {
-                if features.network {
-                    network::collect_network_snapshot()
-                } else {
-                    NetworkSnapshot::default()
-                }
+                collect_network_section(
+                    features.network,
+                    sections.network_deep,
+                    memsize_bytes,
+                    prior,
+                )
             });
             let runtimes_h = s.spawn(|| {
-                if features.agents {
-                    (
-                        developer_tools::collect_ollama_models(),
-                        developer_tools::collect_containers(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                }
+                collect_runtimes_section(
+                    &features,
+                    sections.agents_deep,
+                    sections.containers,
+                    prior,
+                )
             });
             let host_h = s.spawn(|| {
-                (
-                    if features.system {
-                        developer_tools::collect_launch_agents()
-                    } else {
-                        Vec::new()
-                    },
-                    if features.system {
-                        developer_tools::read_quick_switch_state()
-                    } else {
-                        QuickSwitchState::default()
-                    },
-                    if features.agents {
-                        developer_tools::collect_ai_token_usage()
-                    } else {
-                        AiTokenUsageSummary::default()
-                    },
-                )
+                collect_host_section(&features, sections.system_host, sections.ai_tokens, prior)
             });
             let power = devices::collect_silicon_power_and_pressure();
             (
@@ -898,21 +1054,7 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
             )
         })
     } else {
-        let storage_res = if features.system {
-            (
-                storage::scan_rebuildable_caches(),
-                storage::collect_ssd_health(),
-                count_apfs_snapshots(),
-                storage::collect_homebrew_outdated(),
-            )
-        } else {
-            (
-                Vec::new(),
-                SsdHealthMetrics::default(),
-                0,
-                HomebrewOutdatedInfo::default(),
-            )
-        };
+        let storage_res = collect_storage_section(features.system, sections.storage_deep, prior);
         let procs_res = (
             if features.agents {
                 developer_tools::detect_ai_agents_from_rows(&ps_rows, &listening_ports)
@@ -930,37 +1072,17 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
                 AudioSnapshot::default()
             },
         );
-        let network_res = if features.network {
-            network::collect_network_snapshot()
-        } else {
-            NetworkSnapshot::default()
-        };
-        let power_res = devices::collect_silicon_power_and_pressure();
-        let runtimes_res = if features.agents {
-            (
-                developer_tools::collect_ollama_models(),
-                developer_tools::collect_containers(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let host_res = (
-            if features.system {
-                developer_tools::collect_launch_agents()
-            } else {
-                Vec::new()
-            },
-            if features.system {
-                developer_tools::read_quick_switch_state()
-            } else {
-                QuickSwitchState::default()
-            },
-            if features.agents {
-                developer_tools::collect_ai_token_usage()
-            } else {
-                AiTokenUsageSummary::default()
-            },
+        let network_res = collect_network_section(
+            features.network,
+            sections.network_deep,
+            memsize_bytes,
+            prior,
         );
+        let power_res = devices::collect_silicon_power_and_pressure();
+        let runtimes_res =
+            collect_runtimes_section(&features, sections.agents_deep, sections.containers, prior);
+        let host_res =
+            collect_host_section(&features, sections.system_host, sections.ai_tokens, prior);
         (
             storage_res,
             procs_res,
@@ -971,8 +1093,10 @@ fn collect_system_extras_uncached() -> SystemExtrasSnapshot {
         )
     };
     disk.apfs_snapshots_count = apfs_snapshots_count;
-    let worktrees = if features.agents {
+    let worktrees = if features.agents && sections.agents_deep {
         developer_tools::collect_git_worktrees(&agents)
+    } else if features.agents {
+        prior.map(|p| p.worktrees.clone()).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -1417,5 +1541,28 @@ Pages occupied by compressor:                 131072.
             "UID ps native: lines={} ({native_ms:.2}ms), parse_ps_rows={parse_ms:.2}ms",
             rows.len()
         );
+    }
+
+    #[test]
+    fn extras_scope_satisfies_respects_section_coverage() {
+        let home = ExtrasSections::core_only();
+        let sys = ExtrasSections {
+            storage_deep: true,
+            system_host: true,
+            containers: true,
+            ..ExtrasSections::core_only()
+        };
+        let net = ExtrasSections {
+            network_deep: true,
+            ..ExtrasSections::core_only()
+        };
+
+        assert!(ExtrasScope::Scoped(home).satisfies(ExtrasScope::Pill));
+        assert!(ExtrasScope::Scoped(home).satisfies(ExtrasScope::Scoped(home)));
+        assert!(!ExtrasScope::Scoped(home).satisfies(ExtrasScope::Scoped(sys)));
+        assert!(!ExtrasScope::Scoped(sys).satisfies(ExtrasScope::Scoped(net)));
+        assert!(ExtrasScope::Full.satisfies(ExtrasScope::Scoped(sys)));
+        assert!(ExtrasScope::Full.satisfies(ExtrasScope::Scoped(net)));
+        assert!(!ExtrasScope::Pill.satisfies(ExtrasScope::Scoped(home)));
     }
 }

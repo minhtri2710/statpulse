@@ -288,7 +288,7 @@ fn on_key(s: &mut AppState, key: &Key) -> bool {
 
 fn run_action(s: &mut AppState, action: PaletteAction) {
     match action {
-        PaletteAction::Tab(tab) => s.active_tab = tab,
+        PaletteAction::Tab(tab) => s.set_tab(tab),
         PaletteAction::Thermal(mode) => s.select_thermal_mode(mode),
         PaletteAction::DustBlast => s.start_dust_blast(),
         PaletteAction::Awake1h => s.set_keep_awake(true, Some(3600)),
@@ -303,7 +303,7 @@ fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::Refresh => s.trigger_refresh(),
         PaletteAction::CheckUpdate => s.check_for_update(),
         PaletteAction::ToggleHealthReport => {
-            s.active_tab = AppTab::Home;
+            s.set_tab(AppTab::Home);
             s.show_health_report = true;
         }
         PaletteAction::ExportCsv => s.export_history_csv(),

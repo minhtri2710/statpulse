@@ -58,11 +58,43 @@ pub struct ListeningPort {
     pub bind_address: String,
     pub is_exposed: bool,
     #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
     pub project_path: Option<String>,
     #[serde(default)]
     pub launcher: Option<String>,
     #[serde(default)]
     pub container_name: Option<String>,
+}
+
+/// Returns `true` when `process_name` matches a built-in macOS daemon or system
+/// helper (including 16-byte `lsof`/`proc_name` prefixes such as `ControlCe`).
+pub fn is_known_macos_system_daemon(process_name: &str) -> bool {
+    matches!(
+        process_name,
+        "ControlCenter"
+            | "ControlCe"
+            | "rapportd"
+            | "sharingd"
+            | "AirPlayXPCHelper"
+            | "AirPlayXP"
+            | "mDNSResponder"
+            | "mDNSRespo"
+            | "cupsd"
+            | "remoted"
+            | "screensharingd"
+            | "screensha"
+            | "ARDAgent"
+            | "identityservicesd"
+            | "identitys"
+            | "imagent"
+            | "apsd"
+            | "netbiosd"
+            | "smbd"
+            | "WiFiAgent"
+            | "UserEventAgent"
+            | "UserEvent"
+    )
 }
 
 fn read_cached_ports(cache: &PortsCache) -> Option<Vec<ListeningPort>> {
@@ -222,7 +254,7 @@ mod native_ports {
             if nfds == 0 {
                 continue;
             }
-            let mut proc_name: Option<String> = None;
+            let mut proc_info: Option<(String, bool)> = None;
 
             for fd in &fd_buf[..nfds] {
                 if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
@@ -256,9 +288,12 @@ mod native_ports {
                 ) else {
                     continue;
                 };
-                let name = proc_name.get_or_insert_with(|| {
-                    crate::proc_info::pid_short_name(pid as u32)
-                        .unwrap_or_else(|| format!("pid-{pid}"))
+                let (name, is_system) = proc_info.get_or_insert_with(|| {
+                    let (resolved, is_sys_path) =
+                        crate::proc_info::pid_short_name_and_system(pid as u32);
+                    let name = resolved.unwrap_or_else(|| format!("pid-{pid}"));
+                    let is_sys = is_sys_path || super::is_known_macos_system_daemon(&name);
+                    (name, is_sys)
                 });
                 insert_listening_port(
                     &mut ports,
@@ -267,6 +302,7 @@ mod native_ports {
                     name.clone(),
                     bind_address,
                     is_exposed,
+                    *is_system,
                 );
             }
         }
@@ -701,6 +737,7 @@ fn insert_listening_port(
     process_name: String,
     bind_address: String,
     is_exposed: bool,
+    is_system: bool,
 ) {
     let key = (port, pid);
     match ports.get_mut(&key) {
@@ -709,6 +746,7 @@ fn insert_listening_port(
                 existing.is_exposed = true;
                 existing.bind_address = bind_address;
             }
+            existing.is_system |= is_system;
         }
         None => {
             ports.insert(
@@ -719,6 +757,7 @@ fn insert_listening_port(
                     process_name,
                     bind_address,
                     is_exposed,
+                    is_system,
                     project_path: None,
                     launcher: None,
                     container_name: None,
@@ -763,6 +802,7 @@ pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
         };
 
         let is_exposed = bind_address == "*" || bind_address == "0.0.0.0" || bind_address == "[::]";
+        let is_system = is_known_macos_system_daemon(&raw_cmd);
         insert_listening_port(
             &mut ports,
             port,
@@ -770,6 +810,7 @@ pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
             raw_cmd,
             bind_address.to_string(),
             is_exposed,
+            is_system,
         );
     }
 
@@ -794,16 +835,41 @@ Google\\x20Chrome 500 beowulf 12u IPv4 0x555  0t0  TCP 127.0.0.1:59000 (LISTEN)
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].port, 3000);
         assert!(!parsed[0].is_exposed);
+        assert!(!parsed[0].is_system);
         assert_eq!(parsed[0].bind_address, "127.0.0.1");
 
         assert_eq!(parsed[1].port, 5173);
         assert!(parsed[1].is_exposed);
+        assert!(!parsed[1].is_system);
 
         assert_eq!(parsed[2].port, 7000);
         assert!(parsed[2].is_exposed);
+        assert!(parsed[2].is_system);
 
         assert_eq!(parsed[3].port, 59000);
         assert_eq!(parsed[3].process_name, "Google Chrome");
+        assert!(!parsed[3].is_system);
+    }
+
+    #[test]
+    fn classifies_macos_system_daemons_without_touching_user_runtimes() {
+        assert!(crate::proc_info::is_macos_system_executable(
+            "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
+        ));
+        assert!(crate::proc_info::is_macos_system_executable(
+            "/usr/libexec/rapportd"
+        ));
+        assert!(!crate::proc_info::is_macos_system_executable(
+            "/usr/bin/python3"
+        ));
+        assert!(!crate::proc_info::is_macos_system_executable(
+            "/opt/homebrew/bin/node"
+        ));
+        assert!(is_known_macos_system_daemon("ControlCenter"));
+        assert!(is_known_macos_system_daemon("ControlCe"));
+        assert!(is_known_macos_system_daemon("rapportd"));
+        assert!(!is_known_macos_system_daemon("node"));
+        assert!(!is_known_macos_system_daemon("python3"));
     }
 
     #[test]

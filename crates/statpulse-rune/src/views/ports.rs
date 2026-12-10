@@ -30,11 +30,15 @@ pub fn filter_ports(
     ports: &[ListeningPort],
     query: &str,
     filter: PortsFilter,
+    hide_system: bool,
 ) -> Vec<ListeningPort> {
     let q = query.trim().to_ascii_lowercase();
     ports
         .iter()
         .filter(|p| {
+            if hide_system && p.is_system {
+                return false;
+            }
             let matches_filter = match filter {
                 PortsFilter::All => true,
                 PortsFilter::Dev => p.project_path.is_some() || p.launcher.is_some(),
@@ -63,8 +67,22 @@ pub fn filter_ports(
 }
 
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
-    let filtered = filter_ports(&data.ports, &s.ports_search.text, s.ports_filter);
-    let exposed_count = data.ports.iter().filter(|p| p.is_exposed).count();
+    let filtered = filter_ports(
+        &data.ports,
+        &s.ports_search.text,
+        s.ports_filter,
+        s.hide_system_ports,
+    );
+    let exposed_user_count = data
+        .ports
+        .iter()
+        .filter(|p| p.is_exposed && !p.is_system)
+        .count();
+    let exposed_system_count = data
+        .ports
+        .iter()
+        .filter(|p| p.is_exposed && p.is_system)
+        .count();
 
     let controls_card = card("ports-controls-card", palette)
         .child(section_head(
@@ -116,6 +134,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .child(
                     row()
                         .key("ports-filter-chips")
+                        .flex_wrap()
                         .gap(4.0)
                         .child(action_chip(
                             "ports-flt-all",
@@ -148,19 +167,43 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             None,
                             palette,
                             |s| s.ports_filter = PortsFilter::Containers,
+                        ))
+                        .child(action_chip(
+                            "ports-flt-hide-sys",
+                            "Hide System",
+                            s.hide_system_ports,
+                            None,
+                            palette,
+                            |s| s.hide_system_ports = !s.hide_system_ports,
                         )),
                 )
-                .child(
-                    el().key("ports-exposed-badge").child(
-                        Badge::new(format!("{exposed_count} exposed"))
-                            .variant(if exposed_count > 0 {
-                                BadgeVariant::Warning
-                            } else {
-                                BadgeVariant::Neutral
-                            })
-                            .build(kit),
-                    ),
-                ),
+                .child({
+                    let mut summary = row()
+                        .key("ports-exposed-summary")
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            el().key("ports-exposed-badge").child(
+                                Badge::new(format!("{exposed_user_count} exposed"))
+                                    .variant(if exposed_user_count > 0 {
+                                        BadgeVariant::Warning
+                                    } else {
+                                        BadgeVariant::Neutral
+                                    })
+                                    .build(kit),
+                            ),
+                        );
+                    if exposed_system_count > 0 {
+                        summary = summary.child(
+                            el().key("ports-system-badge").child(
+                                Badge::new(format!("{exposed_system_count} system"))
+                                    .variant(BadgeVariant::Neutral)
+                                    .build(kit),
+                            ),
+                        );
+                    }
+                    summary
+                }),
         );
 
     let mut list_card = card("ports-list-card", palette);
@@ -198,11 +241,24 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         .color(palette.text),
                 );
 
+            if p.is_system {
+                badges = badges.child(
+                    el().key(format!("port-sys-{}", p.port)).child(
+                        Badge::new("System")
+                            .variant(BadgeVariant::Neutral)
+                            .build(kit),
+                    ),
+                );
+            }
             if p.is_exposed {
                 badges = badges.child(
                     el().key(format!("port-exp-{}", p.port)).child(
                         Badge::new(&p.bind_address)
-                            .variant(BadgeVariant::Warning)
+                            .variant(if p.is_system {
+                                BadgeVariant::Neutral
+                            } else {
+                                BadgeVariant::Warning
+                            })
                             .build(kit),
                     ),
                 );
@@ -312,6 +368,7 @@ mod tests {
         port: u16,
         proc_name: &str,
         exposed: bool,
+        is_system: bool,
         project: Option<&str>,
         container: Option<&str>,
     ) -> ListeningPort {
@@ -321,6 +378,7 @@ mod tests {
             process_name: proc_name.into(),
             bind_address: if exposed { "0.0.0.0" } else { "127.0.0.1" }.into(),
             is_exposed: exposed,
+            is_system,
             project_path: project.map(str::to_string),
             launcher: project.map(|_| "vite".into()),
             container_name: container.map(str::to_string),
@@ -330,16 +388,34 @@ mod tests {
     #[test]
     fn filter_ports_by_category_and_query() {
         let ports = vec![
-            sample_port(3000, "node", true, Some("/Users/dev/web"), None),
-            sample_port(5432, "postgres", false, None, Some("pg-local")),
-            sample_port(8080, "cargo", false, Some("/Users/dev/api"), None),
+            sample_port(3000, "node", true, false, Some("/Users/dev/web"), None),
+            sample_port(5432, "postgres", false, false, None, Some("pg-local")),
+            sample_port(8080, "cargo", false, false, Some("/Users/dev/api"), None),
+            sample_port(7000, "ControlCenter", true, true, None, None),
         ];
 
-        assert_eq!(filter_ports(&ports, "", PortsFilter::All).len(), 3);
-        assert_eq!(filter_ports(&ports, "", PortsFilter::Dev).len(), 2);
-        assert_eq!(filter_ports(&ports, "", PortsFilter::Exposed).len(), 1);
-        assert_eq!(filter_ports(&ports, "", PortsFilter::Containers).len(), 1);
-        assert_eq!(filter_ports(&ports, "5432", PortsFilter::All).len(), 1);
-        assert_eq!(filter_ports(&ports, "web", PortsFilter::Dev).len(), 1);
+        assert_eq!(filter_ports(&ports, "", PortsFilter::All, false).len(), 4);
+        assert_eq!(filter_ports(&ports, "", PortsFilter::All, true).len(), 3);
+        assert_eq!(filter_ports(&ports, "", PortsFilter::Dev, false).len(), 2);
+        assert_eq!(
+            filter_ports(&ports, "", PortsFilter::Exposed, false).len(),
+            2
+        );
+        assert_eq!(
+            filter_ports(&ports, "", PortsFilter::Exposed, true).len(),
+            1
+        );
+        assert_eq!(
+            filter_ports(&ports, "", PortsFilter::Containers, false).len(),
+            1
+        );
+        assert_eq!(
+            filter_ports(&ports, "5432", PortsFilter::All, false).len(),
+            1
+        );
+        assert_eq!(
+            filter_ports(&ports, "web", PortsFilter::Dev, false).len(),
+            1
+        );
     }
 }

@@ -139,6 +139,23 @@ fn detect_camera_in_use(ps_raw: &str, camera_ioreg_raw: &str) -> bool {
     false
 }
 
+fn detect_mic_user_from_native(
+    assertions: &[crate::macos_bridge::NativeSleepAssertion],
+    resolve_pid: impl Fn(u32) -> Option<String>,
+) -> Option<String> {
+    for assertion in assertions {
+        if assertion.is_audio_in {
+            if let Some(owner_pid) = assertion.created_for_pid {
+                if let Some(name) = resolve_pid(owner_pid) {
+                    return Some(canonical_process_name(&name));
+                }
+                return Some(format!("PID {owner_pid}"));
+            }
+        }
+    }
+    None
+}
+
 fn collect_av_privacy() -> (Option<String>, bool) {
     AV_PRIVACY_CACHE.get_or_refresh(Duration::from_secs(10), || {
         let mic_native = crate::macos_bridge::is_any_mic_active_native();
@@ -149,36 +166,64 @@ fn collect_av_privacy() -> (Option<String>, bool) {
             }
         }
 
-        let need_pmset = mic_native != Some(false);
+        let need_mic = mic_native != Some(false);
+        let native_assertions = if need_mic {
+            crate::macos_bridge::list_sleep_assertions_native()
+        } else {
+            None
+        };
+        let need_pmset = need_mic && native_assertions.is_none();
         let need_ioreg = cam_native.is_none();
-        let (pmset_raw, camera_raw) = std::thread::scope(|s| {
-            let pmset = need_pmset.then(|| {
-                s.spawn(|| cmd_stdout("/usr/bin/pmset", &["-g", "assertions"]).unwrap_or_default())
-            });
-            let camera = need_ioreg.then(|| {
-                s.spawn(|| {
-                    let h13 = cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
-                        .unwrap_or_default();
-                    if !h13.is_empty() {
-                        h13
-                    } else {
-                        cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH16CamIn", "-w0"])
-                            .unwrap_or_default()
-                    }
-                })
-            });
-            (
-                pmset.and_then(|h| h.join().ok()).unwrap_or_default(),
-                camera.and_then(|h| h.join().ok()).unwrap_or_default(),
-            )
-        });
-        let ps = if need_pmset || need_ioreg {
-            crate::proc_info::shared_ps_snapshot().unwrap_or_default()
+        let (pmset_raw, camera_raw) = if need_pmset || need_ioreg {
+            std::thread::scope(|s| {
+                let pmset = need_pmset.then(|| {
+                    s.spawn(|| {
+                        cmd_stdout("/usr/bin/pmset", &["-g", "assertions"]).unwrap_or_default()
+                    })
+                });
+                let camera = need_ioreg.then(|| {
+                    s.spawn(|| {
+                        let h13 =
+                            cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH13CamIn", "-w0"])
+                                .unwrap_or_default();
+                        if !h13.is_empty() {
+                            h13
+                        } else {
+                            cmd_stdout("/usr/sbin/ioreg", &["-r", "-c", "AppleH16CamIn", "-w0"])
+                                .unwrap_or_default()
+                        }
+                    })
+                });
+                (
+                    pmset.and_then(|h| h.join().ok()).unwrap_or_default(),
+                    camera.and_then(|h| h.join().ok()).unwrap_or_default(),
+                )
+            })
+        } else {
+            (String::new(), String::new())
+        };
+        let ps = if need_ioreg || (need_pmset && pmset_raw.contains("Created for PID:")) {
+            crate::proc_info::fresh_shared_ps_snapshot()
+                .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
+                .or_else(crate::proc_info::shared_ps_snapshot)
+                .unwrap_or_default()
         } else {
             Default::default()
         };
-        let mic = if mic_native == Some(false) {
+        let mic = if !need_mic {
             None
+        } else if let Some(ref native) = native_assertions {
+            detect_mic_user_from_native(native, |pid| {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::proc_info::pid_short_name(pid)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = pid;
+                    None
+                }
+            })
         } else {
             detect_mic_user(&ps, &pmset_raw)
         };
@@ -594,5 +639,25 @@ mod tests {
         assert_eq!(item.app, "Spotify");
         assert_eq!(item.title, "Midnight City");
         assert_eq!(item.artist, "M83");
+    }
+
+    #[test]
+    fn detects_mic_user_from_native_assertions() {
+        let assertions = vec![crate::macos_bridge::NativeSleepAssertion {
+            pid: 800,
+            created_for_pid: Some(1367),
+            is_audio_in: true,
+            process_name: "coreaudiod".into(),
+            assertion_type: "PreventUserIdleSystemSleep".into(),
+            reason: "com.apple.audio.AudioTap".into(),
+        }];
+        assert_eq!(
+            detect_mic_user_from_native(&assertions, |_| Some("Zoom".into())),
+            Some("Zoom".into())
+        );
+        assert_eq!(
+            detect_mic_user_from_native(&assertions, |_| None),
+            Some("PID 1367".into())
+        );
     }
 }

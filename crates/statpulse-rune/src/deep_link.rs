@@ -78,7 +78,7 @@ fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState)
         .enabled_features
         .is_tab_enabled(tab.id());
     let navigate = move |state: &mut AppState| {
-        state.active_tab = if enabled { tab } else { AppTab::Home };
+        state.set_tab(if enabled { tab } else { AppTab::Home });
         if enabled {
             action(state);
         }

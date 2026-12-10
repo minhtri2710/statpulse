@@ -10,6 +10,7 @@
 #import <AudioToolbox/AudioServices.h>
 #import <Carbon/Carbon.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <UserNotifications/UserNotifications.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -2000,4 +2001,147 @@ int sp_read_quick_switch_state_native(NativeQuickSwitchC *out) {
         out->valid = 1;
         return 1;
     }
+}
+
+typedef struct {
+    uint32_t pid;
+    uint32_t created_for_pid;
+    uint8_t is_audio_in;
+    char process_name[128];
+    char assertion_type[64];
+    char reason[256];
+} NativeSleepAssertionC;
+
+static void sp_copy_nsstring(char *dst, size_t cap, id val) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (![val isKindOfClass:[NSString class]]) return;
+    const char *utf8 = [(NSString *)val UTF8String];
+    if (!utf8) return;
+    strlcpy(dst, utf8, cap);
+}
+
+static int sp_value_has_audio_in(id val) {
+    if ([val isKindOfClass:[NSString class]]) {
+        NSString *s = (NSString *)val;
+        return ([s rangeOfString:@"audio-in"].location != NSNotFound
+                || [s rangeOfString:@"BuiltInMicrophoneDevice"].location != NSNotFound) ? 1 : 0;
+    }
+    if ([val isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)val) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *s = (NSString *)item;
+                if ([s rangeOfString:@"audio-in"].location != NSNotFound
+                    || [s rangeOfString:@"BuiltInMicrophoneDevice"].location != NSNotFound) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int sp_list_sleep_assertions_native(NativeSleepAssertionC *out, int max_count) {
+    if (!out || max_count <= 0) return -1;
+    CFDictionaryRef byProc = NULL;
+    if (IOPMCopyAssertionsByProcess(&byProc) != kIOReturnSuccess || !byProc) {
+        return -1;
+    }
+
+    int count = 0;
+    @autoreleasepool {
+        NSDictionary *dict = (__bridge NSDictionary *)byProc;
+        NSArray *sortedKeys = [[dict allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            uint32_t pa = [a isKindOfClass:[NSNumber class]] ? [(NSNumber *)a unsignedIntValue] : 0;
+            uint32_t pb = [b isKindOfClass:[NSNumber class]] ? [(NSNumber *)b unsignedIntValue] : 0;
+            if (pa < pb) return NSOrderedAscending;
+            if (pa > pb) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+
+        for (id pidKey in sortedKeys) {
+            if (![pidKey isKindOfClass:[NSNumber class]]) continue;
+            uint32_t pid = [(NSNumber *)pidKey unsignedIntValue];
+            id rawArr = dict[pidKey];
+            if (![rawArr isKindOfClass:[NSArray class]]) continue;
+
+            char procFallback[128] = {0};
+            proc_name((int)pid, procFallback, sizeof(procFallback));
+
+            for (id item in (NSArray *)rawArr) {
+                if (count >= max_count) break;
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *a = (NSDictionary *)item;
+
+                NativeSleepAssertionC entry;
+                memset(&entry, 0, sizeof(entry));
+                entry.pid = pid;
+
+                id assertType = a[@"AssertType"];
+                if (![assertType isKindOfClass:[NSString class]] || [(NSString *)assertType length] == 0) {
+                    assertType = a[@"AssertionTrueType"];
+                }
+                sp_copy_nsstring(entry.assertion_type, sizeof(entry.assertion_type), assertType);
+
+                id assertName = a[@"AssertName"];
+                sp_copy_nsstring(entry.reason, sizeof(entry.reason), assertName);
+                if (entry.reason[0] == '\0') {
+                    strlcpy(entry.reason, entry.assertion_type, sizeof(entry.reason));
+                }
+
+                sp_copy_nsstring(entry.process_name, sizeof(entry.process_name), a[@"Process Name"]);
+                if (entry.process_name[0] == '\0') {
+                    if (procFallback[0] != '\0') {
+                        strlcpy(entry.process_name, procFallback, sizeof(entry.process_name));
+                    } else {
+                        snprintf(entry.process_name, sizeof(entry.process_name), "pid-%u", pid);
+                    }
+                }
+
+                id behalf = a[@"AssertionOnBehalfOfPID"];
+                if (![behalf isKindOfClass:[NSNumber class]]) {
+                    behalf = a[@"CreatedForPID"];
+                }
+                if ([behalf isKindOfClass:[NSNumber class]]) {
+                    long long cpid = [(NSNumber *)behalf longLongValue];
+                    if (cpid > 0 && cpid <= UINT32_MAX) {
+                        entry.created_for_pid = (uint32_t)cpid;
+                    }
+                }
+
+                if (sp_value_has_audio_in(a[@"ResourcesUsed"])
+                    || sp_value_has_audio_in(a[@"Resources"])
+                    || sp_value_has_audio_in(a[@"AssertName"])
+                    || sp_value_has_audio_in(a[@"AssertDetails"])) {
+                    entry.is_audio_in = 1;
+                }
+
+                out[count++] = entry;
+            }
+            if (count >= max_count) break;
+        }
+    }
+
+    CFRelease(byProc);
+    return count;
+}
+
+int sp_is_display_asleep_or_locked(void) {
+    if (CGDisplayIsAsleep(CGMainDisplayID())) {
+        return 1;
+    }
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) {
+        return 0;
+    }
+    int locked = 0;
+    @autoreleasepool {
+        NSDictionary *dict = (__bridge NSDictionary *)session;
+        id val = dict[@"CGSSessionScreenIsLocked"];
+        if ([val respondsToSelector:@selector(boolValue)] && [val boolValue]) {
+            locked = 1;
+        }
+    }
+    CFRelease(session);
+    return locked;
 }

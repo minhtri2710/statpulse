@@ -78,7 +78,11 @@ pub fn build_health_diagnosis(data: &LiveData) -> Vec<String> {
             ));
         }
     }
-    let exposed_count = data.ports.iter().filter(|p| p.is_exposed).count();
+    let exposed_count = data
+        .ports
+        .iter()
+        .filter(|p| p.is_exposed && !p.is_system)
+        .count();
     if exposed_count > 0 {
         lines.push(format!(
             "Network exposure: {exposed_count} port(s) bound to 0.0.0.0 on LAN."
@@ -177,7 +181,7 @@ fn bento_tile(
         .hover(palette.surface.brightness(1.18))
         .motion(motion::SNAPPY)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.active_tab = target_tab)
+        .on_press(move |s: &mut AppState| s.set_tab(target_tab))
         .child(
             row()
                 .key(format!("{key}-top"))
@@ -549,7 +553,11 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let high_thermal = cpu
         .is_some_and(|c| c >= f64::from(data.preferences.alerts.high_cpu_celsius))
         && data.policy_settings.mode != ThermalPolicyMode::Performance;
-    let exposed_count = data.ports.iter().filter(|p| p.is_exposed).count();
+    let exposed_count = data
+        .ports
+        .iter()
+        .filter(|p| p.is_exposed && !p.is_system)
+        .count();
     let orphan_count = extras.map(|e| e.orphaned_servers.len()).unwrap_or(0);
     let attention_count = usize::from(hot_culprit.is_some())
         + usize::from(high_thermal)
@@ -690,8 +698,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         None,
                         palette,
                         |s| {
-                            s.active_tab = AppTab::Ports;
+                            s.set_tab(AppTab::Ports);
                             s.ports_filter = crate::views::ports::PortsFilter::Exposed;
+                            s.hide_system_ports = true;
                             s.ports_search = rune::TextEdit::default();
                         },
                     )),
@@ -797,7 +806,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 false,
                 Some(palette.accent),
                 palette,
-                |s| s.active_tab = AppTab::Apps,
+                |s| s.set_tab(AppTab::Apps),
             )),
     );
     let procs = data.processes();

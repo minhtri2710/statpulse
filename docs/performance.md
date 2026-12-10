@@ -254,11 +254,11 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 - **Release Binary Size**: `statpulse-rune` (`--release --bins`) `<= 24,000,000 bytes`, `fan-actuation-daemon <= 550,000 bytes` — guard: `scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`
 - **Build Time**: Release warm rebuild `<= 180 s`, Dev warm rebuild `<= 3.5 s` — guard: `scripts/perf/build-metrics.sh`
 - **Lab CPU (`statpulse-core` collectors, `scripts/perf/probe.sh`)**:
-  - `island_collapsed` median `<= 1.67%` 1-core
-  - `island_expanded_home` median `<= 11.0%` 1-core
+  - `island_collapsed` median `<= 0.8%` 1-core (`0.00s` children)
+  - `island_expanded_home` median `<= 3.5%` 1-core
 - **Field GUI (`scripts/perf/field-run.sh`)**:
-  - `collapsed`: `statpulse_cpu_pct <= 6.5%`, end footprint `<= 35.0 MB` (`--max-cpu-pct 6.5 --max-footprint-mb 35.0`)
-  - `expanded`: `statpulse_cpu_pct <= 4.5%`, end footprint `<= 55.0 MB` (`--max-cpu-pct 4.5 --max-footprint-mb 55.0`)
+  - `collapsed`: `statpulse_cpu_pct <= 1.5%`, end footprint `<= 32.0 MB` (`--max-cpu-pct 1.5 --max-footprint-mb 32.0`)
+  - `expanded`: `statpulse_cpu_pct <= 3.5%`, end footprint `<= 45.0 MB` (`--max-cpu-pct 3.5 --max-footprint-mb 45.0`)
 
 ## Round 2 Optimization Pass (`92dc355`, Dynamic Island Canvas & Pointer Polling)
 
@@ -300,6 +300,100 @@ Call-tree line counts in unstripped HEAD `StatPulse.app` during a 30 s collapsed
 | `expanded` Field CPU | `field-run.sh` (30s) | `2.69%` | `3.00%` | **`2.53%`** (guard `2.86%`) | **`-5.9%`** |
 | `statpulse-rune` / `daemon` | `build-metrics.sh` | `22,863,920 B` / `500,496 B` | `22,863,888 B` / `500,496 B` | `22,863,984 B` / `500,496 B` | Unchanged (within budget) |
 
+## Round 3 Optimization Pass (`e8638b7`, Idle Subprocess Elimination, Island Motion Scoping & Collector Gating)
+
+### Round 3 Baselines (`e8638b7`, Apple M1 Max, AC Power)
+
+- **Field GUI (`scripts/perf/field-run.sh`, isolated `HOME`, 30 s after 50 s warm-up)**:
+  - `collapsed` (`dynamic_island`, 3 × 30 s): `statpulse_cpu_pct` median **`3.73% [2.36–3.79]`** (`1.12s [0.71–1.14]`), end footprint **`27.2 MB [26.2–27.8]`**, peak **`28.4 MB [27.2–29.3]`**.
+  - `expanded` (`comfortable` Home, 3 × 30 s): `statpulse_cpu_pct` median **`2.93% [2.66–2.96]`** (`0.88s [0.80–0.89]`), end footprint **`43.4 MB [42.4–46.1]`**, peak **`45.4 MB [44.2–46.3]`**.
+- **Lab CPU (`PERF_PROBE_SECS=30 scripts/perf/probe.sh 3`, `statpulse-core` collectors only)**:
+  - `island_collapsed`: `0.312s [0.298–0.317]` (`1.040% [0.990–1.060]` 1-core; `0.104s [0.097–0.114]` self + `0.201s [0.199–0.213]` children; `tray_telemetry_snapshot_no_procs` p50 `8.62ms`).
+  - `island_expanded_home`: `0.667s [0.644–0.694]` (`2.220% [2.150–2.310]` 1-core; `0.407s [0.383–0.412]` self + `0.261s [0.260–0.282]` children).
+- **Build & Binary Size (`scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`)**:
+  - Release rebuild: `57.4s`; `statpulse-rune`: `22,863,952 bytes`; `fan-actuation-daemon`: `500,496 bytes`.
+- **Unstripped Profile Diagnosis (`sample` 15 s on `StatPulse.app` collapsed)**:
+  - `tokio-rt-worker` (`311` active samples): `166` in `KeepAwakeManager::status -> read_sleep_assertions` (`pmset -g assertions`), `88` in `tray_telemetry_snapshot`, `26` in `list_listening_ports_fast`, `16` in `collect_devices_snapshot`, `12` in `read_macos_power_mode`.
+  - `com.apple.main-thread` (`188` active samples): `160` in `WakeEvent::DisplayTick -> OverlayCore::draw` (`122` in `CAMetalLayer::nextDrawable`, `12` `RuntimeCore::frame_step`, `12` `Renderer::draw`) caused by inherited `.motion(motion::MORPH)` on the island shell.
+
+### Round 3 Attempt Log
+
+| # | Area | Idea | Baseline -> Result | Verdict | Reason |
+| --- | --- | --- | --- | --- | --- |
+| R3-1 | Awake assertions (`awake.rs`, `runtime.rs`) | Add `KeepAwakeManager::status_without_assertions` and gate `read_sleep_assertions()` to visible-window ticks (`win_visible && tick % 4 == 0`) or explicit `refresh_now` | `collapsed` CPU: `3.73% [2.36–3.79]` -> **`2.93% [2.76–3.43]`** (`-21.4%`), end `25.6 MB [24.6–28.2]`; `expanded`: `2.93%` -> `2.66% [2.66–2.69]` (`-9.2%`), `43.2 MB`; eliminates `20` `/usr/bin/pmset -g assertions` spawns/30s while collapsed | Kept | Eliminates periodic idle subprocess spawns and lowers both collapsed & expanded medians |
+| R3-2 | Collectors over R3-1 (`runtime.rs`) | Gate collapsed-only collectors (`ports`, `devices`, `power_mode`, `history.get_payload`) while main thread island motion still runs every frame | `collapsed` CPU: `2.93%` -> `3.43% [3.26–4.56]`; `expanded`: `2.76% [2.66–2.76]` | Reverted | Worse/noisy collapsed CPU while island `DisplayTick` redraws still dominated |
+| R3-3 | Wake trimming over R3-1 (`runtime.rs`, `tray.rs`) | Cache island display/visibility + skip periodic `tray.set_menu` + skip hidden `app_handle.update` | `collapsed` CPU: `2.93%` -> `3.19% [3.06–3.39]`; `expanded`: `2.66%` | Reverted | Median CPU did not beat `2.93%` |
+| R3-4a | Island motion & render (`island.rs`) | Scope morph to frame only (`.frame_motion(motion::MORPH)` instead of inherited `.motion(...)`), set `.motion(Spring::NONE)` on `island-top-strip`, round wave bar CPU heights (`cpu.round()`), and add `.frame_latency(1)` on `build_overlay_spec()` | `collapsed` CPU: `2.93% [2.76–3.43]` -> **`1.30% [1.20–1.33]`** (`0.39s [0.36–0.40]`, **`-55.6%`** vs R3-1, **`-65.1%`** vs `e8638b7`), end `27.2 MB [22.8–28.2]`; `expanded` (1×30s): `2.76%`, `47.2 MB` | Kept | Completely non-overlapping CPU drop; eliminates continuous main-thread Metal display-tick redraws on live text/bar updates |
+| R3-4b | Pill diff over R3-4a (`island.rs`, `runtime.rs`) | Add `CollapsedPillKey` + `overlay.update_if` on pill content | `collapsed` CPU: `1.30% [1.20–1.33]` -> `1.40% [1.23–1.46]`, end `28.3 MB [27.6–28.5]` | Reverted | Worse CPU and higher footprint; live watts/rx values still change almost every tick |
+| R3-4c | Collectors over R3-4a (`runtime.rs`) | Add `VisibleTickPlan` gating `list_listening_ports_fast`, `collect_devices_snapshot`, `read_macos_power_mode`, and `history.get_payload` to visible window / expanded island + refresh on `set_island_expanded(true)` | `collapsed` CPU: `1.30% [1.20–1.33]` -> **`1.20% [1.16–1.23]`** (`0.36s`), end **`25.4 MB [25.2–25.4]`** (peak `26.5 MB`); `expanded` (1×30s): `2.63%`, `37.3 MB` | Kept | Tighter/lower collapsed CPU, `-1.8 MB` footprint, and stops idle `ports`/`devices`/`power_mode`/`history` polling when collapsed |
+| R3-5a | Battery IOKit (`smc.c`) | Read `CurrentCapacity`/`MaxCapacity`/`IsCharging` from `AppleSmartBattery` before falling back to `IOPSCopyPowerSourcesInfo()` | `probe.sh`: `tray_telemetry_snapshot_no_procs` p50 `8.62ms -> 8.21ms`, but `island_collapsed cpu_total_s` `0.312s -> 0.326s [0.326–0.331]` and `island_expanded_home` `0.667s -> 0.709s [0.685–0.712]` | Reverted | Non-overlapping `cpu_total_s` regression on both probe scenarios |
+| R3-5b | AV privacy fallback (`audio.rs`) | In `collect_av_privacy()`, skip `/bin/ps` whenever `cam_native` is known and `pmset -g assertions` lacks `"Created for PID:"`, and prefer `fresh_shared_ps_snapshot` / `user_ps_snapshot_native` over spawning `/bin/ps` | `probe.sh`: `island_collapsed cpu_children_s` `0.201s [0.199–0.213]` -> **`0.069s [0.060–0.069]`** (`-65.7%`), `cpu_total_s` `0.312s -> 0.209s [0.190–0.228]` (**`0.700%`**); `island_expanded_home cpu_children_s` `0.261s -> 0.102s [0.101–0.136]`, `cpu_total_s` `0.667s -> 0.556s [0.506–0.578]` (**`1.850%`**) | Kept | Non-overlapping `>60%` child-CPU cut by eliminating background `/bin/ps` spawns inside `AV_PRIVACY_CACHE` refresh |
+
+### Round 3 Final Guard Verification (Release Bundle after Part B)
+
+- `probe.sh 3` (`30 s` per scenario):
+  - `island_collapsed`: `0.211s [0.202–0.214]` (**`0.700% [0.670–0.710]`** 1-core; `0.150s` self + `0.062s` children).
+  - `island_expanded_home`: `0.578s [0.543–0.595]` (**`1.930% [1.810–1.980]`** 1-core; `0.448s` self + `0.112s` children).
+- `collapsed` 120 s (`field-run.sh --max-cpu-pct 2.0 --max-footprint-mb 35.0`): **`1.32%` CPU** (`1.58s` / `120.1s`), footprint `[21.6, 26.2] MB` (`28.5 MB` peak), `memgrowth_2min_mb: 0` (**PASS**).
+- `expanded` 120 s (`field-run.sh --max-cpu-pct 3.5 --max-footprint-mb 55.0`): **`3.31%` CPU** (`3.97s` / `120.1s`), footprint `[35.6, 38.8] MB` (`46.2 MB` peak), `memgrowth_2min_mb: 0` (**PASS**).
+- `build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`: release warm rebuild **`53.8s`**, `statpulse-rune` **`22,880,576 bytes`**, `fan-actuation-daemon` **`500,496 bytes`** (**PASS**).
+
+### Combined Cumulative Summary (`v2.0.0` `66d2f65` -> Round 2 `e8638b7` -> Round 3 Final)
+
+| Metric | Source | `v2.0.0` (`66d2f65`) | Round 2 (`e8638b7`) | Round 3 Final | Total Change vs `66d2f65` |
+| --- | --- | --- | --- | --- | --- |
+| `collapsed` Field CPU | `field-run.sh` | `22.34% [21.83–23.16]` (30s) | `3.73% [2.36–3.79]` (30s) | **`1.32%`** (120s guard; `1.20%` 30s) | **`-94.1%`** |
+| `collapsed` Field RAM | `field-run.sh` (end / peak) | `44.5 MB` / `45.9 MB` | `27.2 MB` / `28.4 MB` | **`26.2 MB`** / **`28.5 MB`** | **`-41.1%`** end |
+| `expanded` Field CPU | `field-run.sh` | `2.69%` (30s) | `2.93% [2.66–2.96]` (30s) | **`3.31%`** (120s; `2.63%` 30s) | Within tightened `3.5%` budget |
+| `island_collapsed` Lab CPU | `probe.sh 3` (1-core) | `1.275%` (`66d2f65`) | `1.040%` (`e8638b7`) | **`0.700%`** (`-69.2%` children) | **`-45.1%`** (`-32.7%` vs R2) |
+| `statpulse-rune` / `daemon` | `build-metrics.sh` | `22,863,920 B` / `500,496 B` | `22,863,952 B` / `500,496 B` | `22,880,576 B` / `500,496 B` | `+0.07%` (within `24 MB` budget) |
+
+## Round 4 Optimization Pass (Native IOKit Assertions, Tray Battery Cache, Tab-Scoped Extras, Idle Tray/Window Trimming & Display-Lock Adaptive Cadence)
+
+### Round 4 Baselines (Post-Round 3 + System Ports)
+
+- **Lab CPU (`PERF_PROBE_SECS=30 scripts/perf/probe.sh 3`, `statpulse-core` collectors)**:
+  - `island_collapsed`: `0.211s [0.202–0.214]` (**`0.700% [0.670–0.710]`** 1-core; `0.150s [0.138–0.151]` self + `0.062s [0.061–0.065]` children; `tray_telemetry_snapshot_no_procs` p50 `10.31ms`).
+  - `island_expanded_home`: `0.578s [0.543–0.595]` (**`1.930% [1.810–1.980]`** 1-core; `0.448s` self + `0.112s` children; `collect_system_extras` p50 `22.17ms`).
+- **Field GUI (`scripts/perf/field-run.sh`, isolated `HOME`, awake & unlocked)**:
+  - `collapsed`: 3 × 30s **`1.20% [1.16–1.23]`**, `25.4 MB [25.2–25.4]` end; 120s **`1.32%`** (`1.58s`), `[21.6, 26.2] MB` (`28.5 MB` peak).
+  - `expanded`: 30s **`2.63%`** (`37.3 MB`), Round 3 3 × 30s baseline `43.4 MB [42.4–46.1]` (`45.4 MB` peak); 120s **`3.31%`** (`3.97s`), `[35.6, 38.8] MB` (`46.2 MB` peak).
+- **Build & Binary Size (`build-metrics.sh`)**: release rebuild `53.8s`, `statpulse-rune` `22,880,576 bytes`, `fan-actuation-daemon` `500,496 bytes`.
+
+### Round 4 Attempt Log
+
+| # | Area | Idea | Baseline -> Result | Verdict | Reason |
+| --- | --- | --- | --- | --- | --- |
+| R4-0 | Manifest (`crates/statpulse-rune/Cargo.toml`) | Remove unused `rune-mac` dependency | Eliminates unused-dependency compiler warning; keeps lockfile minimal | Kept | Zero-risk cleanup |
+| R4-1 | Native sleep assertions (`macos_bridge.m`, `awake.rs`, `audio.rs`) | Call `IOPMCopyAssertionsByProcess` natively (matching live `ResourcesUsed` & `AssertionOnBehalfOfPID` keys) instead of spawning `/usr/bin/pmset -g assertions` | `probe.sh 3` `island_collapsed cpu_children_s`: `0.062s [0.061–0.065]` -> **`0.000s [0.000–0.000]`**, `cpu_total_s`: `0.211s -> 0.200s [0.186–0.203]` (`0.670%` 1-core) | Kept | Non-overlapping child-process elimination (`0` `pmset` forks while collapsed) |
+| R4-2 | Tray battery cache (`smc/mod.rs`, `client.rs`, `adapters/iokit.rs`, `hardware_telemetry/mod.rs`) | Add `IokitTrayAdapter` (`get_tray_battery_reading`, 4.5s `TRAY_BATTERY_TTL`, invalidated on `set_charging_enabled`) | `probe.sh 3` `island_collapsed cpu_self_s`: `0.200s [0.186–0.203]` -> **`0.124s [0.103–0.157]`** (`-38.0%`, **`0.410% [0.340–0.520]`** 1-core); `tray_telemetry_snapshot_no_procs` p50 `11.32ms -> 4.89ms`; combined R4-1+R4-2 field `collapsed` (3×30s): **`0.83% [0.77–0.86]`** (`-30.8%`), `22.3 MB` | Kept | Non-overlapping CPU drop on both `probe.sh` and `field-run.sh` |
+| R4-3 | Tab-scoped extras (`system_extras.rs`, `navigation.rs`, `runtime.rs`, `shell.rs`) | Add `ExtrasSections` + `ExtrasScope::Scoped` so `expanded` only runs deep collectors for the active tab (plus AI token alerts when configured) and refreshes immediately on `AppState::set_tab` | `expanded` (3×30s): CPU `2.99% [2.93–3.26]` (`0.90s`), end footprint **`30.0 MB [28.6–30.3]`** (peak **`32.3 MB [31.7–32.4]`**, vs Round 3 `43.4 MB [42.4–46.1]` / `45.4 MB` peak, **`-30.9%` RAM**) | Kept | Non-overlapping `-13.4 MB` expanded memory reduction while keeping active tab data fresh |
+| R4-4 | Tray & window/overlay sync (`tray.rs`, `runtime.rs`) | Skip unconditional 1.5s `tray.set_menu` (handled synchronously by `TrayEvent::MenuOpened`), cache `last_island_display`/`last_island_visible`, and skip `app_handle.update` when `window_visible == false` | `collapsed` (3×30s): `0.83% [0.77–0.86]` -> **`0.80% [0.63–0.83]`** (`0.24s [0.19–0.25]`), end footprint **`21.2 MB [21.0–22.2]`** (peak **`23.9 MB`**); `expanded` (1×30s): `3.23%`, `29.1 MB` end (`32.4 MB` peak) | Kept | Shifted collapsed median & range down while eliminating periodic `NSMenu` rebuilds and hidden-window updates |
+| R4-5 | Sleep/lock adaptive cadence (`macos_bridge.m`, `cadence.rs`, `runtime.rs`) | Query `CGDisplayIsAsleep` + `CGSessionCopyCurrentDictionary()["CGSSessionScreenIsLocked"]` to raise cadence floor from `1.5s` to `4.0s` (`< 5.0s` lease heartbeat) and skip `push_live_to_ui()` when display is asleep/locked | Unit-tested floor & awake transition; 120s unattended runs with display asleep/locked (`asleep=1, locked=1`): `collapsed` **`0.24%`** (`0.29s`), `expanded` **`1.32%`** (`1.59s`) | Kept | Real idle-screen savings without touching awake behavior or lease safety |
+
+### Round 4 Final Verification (Release Bundle)
+
+- **Lab CPU (`PERF_PROBE_SECS=30 scripts/perf/probe.sh 3`)**:
+  - `island_collapsed`: `0.143s [0.136–0.148]` (**`0.480% [0.450–0.490]`** 1-core; `0.143s` self + **`0.000s` children**).
+  - `island_expanded_home`: `0.736s [0.735–0.739]` (**`2.450% [2.450–2.460]`** 1-core; `0.636s` self + `0.103s` children).
+- **Field GUI — Active Awake & Unlocked (`3 × 30s`, R4-1..R4-4)**:
+  - `collapsed`: **`0.80% [0.63–0.83]`** CPU, **`21.2 MB [21.0–22.2]`** end (`23.9 MB` peak).
+  - `expanded`: **`2.99% [2.93–3.26]`** CPU (R4-3 3×30s) / `3.23%` (R4-4 1×30s), **`29.1–30.0 MB`** end (`32.3–32.4 MB` peak).
+- **Field GUI — 120s Guard Runs (`R4-5`, host display asleep/locked `asleep=1, locked=1`)**:
+  - `collapsed` 120s (`--max-cpu-pct 1.5 --max-footprint-mb 32.0`): **`0.24%` CPU** (`0.29s` / `120.0s`), footprint `[21.3, 21.1] MB` (`23.4 MB` peak), `memgrowth_2min_mb: 0` (**PASS**).
+  - `expanded` 120s (`--max-cpu-pct 3.5 --max-footprint-mb 45.0`): **`1.32%` CPU** (`1.59s` / `120.1s`), footprint `[29.3, 28.6] MB` (`32.4 MB` peak), `memgrowth_2min_mb: 0` (**PASS**).
+- **`build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000`**: release warm rebuild **`46.5s`**, `statpulse-rune` **`22,882,960 bytes`**, `fan-actuation-daemon` **`500,496 bytes`** (**PASS**).
+
+### Combined Cumulative Summary (`v2.0.0` `66d2f65` -> Round 2 -> Round 3 -> Round 4 Final)
+
+| Metric | Source | `v2.0.0` (`66d2f65`) | Round 2 (`e8638b7`) | Round 3 | Round 4 Final (Awake / Locked 120s) | Total Change vs `66d2f65` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `collapsed` Field CPU | `field-run.sh` | `22.34% [21.83–23.16]` (30s) | `3.73% [2.36–3.79]` (30s) | `1.32%` (120s; `1.20%` 30s) | **`0.80%`** (30s awake) / **`0.24%`** (120s locked) | **`-96.4%`** (awake) / **`-98.9%`** (locked) |
+| `collapsed` Field RAM | `field-run.sh` (end / peak) | `44.5 MB` / `45.9 MB` | `27.2 MB` / `28.4 MB` | `26.2 MB` / `28.5 MB` | **`21.2 MB`** / **`23.9 MB`** (`21.1 MB` 120s) | **`-52.4%`** end |
+| `expanded` Field RAM | `field-run.sh` (end / peak) | `37.1 MB` / `52.2 MB` | `43.4 MB` / `45.4 MB` | `38.8 MB` / `46.2 MB` | **`29.1–30.0 MB`** / **`32.3–32.4 MB`** | **`-21.6%` to `-30.9%` vs R2** |
+| `island_collapsed` Lab CPU | `probe.sh 3` (1-core) | `1.275%` (`66d2f65`) | `1.040%` (`e8638b7`) | `0.700%` | **`0.480%`** (**`0.000s` children**) | **`-62.4%`** (`-100%` child CPU) |
+| `statpulse-rune` / `daemon` | `build-metrics.sh` | `22,863,920 B` / `500,496 B` | `22,863,952 B` / `500,496 B` | `22,880,576 B` / `500,496 B` | `22,882,960 B` / `500,496 B` | `+0.08%` (within `24 MB` budget) |
+
 ## How to Re-run
 
 ```bash
@@ -314,7 +408,7 @@ scripts/perf/build-metrics.sh --runs 1 --skip-dev --budget-bytes 24000000
 
 # 4. Field run with budget guards (quit installed StatPulse.app first, relaunch afterwards)
 osascript -e 'quit app "StatPulse"'
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120 --max-cpu-pct 6.5 --max-footprint-mb 35.0
-scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120 --max-cpu-pct 4.5 --max-footprint-mb 55.0
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app collapsed 120 --max-cpu-pct 1.5 --max-footprint-mb 32.0
+scripts/perf/field-run.sh target/release/bundle-rune/macos/StatPulse.app expanded 120 --max-cpu-pct 3.5 --max-footprint-mb 45.0
 open -a /Applications/StatPulse.app
 ```

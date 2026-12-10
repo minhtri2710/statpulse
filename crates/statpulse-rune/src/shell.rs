@@ -47,6 +47,7 @@ pub struct AppState {
     pub apps_sort: AppsSort,
     pub ports_search: TextEdit,
     pub ports_filter: PortsFilter,
+    pub hide_system_ports: bool,
     pub show_launch_agents: bool,
     pub show_health_report: bool,
     pub cmd_query: TextEdit,
@@ -96,6 +97,7 @@ impl AppState {
             apps_sort: AppsSort::Cpu,
             ports_search: TextEdit::default(),
             ports_filter: PortsFilter::All,
+            hide_system_ports: false,
             show_launch_agents: false,
             show_health_report: false,
             cmd_query: TextEdit::default(),
@@ -137,6 +139,13 @@ impl AppState {
         if let Some(rt) = &self.runtime {
             let rt = rt.clone();
             std::thread::spawn(move || f(rt));
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: AppTab) {
+        self.active_tab = tab;
+        if let Some(rt) = &self.runtime {
+            rt.set_active_tab(tab);
         }
     }
 
@@ -631,7 +640,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             inset: false,
         })
         .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut AppState| s.active_tab = AppTab::Home)
+        .on_press(|s: &mut AppState| s.set_tab(AppTab::Home))
         .child(
             rune::icon(&icons::ACTIVITY, 15.0)
                 .key("rail-brand-ico")
@@ -728,7 +737,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             .motion(motion::SNAPPY)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut AppState| {
-                s.active_tab = tab;
+                s.set_tab(tab);
             })
             .child(icon_wrap)
             .child(
@@ -797,7 +806,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 .center_y()
                 .help("Keep Awake active — open Awake tab")
                 .cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut AppState| s.active_tab = AppTab::Awake)
+                .on_press(|s: &mut AppState| s.set_tab(AppTab::Awake))
                 .child(
                     rune::icon(&icons::COFFEE, 10.0)
                         .key("hdr-awake-ico")
@@ -1209,7 +1218,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
         .center_y()
         .help("Live Activity — jump to view")
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.active_tab = activity_target)
+        .on_press(move |s: &mut AppState| s.set_tab(activity_target))
         .child(
             rune::icon(activity_icon, 11.0)
                 .key("di-live-ico")
@@ -1422,7 +1431,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
             )
             .motion(motion::SNAPPY)
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.active_tab = tab)
+            .on_press(move |s: &mut AppState| s.set_tab(tab))
             .child(
                 text(tab.label())
                     .key(format!("di-tab-{}-lbl", tab.id()))
@@ -1837,7 +1846,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command(',') => {
             views::command_palette::close(s);
-            s.active_tab = AppTab::Settings;
+            s.set_tab(AppTab::Settings);
             true
         }
         Key::Command('r') => {
@@ -1848,7 +1857,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let idx = (ch as usize) - ('1' as usize);
             let tabs = filter_enabled_tabs(&s.live.preferences.enabled_features);
             if let Some(&tab) = tabs.get(idx) {
-                s.active_tab = tab;
+                s.set_tab(tab);
                 return true;
             }
             false

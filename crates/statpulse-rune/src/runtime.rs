@@ -14,8 +14,8 @@ use statpulse_core::app_update::{self, UpdateOffer};
 use statpulse_core::application_preferences::adapters::MacLoginItem;
 use statpulse_core::application_preferences::cadence;
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences, KeepAwakeRules,
-    LayoutDensity, QuickSwitchId,
+    ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences,
+    DynamicIslandDisplayMode, KeepAwakeRules, LayoutDensity, QuickSwitchId,
 };
 use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
 use statpulse_core::awake::{AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
@@ -34,10 +34,10 @@ use statpulse_core::system_extras::{
     self, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown, AiTokenUsageSummary,
     AppAudioItem, AppConnectionItem, AppNetworkUsage, AudioDeviceItem, BatteryHealthVitals,
     BluetoothDeviceItem, ChargerAdapterInfo, ContainerItem, DevicesSnapshot, DiskBenchmarkResult,
-    GitWorktreeItem, HomebrewOutdatedInfo, LaunchAgentItem, LlmBenchmarkResult, MemoryMetrics,
-    NowPlayingItem, OllamaModelItem, OrphanedProcessItem, PortHttpProbe, ProcessInspection,
-    RebuildableCacheItem, SelfCostMetrics, SpeedTestResult, SsdHealthMetrics, SystemExtrasSnapshot,
-    UsbDeviceItem, UserScriptCommand, WifiDiagnostics,
+    ExtrasSections, GitWorktreeItem, HomebrewOutdatedInfo, LaunchAgentItem, LlmBenchmarkResult,
+    MemoryMetrics, NowPlayingItem, OllamaModelItem, OrphanedProcessItem, PortHttpProbe,
+    ProcessInspection, RebuildableCacheItem, SelfCostMetrics, SpeedTestResult, SsdHealthMetrics,
+    SystemExtrasSnapshot, UsbDeviceItem, UserScriptCommand, WifiDiagnostics,
 };
 use statpulse_core::telemetry_history::{
     HistorySample, RecordedSessionSummary, SessionComparison, TelemetryHistoryPayload,
@@ -50,12 +50,45 @@ use statpulse_core::thermal_policy::contract::{
 use statpulse_core::thermal_policy::state::{
     DirectFanActuationRequest, ThermalPolicyChange, ThermalPolicyState,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
+const DISPLAY_SLEEP_CADENCE_FLOOR_MS: u32 = 4_000;
+
+fn adaptive_floor_ms(display_asleep_or_locked: bool) -> u32 {
+    if display_asleep_or_locked {
+        DISPLAY_SLEEP_CADENCE_FLOOR_MS
+    } else {
+        0
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn effective_tick_interval_ms(base_ms: u32, display_asleep_or_locked: bool) -> u32 {
+    base_ms.max(adaptive_floor_ms(display_asleep_or_locked))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisibleTickPlan {
+    collect_devices: bool,
+    collect_ports: bool,
+    collect_history_payload: bool,
+    collect_sleep_assertions: bool,
+}
+
+impl VisibleTickPlan {
+    fn for_tick(win_visible: bool, tick: u64) -> Self {
+        Self {
+            collect_devices: win_visible && (tick == 0 || tick.is_multiple_of(10)),
+            collect_ports: win_visible && tick.is_multiple_of(3),
+            collect_history_payload: win_visible,
+            collect_sleep_assertions: win_visible && (tick == 0 || tick.is_multiple_of(4)),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct NormalWindowSize(Option<(f32, f32)>);
@@ -673,6 +706,7 @@ pub fn headless_fixture() -> LiveData {
             process_name: "vite".into(),
             bind_address: "127.0.0.1".into(),
             is_exposed: false,
+            is_system: false,
             project_path: Some("/Users/beowulf/work/statpulse".into()),
             launcher: Some("npm run dev".into()),
             container_name: None,
@@ -683,6 +717,7 @@ pub fn headless_fixture() -> LiveData {
             process_name: "com.docker.backend".into(),
             bind_address: "0.0.0.0".into(),
             is_exposed: true,
+            is_system: false,
             project_path: None,
             launcher: None,
             container_name: Some("postgres-dev".into()),
@@ -693,6 +728,7 @@ pub fn headless_fixture() -> LiveData {
             process_name: "statpulse".into(),
             bind_address: "127.0.0.1".into(),
             is_exposed: false,
+            is_system: false,
             project_path: None,
             launcher: None,
             container_name: None,
@@ -1052,10 +1088,44 @@ pub struct StatPulseRuntime {
     island_slot: Mutex<Option<OverlayHandle<AppState>>>,
     last_island_canvas_size: Mutex<Option<(f32, f32)>>,
     last_island_input: Mutex<Option<OverlayInput>>,
+    last_island_display: Mutex<Option<DynamicIslandDisplayMode>>,
+    last_island_visible: Mutex<Option<bool>>,
     island_alert: Mutex<Option<IslandAlert>>,
     next_alert_id: AtomicU64,
     focus_epoch: AtomicU64,
+    active_tab: AtomicU8,
     app_data_dir: std::path::PathBuf,
+}
+
+fn extras_sections_for(tab: AppTab, prefs: &ApplicationPreferences) -> ExtrasSections {
+    let ai_alert_tokens = prefs.alerts.enabled
+        && (prefs.alerts.ai_5h_token_quota > 0 || prefs.alerts.ai_burn_rate_usd_per_hour > 0);
+    match tab {
+        AppTab::System => ExtrasSections {
+            storage_deep: true,
+            system_host: true,
+            containers: true,
+            ..ExtrasSections::core_only()
+        },
+        AppTab::Agents => ExtrasSections {
+            agents_deep: true,
+            containers: true,
+            ai_tokens: true,
+            ..ExtrasSections::core_only()
+        },
+        AppTab::Ports => ExtrasSections {
+            containers: true,
+            ..ExtrasSections::core_only()
+        },
+        AppTab::Network => ExtrasSections {
+            network_deep: true,
+            ..ExtrasSections::core_only()
+        },
+        _ => ExtrasSections {
+            ai_tokens: ai_alert_tokens,
+            ..ExtrasSections::core_only()
+        },
+    }
 }
 
 impl StatPulseRuntime {
@@ -1160,9 +1230,12 @@ impl StatPulseRuntime {
             island_slot: Mutex::new(None),
             last_island_canvas_size: Mutex::new(None),
             last_island_input: Mutex::new(None),
+            last_island_display: Mutex::new(None),
+            last_island_visible: Mutex::new(None),
             island_alert: Mutex::new(None),
             next_alert_id: AtomicU64::new(1),
             focus_epoch: AtomicU64::new(0),
+            active_tab: AtomicU8::new(AppTab::Home.to_index()),
             app_data_dir,
         }))
     }
@@ -1199,6 +1272,32 @@ impl StatPulseRuntime {
         }
     }
 
+    fn set_island_display_if_needed(
+        &self,
+        overlay: &OverlayHandle<AppState>,
+        mode: DynamicIslandDisplayMode,
+    ) {
+        let mut last = self.last_island_display.lock().unwrap();
+        if *last != Some(mode) {
+            *last = Some(mode);
+            let (target, follow) = island::display_target_for_mode(mode);
+            overlay.set_display(target);
+            overlay.set_follow_pointer(follow);
+        }
+    }
+
+    fn set_island_visible_if_needed(&self, overlay: &OverlayHandle<AppState>, visible: bool) {
+        let mut last = self.last_island_visible.lock().unwrap();
+        if *last != Some(visible) {
+            *last = Some(visible);
+            if visible {
+                overlay.show();
+            } else {
+                overlay.hide();
+            }
+        }
+    }
+
     fn collapsed_island_canvas_size(&self, data: &LiveData, alert_active: bool) -> (f32, f32) {
         island::overlay_canvas_size(
             false,
@@ -1219,6 +1318,8 @@ impl StatPulseRuntime {
                 );
                 self.set_island_input_if_needed(overlay, island::overlay_input_for_expanded(true));
             }
+            let runtime = self.clone();
+            self.tokio.spawn_blocking(move || runtime.refresh_now());
         } else {
             self.island_collapsing.store(true, Ordering::SeqCst);
             let data = self.snapshot_live();
@@ -1248,6 +1349,8 @@ impl StatPulseRuntime {
         *self.island_slot.lock().unwrap() = Some(handle);
         *self.last_island_canvas_size.lock().unwrap() = None;
         *self.last_island_input.lock().unwrap() = None;
+        *self.last_island_display.lock().unwrap() = None;
+        *self.last_island_visible.lock().unwrap() = None;
         self.island_collapsing.store(false, Ordering::SeqCst);
         let data = self.snapshot_live();
         self.sync_island(&data);
@@ -1305,10 +1408,7 @@ impl StatPulseRuntime {
         };
 
         if data.preferences.layout_density == LayoutDensity::DynamicIsland {
-            let (target, follow) =
-                island::display_target_for_mode(data.preferences.dynamic_island_display);
-            overlay.set_display(target);
-            overlay.set_follow_pointer(follow);
+            self.set_island_display_if_needed(overlay, data.preferences.dynamic_island_display);
             if !self.island_expanded.load(Ordering::SeqCst)
                 && !self.island_collapsing.load(Ordering::SeqCst)
             {
@@ -1321,12 +1421,12 @@ impl StatPulseRuntime {
                 st.live = data_clone;
                 st.island_alert = alert_opt;
             });
-            overlay.show();
+            self.set_island_visible_if_needed(overlay, true);
         } else {
             if self.island_expanded.swap(false, Ordering::SeqCst) {
                 overlay.update(|state, _| state.collapse_island());
             }
-            overlay.hide();
+            self.set_island_visible_if_needed(overlay, false);
         }
     }
 
@@ -1357,13 +1457,16 @@ impl StatPulseRuntime {
         self.tokio.spawn(async move {
             let mut tick: u64 = 0;
             loop {
-                cadence::wait_for_next_tick(&mut rx).await;
+                let floor_ms =
+                    adaptive_floor_ms(statpulse_core::macos_bridge::is_display_asleep_or_locked());
+                cadence::wait_for_next_tick_with_floor(&mut rx, floor_ms).await;
                 if power_management::is_sleeping() {
                     continue;
                 }
+                let push_ui = !statpulse_core::macos_bridge::is_display_asleep_or_locked();
                 let rt = runtime.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    rt.sample_tick(tick);
+                    rt.sample_tick(tick, push_ui);
                 })
                 .await;
                 tick = tick.wrapping_add(1);
@@ -1371,7 +1474,7 @@ impl StatPulseRuntime {
         });
     }
 
-    fn sample_tick(&self, tick: u64) {
+    fn sample_tick(&self, tick: u64, push_ui: bool) {
         let win_visible = self.window_visible.load(Ordering::Relaxed)
             || self.island_expanded.load(Ordering::Relaxed);
         let prefs = self.preferences.lock().unwrap().current();
@@ -1399,7 +1502,10 @@ impl StatPulseRuntime {
         }
 
         let extras = if win_visible {
-            Some(system_extras::collect_system_extras())
+            let tab = AppTab::from_index(self.active_tab.load(Ordering::Relaxed));
+            Some(system_extras::collect_system_extras_scoped(
+                extras_sections_for(tab, &prefs),
+            ))
         } else if tick.is_multiple_of(4) {
             Some(system_extras::collect_pill_extras())
         } else {
@@ -1408,7 +1514,8 @@ impl StatPulseRuntime {
 
         system_extras::sync_auto_ducking(prefs.auto_duck_media_on_call);
 
-        let devices_update = if tick == 0 || tick.is_multiple_of(10) {
+        let plan = VisibleTickPlan::for_tick(win_visible, tick);
+        let devices_update = if plan.collect_devices {
             Some((
                 system_extras::collect_devices_snapshot(),
                 system_extras::read_macos_power_mode(),
@@ -1452,7 +1559,11 @@ impl StatPulseRuntime {
             }
         }
 
-        let history_window = self.live.lock().unwrap().history_window.clone();
+        let history_window = if plan.collect_history_payload {
+            Some(self.live.lock().unwrap().history_window.clone())
+        } else {
+            None
+        };
 
         if tick.is_multiple_of(4) {
             let _pub_guard = self.publication.lock().unwrap();
@@ -1466,15 +1577,23 @@ impl StatPulseRuntime {
             reevaluate_awake_rules(&self.awake, awake_enabled, RuleConditions::observe);
         }
 
-        let ports_update = if tick.is_multiple_of(3) {
+        let ports_update = if plan.collect_ports {
             Some(ports::list_listening_ports_fast().unwrap_or_default())
         } else {
             None
         };
+        let fresh_assertions = if plan.collect_sleep_assertions {
+            Some(statpulse_core::awake::read_sleep_assertions())
+        } else {
+            None
+        };
+
+        let history_payload = history_window
+            .as_deref()
+            .map(|window| self.history.get_payload(window));
 
         {
             let mut live = self.live.lock().unwrap();
-            let history_payload = self.history.get_payload(&history_window);
             live.preferences = prefs;
             live.policy_settings = policy_settings;
             live.fan_actuation_status = snapshot.fan_actuation_status.clone();
@@ -1491,10 +1610,12 @@ impl StatPulseRuntime {
             if extras.is_some() {
                 live.extras = extras;
             }
-            live.history_samples = history_payload.samples;
-            live.history_comparison = history_payload.comparison;
-            live.recording_active = history_payload.recording_active;
-            live.active_recording_samples = history_payload.active_recording_samples;
+            if let Some(payload) = history_payload {
+                live.history_samples = payload.samples;
+                live.history_comparison = payload.comparison;
+                live.recording_active = payload.recording_active;
+                live.active_recording_samples = payload.active_recording_samples;
+            }
             live.agent_hooks = self.hooks_state.status();
             if let Some(p) = ports_update {
                 live.open_ports_count = p.len();
@@ -1504,22 +1625,63 @@ impl StatPulseRuntime {
                 live.devices = Some(devices_snap);
                 live.macos_power_mode = power_mode;
             }
-            live.awake = self.awake.lock().unwrap().status();
+            let assertions =
+                fresh_assertions.unwrap_or_else(|| std::mem::take(&mut live.awake.assertions));
+            live.awake = self
+                .awake
+                .lock()
+                .unwrap()
+                .status_without_assertions(assertions);
         }
 
-        self.push_live_to_ui();
+        if push_ui {
+            self.push_live_to_ui();
+        }
+    }
+
+    pub fn set_active_tab(self: &Arc<Self>, tab: AppTab) {
+        let prev = self.active_tab.swap(tab.to_index(), Ordering::Relaxed);
+        if prev != tab.to_index()
+            && (self.window_visible.load(Ordering::Relaxed)
+                || self.island_expanded.load(Ordering::Relaxed))
+        {
+            let rt = self.clone();
+            std::thread::spawn(move || rt.refresh_now());
+        }
     }
 
     pub fn refresh_now(&self) {
         let snapshot = statpulse_core::telemetry_snapshot();
-        let extras = system_extras::collect_system_extras();
+        let prefs = self.preferences.lock().unwrap().current();
+        let tab = AppTab::from_index(self.active_tab.load(Ordering::Relaxed));
+        let extras = system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs));
+        let ports_update = ports::list_listening_ports_fast().ok();
+        let devices_snap = system_extras::collect_devices_snapshot();
+        let power_mode = system_extras::read_macos_power_mode();
+        let assertions = statpulse_core::awake::read_sleep_assertions();
+        let history_window = self.live.lock().unwrap().history_window.clone();
+        let history_payload = self.history.get_payload(&history_window);
         {
             let mut live = self.live.lock().unwrap();
             live.fan_actuation_status = snapshot.fan_actuation_status.clone();
             live.telemetry = Some(snapshot);
             live.extras = Some(extras);
+            live.history_samples = history_payload.samples;
+            live.history_comparison = history_payload.comparison;
+            live.recording_active = history_payload.recording_active;
+            live.active_recording_samples = history_payload.active_recording_samples;
+            if let Some(p) = ports_update {
+                live.open_ports_count = p.len();
+                live.ports = p;
+            }
+            live.devices = Some(devices_snap);
+            live.macos_power_mode = power_mode;
             live.agent_hooks = self.hooks_state.status();
-            live.awake = self.awake.lock().unwrap().status();
+            live.awake = self
+                .awake
+                .lock()
+                .unwrap()
+                .status_without_assertions(assertions);
         }
         self.push_live_to_ui();
     }
@@ -2622,11 +2784,9 @@ impl StatPulseRuntime {
         if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref() {
             if let Ok(guard) = tray_arc.lock() {
                 if let Some(tray_handle) = guard.as_ref() {
-                    let window_visible = self.window_visible.load(Ordering::Relaxed);
                     tray::sync_tray_presentation(
                         tray_handle,
                         &data,
-                        window_visible,
                         &self.last_tray_icon_hash,
                         &self.last_tray_title,
                     );
@@ -2634,11 +2794,12 @@ impl StatPulseRuntime {
             }
         }
         self.sync_island(&data);
-        if let Some(app_handle) = self.app_slot.lock().unwrap().as_ref() {
-            let visible = self.window_visible.load(Ordering::Relaxed);
+        if self.window_visible.load(Ordering::Relaxed)
+            && let Some(app_handle) = self.app_slot.lock().unwrap().as_ref()
+        {
             app_handle.update(move |state, _| {
                 state.live = data;
-                state.window_visible = visible;
+                state.window_visible = true;
             });
         }
     }
@@ -2837,6 +2998,90 @@ mod tests {
         extras.network.counter_sample = None;
         let waiting = build_history_sample(&snapshot, Some(&extras));
         assert_eq!((waiting.net_down_kbps, waiting.net_up_kbps), (None, None));
+    }
+
+    #[test]
+    fn hidden_ticks_gate_devices_ports_history_and_sleep_assertions() {
+        for tick in [0_u64, 3, 4, 10, 12, 60] {
+            let hidden = VisibleTickPlan::for_tick(false, tick);
+            assert_eq!(
+                hidden,
+                VisibleTickPlan {
+                    collect_devices: false,
+                    collect_ports: false,
+                    collect_history_payload: false,
+                    collect_sleep_assertions: false,
+                }
+            );
+        }
+
+        assert_eq!(
+            VisibleTickPlan::for_tick(true, 0),
+            VisibleTickPlan {
+                collect_devices: true,
+                collect_ports: true,
+                collect_history_payload: true,
+                collect_sleep_assertions: true,
+            }
+        );
+        assert_eq!(
+            VisibleTickPlan::for_tick(true, 3),
+            VisibleTickPlan {
+                collect_devices: false,
+                collect_ports: true,
+                collect_history_payload: true,
+                collect_sleep_assertions: false,
+            }
+        );
+        assert_eq!(
+            VisibleTickPlan::for_tick(true, 4),
+            VisibleTickPlan {
+                collect_devices: false,
+                collect_ports: false,
+                collect_history_payload: true,
+                collect_sleep_assertions: true,
+            }
+        );
+        assert_eq!(
+            VisibleTickPlan::for_tick(true, 10),
+            VisibleTickPlan {
+                collect_devices: true,
+                collect_ports: false,
+                collect_history_payload: true,
+                collect_sleep_assertions: false,
+            }
+        );
+    }
+
+    #[test]
+    fn extras_sections_map_tabs_and_ai_alerts() {
+        let mut prefs = ApplicationPreferences::default();
+        prefs.alerts.ai_5h_token_quota = 0;
+        prefs.alerts.ai_burn_rate_usd_per_hour = 0;
+
+        assert_eq!(
+            extras_sections_for(AppTab::Home, &prefs),
+            ExtrasSections::core_only()
+        );
+        assert!(extras_sections_for(AppTab::System, &prefs).storage_deep);
+        assert!(extras_sections_for(AppTab::System, &prefs).system_host);
+        assert!(extras_sections_for(AppTab::Agents, &prefs).agents_deep);
+        assert!(extras_sections_for(AppTab::Agents, &prefs).ai_tokens);
+        assert!(extras_sections_for(AppTab::Ports, &prefs).containers);
+        assert!(extras_sections_for(AppTab::Network, &prefs).network_deep);
+
+        prefs.alerts.enabled = true;
+        prefs.alerts.ai_5h_token_quota = 100_000;
+        assert!(extras_sections_for(AppTab::Home, &prefs).ai_tokens);
+    }
+
+    #[test]
+    fn display_sleep_or_lock_raises_cadence_floor_below_lease_expiry() {
+        assert_eq!(adaptive_floor_ms(false), 0);
+        assert_eq!(adaptive_floor_ms(true), 4_000);
+        assert_eq!(effective_tick_interval_ms(1_500, false), 1_500);
+        assert_eq!(effective_tick_interval_ms(1_500, true), 4_000);
+        assert_eq!(effective_tick_interval_ms(5_000, true), 5_000);
     }
 }
 

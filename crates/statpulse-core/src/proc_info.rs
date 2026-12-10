@@ -418,6 +418,25 @@ pub(crate) fn pid_path(pid: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn path_file_name(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns `true` when an executable path lives inside macOS's own system or
+/// daemon directories (`/System/Library/`, `/usr/libexec/`, `/usr/sbin/`).
+/// `/usr/bin/` is excluded so user servers such as `python3 -m http.server`
+/// are not classified as system daemons.
+pub(crate) fn is_macos_system_executable(path: &str) -> bool {
+    path.starts_with("/System/Library/")
+        || path.starts_with("/usr/libexec/")
+        || path.starts_with("/usr/sbin/")
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn pid_short_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -455,12 +474,18 @@ pub(crate) fn pid_short_name(pid: u32) -> Option<String> {
             return Some(name);
         }
     }
-    pid_path(pid).and_then(|p| {
-        Path::new(&p)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-    })
+    pid_path(pid).and_then(|p| path_file_name(&p))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_short_name_and_system(pid: u32) -> (Option<String>, bool) {
+    if let Some(path) = pid_path(pid) {
+        let is_system = is_macos_system_executable(&path);
+        let name = path_file_name(&path).or_else(|| pid_short_name(pid));
+        (name, is_system)
+    } else {
+        (pid_short_name(pid), false)
+    }
 }
 
 #[cfg(target_os = "macos")]
