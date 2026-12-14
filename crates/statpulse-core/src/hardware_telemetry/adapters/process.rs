@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const CACHE_TTL: Duration = Duration::from_secs(3);
 const MAX_TOP_PROCESSES: usize = 24;
 
-type ProcessCacheEntry = Option<(Instant, Availability<Vec<ProcessReading>>)>;
+type ProcessCacheEntry = Option<(Instant, bool, Availability<Vec<ProcessReading>>)>;
 type RusagePrevMap = HashMap<u32, (Instant, u64, u64)>;
 #[cfg(any(test, target_os = "macos"))]
 type CpuPrevMap = HashMap<u32, (Instant, u64)>;
@@ -19,20 +19,32 @@ static CPU_PREV: OnceLock<Mutex<CpuPrevMap>> = OnceLock::new();
 
 pub struct ProcessAdapter;
 
+pub struct ProcessLightAdapter;
+
+fn cached_entry_satisfies(
+    entry: &ProcessCacheEntry,
+    include_rusage: bool,
+) -> Option<Availability<Vec<ProcessReading>>> {
+    let (captured_at, has_rusage, cached) = entry.as_ref()?;
+    (captured_at.elapsed() < CACHE_TTL && (!include_rusage || *has_rusage)).then(|| cached.clone())
+}
+
 impl ProcessAdapter {
     pub fn top_processes() -> Availability<Vec<ProcessReading>> {
+        Self::top_processes_scoped(true)
+    }
+
+    pub fn top_processes_scoped(include_rusage: bool) -> Availability<Vec<ProcessReading>> {
         let cache = PROCESS_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock() {
-            if let Some((captured_at, cached)) = guard.as_ref() {
-                if captured_at.elapsed() < CACHE_TTL {
-                    return cached.clone();
-                }
+            if let Some(cached) = cached_entry_satisfies(&guard, include_rusage) {
+                return cached;
             }
         }
 
-        let fresh = read_top_processes();
+        let fresh = read_top_processes(include_rusage);
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((Instant::now(), fresh.clone()));
+            *guard = Some((Instant::now(), include_rusage, fresh.clone()));
         }
         fresh
     }
@@ -40,7 +52,7 @@ impl ProcessAdapter {
     pub fn cached_top_processes() -> Availability<Vec<ProcessReading>> {
         if let Some(cache) = PROCESS_CACHE.get() {
             if let Ok(guard) = cache.lock() {
-                if let Some((captured_at, cached)) = guard.as_ref() {
+                if let Some((captured_at, _, cached)) = guard.as_ref() {
                     if captured_at.elapsed() < CACHE_TTL {
                         return cached.clone();
                     }
@@ -75,8 +87,8 @@ fn compute_cpu_percent_delta(
 }
 
 #[cfg(target_os = "macos")]
-fn read_native_top_processes() -> Availability<Vec<ProcessReading>> {
-    let Some(samples) = crate::proc_info::list_uid_process_samples() else {
+fn read_native_top_processes(include_rusage: bool) -> Availability<Vec<ProcessReading>> {
+    let Some(samples) = crate::proc_info::shared_uid_process_samples() else {
         return Availability::Unavailable {
             reason: "Failed to inspect processes with libproc".into(),
         };
@@ -102,17 +114,20 @@ fn read_native_top_processes() -> Availability<Vec<ProcessReading>> {
     drop(prev_guard);
 
     let mut readings = select_top_multi(&grouped, MAX_TOP_PROCESSES);
-    enrich_processes_with_rusage(&grouped, &mut readings);
+    if include_rusage {
+        enrich_processes_with_rusage(&grouped, &mut readings);
+    }
     Availability::Available { value: readings }
 }
 
-fn read_top_processes() -> Availability<Vec<ProcessReading>> {
+fn read_top_processes(include_rusage: bool) -> Availability<Vec<ProcessReading>> {
     #[cfg(target_os = "macos")]
     {
-        read_native_top_processes()
+        read_native_top_processes(include_rusage)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = include_rusage;
         read_ps_top_processes()
     }
 }
@@ -617,12 +632,31 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_process_sampler_returns_available_readings() {
-        match read_native_top_processes() {
+        match read_native_top_processes(false) {
             Availability::Available { value } => {
                 assert!(!value.is_empty(), "expected non-empty process list");
             }
             other => panic!("expected Available, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn process_cache_upgrades_from_light_to_rusage_and_reuses_rusage_for_light() {
+        let light_entry: ProcessCacheEntry = Some((
+            Instant::now(),
+            false,
+            Availability::Available { value: Vec::new() },
+        ));
+        assert!(cached_entry_satisfies(&light_entry, false).is_some());
+        assert!(cached_entry_satisfies(&light_entry, true).is_none());
+
+        let full_entry: ProcessCacheEntry = Some((
+            Instant::now(),
+            true,
+            Availability::Available { value: Vec::new() },
+        ));
+        assert!(cached_entry_satisfies(&full_entry, false).is_some());
+        assert!(cached_entry_satisfies(&full_entry, true).is_some());
     }
 
     #[cfg(target_os = "macos")]
@@ -632,7 +666,7 @@ mod tests {
         let mut native_ms = Vec::new();
         for _ in 0..10 {
             let t = Instant::now();
-            let _ = read_native_top_processes();
+            let _ = read_native_top_processes(false);
             native_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         let mut ps_ms = Vec::new();

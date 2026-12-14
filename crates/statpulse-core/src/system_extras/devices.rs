@@ -83,6 +83,15 @@ const DEVICES_CACHE_TTL: Duration = Duration::from_millis(2500);
 static DEVICES_CACHE: Mutex<Option<(Instant, DevicesSnapshot)>> = Mutex::new(None);
 static BLUETOOTH_CACHE: Mutex<Option<(Instant, Vec<BluetoothDeviceItem>)>> = Mutex::new(None);
 
+pub(super) fn clear_caches() {
+    if let Ok(mut guard) = DEVICES_CACHE.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = BLUETOOTH_CACHE.lock() {
+        *guard = None;
+    }
+}
+
 /// Polls only Bluetooth devices natively via `IOBluetooth` + IOKit battery
 /// lookup, falling back to `system_profiler SPBluetoothDataType -json` only if
 /// the native framework is unavailable.
@@ -365,6 +374,17 @@ fn detect_apple_silicon_peak_bw_gbps() -> f64 {
             .map(|s| parse_peak_bw_from_brand(&s))
             .unwrap_or(0.0)
     })
+}
+
+pub(super) fn collect_package_watts_and_pressure(
+    prior: Option<&SiliconPowerBreakdown>,
+) -> (SiliconPowerBreakdown, String) {
+    let pressure = cached_thermal_pressure();
+    let mut sp = prior.cloned().unwrap_or_default();
+    if let Some(pkg_w) = crate::smc::get_system_power_watts() {
+        sp.package_watts = round1(pkg_w);
+    }
+    (sp, pressure)
 }
 
 pub(super) fn collect_silicon_power_and_pressure() -> (SiliconPowerBreakdown, String) {

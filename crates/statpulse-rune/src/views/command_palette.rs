@@ -259,6 +259,7 @@ fn visible_matches(query: &str) -> Vec<PaletteCommand> {
 pub fn close(s: &mut AppState) {
     s.cmd_palette_open = false;
     s.cmd_selected_idx = 0;
+    s.cmd_query = TextEdit::default();
 }
 
 fn on_key(s: &mut AppState, key: &Key) -> bool {
@@ -312,7 +313,6 @@ fn run_action(s: &mut AppState, action: PaletteAction) {
         PaletteAction::ExportProfile => s.export_profile_json(),
     }
     close(s);
-    s.cmd_query = TextEdit::default();
 }
 
 pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
@@ -376,6 +376,7 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
             list = list.child(
                 row()
                     .key(format!("cmd-item-{}", cmd.id))
+                    .label(format!("{}: {}", cmd.category, cmd.label))
                     .w_full()
                     .justify_between()
                     .center_y()
@@ -431,6 +432,14 @@ pub fn render(s: &AppState, _data: &LiveData, palette: &LookPalette, kit: &Kit) 
         }
     }
     box_card = box_card.child(list);
+    if total_hits > 8 {
+        box_card = box_card.child(
+            text(format!("Showing 8 of {total_hits} · Type to filter"))
+                .key("cmd-more-hint")
+                .font(text_style(LABEL_SIZE, 500.0, palette))
+                .color(palette.text_tertiary),
+        );
+    }
     box_card
 }
 

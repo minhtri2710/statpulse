@@ -104,6 +104,37 @@ pub struct SystemExtrasSnapshot {
     pub worktrees: Vec<GitWorktreeItem>,
 }
 
+impl SystemExtrasSnapshot {
+    pub fn trim_to_pill_only(&mut self, keep_agents: bool, keep_ai_tokens: bool) {
+        self.caches = Vec::new();
+        self.orphaned_servers = Vec::new();
+        self.ollama_models = Vec::new();
+        self.containers = Vec::new();
+        self.launch_agents = Vec::new();
+        self.homebrew_outdated = HomebrewOutdatedInfo::default();
+        self.worktrees = Vec::new();
+        if !keep_agents {
+            self.agents = Vec::new();
+            self.agent_sample = None;
+        }
+        if keep_ai_tokens {
+            self.ai_token_usage.by_model = Vec::new();
+            self.ai_token_usage.by_project = Vec::new();
+        } else {
+            self.ai_token_usage = AiTokenUsageSummary::default();
+        }
+        self.audio.output_devices = Vec::new();
+        self.audio.input_devices = Vec::new();
+        self.audio.app_sessions = Vec::new();
+        self.audio.now_playing = None;
+        self.network.top_net_apps = Vec::new();
+        self.network.wifi = WifiDiagnostics::default();
+        self.network.tailscale = TailscaleStatus::default();
+        self.network.ssh_tunnels = Vec::new();
+        self.network.custom_hosts = Vec::new();
+    }
+}
+
 static MEMSIZE_BYTES_CACHE: OnceLock<u64> = OnceLock::new();
 
 fn physical_memory_bytes() -> u64 {
@@ -267,6 +298,7 @@ pub struct ExtrasSections {
     pub agents_deep: bool,
     pub network_deep: bool,
     pub ai_tokens: bool,
+    pub audio_deep: bool,
 }
 
 impl ExtrasSections {
@@ -278,6 +310,7 @@ impl ExtrasSections {
             agents_deep: false,
             network_deep: false,
             ai_tokens: false,
+            audio_deep: false,
         }
     }
 
@@ -289,6 +322,7 @@ impl ExtrasSections {
             agents_deep: true,
             network_deep: true,
             ai_tokens: true,
+            audio_deep: true,
         }
     }
 
@@ -299,6 +333,7 @@ impl ExtrasSections {
             && (!req.agents_deep || self.agents_deep)
             && (!req.network_deep || self.network_deep)
             && (!req.ai_tokens || self.ai_tokens)
+            && (!req.audio_deep || self.audio_deep)
     }
 }
 
@@ -377,6 +412,14 @@ impl ExtrasCache {
         snapshot
     }
 
+    pub(super) fn trim_to_pill(&self, keep_agents: bool, keep_ai_tokens: bool) {
+        let mut entry = self.entry.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, scope, snap)) = entry.as_mut() {
+            snap.trim_to_pill_only(keep_agents, keep_ai_tokens);
+            *scope = ExtrasScope::Pill;
+        }
+    }
+
     pub(super) fn invalidate(&self) {
         let mut entry = self.entry.write().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, AtomicOrdering::SeqCst);
@@ -423,12 +466,22 @@ type PillProcesses = (
 static PILL_PROC_CACHE: SwrCache<PillProcesses> = SwrCache::new();
 
 fn sample_pill_processes() -> PillProcesses {
-    let ps = crate::proc_info::fresh_shared_ps_snapshot()
-        .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
-        .or_else(crate::proc_info::shared_ps_snapshot)
-        .unwrap_or_default();
-    let rows = parse_ps_rows(&ps);
-    let agents = if current_enabled_features().agents {
+    let agents_enabled = current_enabled_features().agents;
+    if !agents_enabled {
+        #[cfg(target_os = "macos")]
+        if let Some((cpu_percent, memory_mb)) = crate::proc_info::self_process_cost_native() {
+            return (
+                SelfCostMetrics {
+                    cpu_percent,
+                    memory_mb,
+                },
+                Vec::new(),
+                None,
+            );
+        }
+    }
+    let (rows, sample) = sample_ps_rows_native_or_shared();
+    let agents = if agents_enabled {
         let cached_ports = ports::cached_listening_ports_snapshot();
         developer_tools::detect_ai_agents_fast_from_rows(&rows, &cached_ports)
     } else {
@@ -437,8 +490,36 @@ fn sample_pill_processes() -> PillProcesses {
     (
         parse_self_cost_rows(&rows, std::process::id()),
         agents,
-        Some(process_sample(&ps)),
+        Some(sample),
     )
+}
+
+fn sample_ps_rows_native_or_shared() -> (Vec<PsRow>, Result<u64, ()>) {
+    if let Some(ps) = crate::proc_info::fresh_shared_ps_snapshot() {
+        return (parse_ps_rows(&ps), process_sample(&ps));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(native_rows) = crate::proc_info::native_uid_ps_rows() {
+        let rows: Vec<PsRow> = native_rows
+            .into_iter()
+            .map(|r| PsRow {
+                pid: r.pid,
+                ppid: r.ppid,
+                etime: r.etime,
+                pcpu: r.pcpu,
+                rss_kb: r.rss_kb,
+                comm: r.comm,
+            })
+            .collect();
+        let sample = if rows.is_empty() {
+            Err(())
+        } else {
+            Ok(crate::clock::now_unix_ms())
+        };
+        return (rows, sample);
+    }
+    let ps = crate::proc_info::shared_ps_snapshot().unwrap_or_default();
+    (parse_ps_rows(&ps), process_sample(&ps))
 }
 
 fn process_sample(raw: &str) -> Result<u64, ()> {
@@ -487,6 +568,16 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
     pub(super) fn invalidate(&'static self) {
         if let Some(lock) = self.cell.get() {
             if let Ok(mut guard) = lock.lock() {
+                guard.updated_at = None;
+                guard.in_flight = false;
+            }
+        }
+    }
+
+    pub(super) fn clear(&'static self) {
+        if let Some(lock) = self.cell.get() {
+            if let Ok(mut guard) = lock.lock() {
+                guard.value = T::default();
                 guard.updated_at = None;
                 guard.in_flight = false;
             }
@@ -743,6 +834,19 @@ fn collect_pill_extras_uncached(
     snap
 }
 
+pub fn trim_caches_for_collapsed(keep_ai_tokens: bool, keep_ports: bool) {
+    EXTRAS_CACHE.trim_to_pill(current_enabled_features().agents, keep_ai_tokens);
+    developer_tools::clear_expanded_caches(keep_ai_tokens);
+    storage::clear_expanded_caches();
+    network::clear_expanded_caches();
+    audio::clear_expanded_caches();
+    devices::clear_caches();
+    if !keep_ports {
+        crate::ports::clear_caches();
+    }
+    crate::proc_info::trim_caches();
+}
+
 pub fn collect_system_extras() -> SystemExtrasSnapshot {
     collect_system_extras_scoped(ExtrasSections::all())
 }
@@ -949,6 +1053,25 @@ fn collect_host_section(
     (launch_agents, quick_switches, tokens)
 }
 
+fn resolve_uncached_listening_ports(
+    need_ports: bool,
+    sections: ExtrasSections,
+) -> Vec<ports::ListeningPort> {
+    if !need_ports {
+        return Vec::new();
+    }
+    if sections.agents_deep || sections.containers || sections.network_deep {
+        ports::list_listening_ports_fast().unwrap_or_default()
+    } else {
+        let cached = ports::cached_listening_ports_snapshot();
+        if cached.is_empty() {
+            ports::list_listening_ports_fast().unwrap_or_default()
+        } else {
+            cached
+        }
+    }
+}
+
 fn collect_system_extras_uncached(
     prior: Option<&SystemExtrasSnapshot>,
     sections: ExtrasSections,
@@ -956,29 +1079,30 @@ fn collect_system_extras_uncached(
     let memsize_bytes = physical_memory_bytes();
     let features = current_enabled_features();
     let need_ports = features.ports || features.agents || features.apps;
-    let (native_mem, mut disk, ps_raw, listening_ports) = std::thread::scope(|s| {
-        let disk_handle = s.spawn(sample_root_disk_metrics);
-        let ps_handle = s.spawn(|| {
-            crate::proc_info::fresh_shared_ps_snapshot()
-                .or_else(|| crate::proc_info::user_ps_snapshot_native().map(std::sync::Arc::new))
-                .or_else(crate::proc_info::shared_ps_snapshot)
-                .unwrap_or_default()
-        });
-        let mem = native_sample_memory(memsize_bytes);
-        let ports = if need_ports {
-            ports::list_listening_ports_fast().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let blocking_mode = is_swr_blocking_mode();
+    let (native_mem, mut disk, (ps_rows, ps_sample), listening_ports) = if blocking_mode {
+        std::thread::scope(|s| {
+            let disk_handle = s.spawn(sample_root_disk_metrics);
+            let ps_handle = s.spawn(sample_ps_rows_native_or_shared);
+            let mem = native_sample_memory(memsize_bytes);
+            let ports = resolve_uncached_listening_ports(need_ports, sections);
+            (
+                mem,
+                disk_handle
+                    .join()
+                    .unwrap_or_else(|_| sample_root_disk_metrics()),
+                ps_handle.join().unwrap_or_else(|_| (Vec::new(), Err(()))),
+                ports,
+            )
+        })
+    } else {
         (
-            mem,
-            disk_handle
-                .join()
-                .unwrap_or_else(|_| sample_root_disk_metrics()),
-            ps_handle.join().unwrap_or_default(),
-            ports,
+            native_sample_memory(memsize_bytes),
+            sample_root_disk_metrics(),
+            sample_ps_rows_native_or_shared(),
+            resolve_uncached_listening_ports(need_ports, sections),
         )
-    });
+    };
 
     let memory = native_mem.unwrap_or_else(|| {
         let vm = cmd_stdout("/usr/bin/vm_stat", &[]).unwrap_or_default();
@@ -986,7 +1110,6 @@ fn collect_system_extras_uncached(
         sample_memory(&vm, &swap)
     });
 
-    let ps_rows = parse_ps_rows(&ps_raw);
     let self_cost = parse_self_cost_rows(&ps_rows, std::process::id());
     // In blocking CLI/MCP mode the SWR collectors run synchronously, so
     // fanning them out bounds the cold path by the slowest probe. In GUI mode
@@ -1018,7 +1141,11 @@ fn collect_system_extras_uncached(
                         Vec::new()
                     },
                     if features.volume {
-                        audio::collect_audio_snapshot_from_rows(&ps_rows)
+                        audio::collect_audio_snapshot_scoped(
+                            &ps_rows,
+                            sections.audio_deep,
+                            prior.map(|p| &p.audio),
+                        )
                     } else {
                         AudioSnapshot::default()
                     },
@@ -1043,7 +1170,11 @@ fn collect_system_extras_uncached(
             let host_h = s.spawn(|| {
                 collect_host_section(&features, sections.system_host, sections.ai_tokens, prior)
             });
-            let power = devices::collect_silicon_power_and_pressure();
+            let power = if sections.system_host {
+                devices::collect_silicon_power_and_pressure()
+            } else {
+                devices::collect_package_watts_and_pressure(prior.map(|p| &p.silicon_power))
+            };
             (
                 storage_h.join().unwrap_or_default(),
                 procs_h.join().unwrap_or_default(),
@@ -1067,7 +1198,11 @@ fn collect_system_extras_uncached(
                 Vec::new()
             },
             if features.volume {
-                audio::collect_audio_snapshot_from_rows(&ps_rows)
+                audio::collect_audio_snapshot_scoped(
+                    &ps_rows,
+                    sections.audio_deep,
+                    prior.map(|p| &p.audio),
+                )
             } else {
                 AudioSnapshot::default()
             },
@@ -1078,7 +1213,11 @@ fn collect_system_extras_uncached(
             memsize_bytes,
             prior,
         );
-        let power_res = devices::collect_silicon_power_and_pressure();
+        let power_res = if sections.system_host {
+            devices::collect_silicon_power_and_pressure()
+        } else {
+            devices::collect_package_watts_and_pressure(prior.map(|p| &p.silicon_power))
+        };
         let runtimes_res =
             collect_runtimes_section(&features, sections.agents_deep, sections.containers, prior);
         let host_res =
@@ -1100,7 +1239,7 @@ fn collect_system_extras_uncached(
     } else {
         Vec::new()
     };
-    let agent_sample = features.agents.then(|| process_sample(&ps_raw));
+    let agent_sample = features.agents.then_some(ps_sample);
     PILL_PROC_CACHE.store((self_cost.clone(), agents.clone(), agent_sample));
 
     SystemExtrasSnapshot {
@@ -1564,5 +1703,76 @@ Pages occupied by compressor:                 131072.
         assert!(ExtrasScope::Full.satisfies(ExtrasScope::Scoped(sys)));
         assert!(ExtrasScope::Full.satisfies(ExtrasScope::Scoped(net)));
         assert!(!ExtrasScope::Pill.satisfies(ExtrasScope::Scoped(home)));
+    }
+
+    #[test]
+    fn trim_to_pill_only_preserves_pill_and_alert_fields_while_releasing_heavy_tabs() {
+        let mut snap = default_extras_snapshot(32 * 1024 * 1024 * 1024);
+        snap.memory.used_gb = 18.4;
+        snap.disk.free_gb = 120.5;
+        snap.silicon_power.package_watts = 14.2;
+        snap.network.rx_bytes_per_sec = 42_000.0;
+        snap.audio.mic_in_use_by = Some("zoom.us".into());
+        snap.audio.input_muted = true;
+        snap.audio.camera_in_use = true;
+        snap.caches.push(RebuildableCacheItem {
+            id: "cargo".into(),
+            label: "Cargo target".into(),
+            path: "/tmp/target".into(),
+            size_mb: 1024.0,
+            age_days: 3,
+        });
+        snap.containers.push(ContainerItem {
+            id: "c1".into(),
+            name: "db".into(),
+            image: "postgres".into(),
+            status: "running".into(),
+            ports: "5432".into(),
+            runtime: "docker".into(),
+        });
+        snap.agents.push(AgentSessionItem {
+            session_id: "s1".into(),
+            agent_name: "Claude".into(),
+            primary_pid: 42,
+            process_count: 1,
+            status: "active".into(),
+            cpu_percent: 4.5,
+            memory_mb: 120.0,
+            uptime: "12s".into(),
+            ports: vec![3000],
+            children: Vec::new(),
+            project_path: Some("/tmp".into()),
+            git_branch: None,
+            last_tool: None,
+        });
+        snap.ai_token_usage.window_5h_tokens = 150_000;
+        snap.ai_token_usage.estimated_cost_usd_1h = 1.25;
+        snap.ai_token_usage.by_model.push(AiModelUsageBreakdown {
+            model: "sonnet".into(),
+            tokens_24h: 150_000,
+            cost_usd_24h: 1.25,
+        });
+
+        let mut keep_alerts = snap.clone();
+        keep_alerts.trim_to_pill_only(true, true);
+        assert_eq!(keep_alerts.memory.used_gb, 18.4);
+        assert_eq!(keep_alerts.disk.free_gb, 120.5);
+        assert_eq!(keep_alerts.silicon_power.package_watts, 14.2);
+        assert_eq!(keep_alerts.network.rx_bytes_per_sec, 42_000.0);
+        assert_eq!(keep_alerts.audio.mic_in_use_by.as_deref(), Some("zoom.us"));
+        assert!(keep_alerts.audio.input_muted);
+        assert!(keep_alerts.audio.camera_in_use);
+        assert_eq!(keep_alerts.agents.len(), 1);
+        assert_eq!(keep_alerts.ai_token_usage.window_5h_tokens, 150_000);
+        assert_eq!(keep_alerts.ai_token_usage.estimated_cost_usd_1h, 1.25);
+        assert!(keep_alerts.caches.is_empty());
+        assert!(keep_alerts.containers.is_empty());
+        assert!(keep_alerts.ai_token_usage.by_model.is_empty());
+
+        let mut drop_all = snap;
+        drop_all.trim_to_pill_only(false, false);
+        assert!(drop_all.agents.is_empty());
+        assert_eq!(drop_all.ai_token_usage.window_5h_tokens, 0);
+        assert!(drop_all.caches.is_empty());
     }
 }

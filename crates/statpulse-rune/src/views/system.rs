@@ -678,8 +678,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         }
         let copy_brew = el()
             .key("sys-brew-copy")
+            .label("Copy brew upgrade command")
             .px(8.0)
-            .py(4.0)
+            .py(5.0)
             .radius(if palette.pill_buttons { 999.0 } else { 6.0 })
             .fill(palette.accent.alpha(0.18))
             .border(1.0, palette.accent)

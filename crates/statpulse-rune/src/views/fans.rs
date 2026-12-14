@@ -216,7 +216,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         ));
 
     let samples = &data.history_samples;
-    let x_labels: Vec<String> = (0..samples.len()).map(|i| format!("#{i}")).collect();
+    let x_labels = format_history_axis_labels(samples);
     let cpu_series: Vec<f32> = samples.iter().map(|p| p.temp as f32).collect();
     let gpu_series: Vec<f32> = samples.iter().map(|p| p.gpu_pct as f32).collect();
 
@@ -837,14 +837,68 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         .child(sensors_card)
 }
 
+fn format_history_axis_labels(
+    samples: &[statpulse_core::telemetry_history::HistorySample],
+) -> Vec<String> {
+    let latest_ms = samples.last().map(|s| s.ts_ms).unwrap_or(0);
+    samples
+        .iter()
+        .map(|sample| {
+            let age_secs = latest_ms.saturating_sub(sample.ts_ms) / 1000;
+            if age_secs == 0 {
+                "Now".into()
+            } else if age_secs < 60 {
+                format!("-{age_secs}s")
+            } else if age_secs < 3600 {
+                format!("-{}m", (age_secs + 30) / 60)
+            } else if age_secs < 86_400 {
+                format!("-{}h", (age_secs + 1800) / 3600)
+            } else {
+                format!("-{}d", (age_secs + 43_200) / 86_400)
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use statpulse_core::telemetry_history::HistorySample;
+
+    fn sample_at(ts_ms: u64) -> HistorySample {
+        HistorySample {
+            ts_ms,
+            temp: 55.0,
+            cpu: 25.0,
+            mem_pct: 50.0,
+            fan_rpm: 1800.0,
+            sys_power: 12.0,
+            gpu_pct: 10.0,
+            net_down_kbps: None,
+            net_up_kbps: None,
+        }
+    }
 
     #[test]
     fn rule_bounds_rejects_inverted_temperatures_or_fan_percentages() {
         assert!(validate_rule_bounds(50.0, 80.0, 20, 90).is_ok());
         assert!(validate_rule_bounds(80.0, 80.0, 20, 90).is_err());
         assert!(validate_rule_bounds(50.0, 80.0, 80, 40).is_err());
+    }
+
+    #[test]
+    fn formats_thermal_history_x_labels_as_relative_ages() {
+        let latest = 1_000_000_000_u64;
+        let samples = vec![
+            sample_at(latest - 2 * 86_400 * 1000),
+            sample_at(latest - 3 * 3600 * 1000),
+            sample_at(latest - 120 * 1000),
+            sample_at(latest - 15 * 1000),
+            sample_at(latest),
+        ];
+        assert_eq!(
+            format_history_axis_labels(&samples),
+            vec!["-2d", "-3h", "-2m", "-15s", "Now"]
+        );
     }
 }

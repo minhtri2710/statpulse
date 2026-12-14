@@ -22,32 +22,38 @@ static RAW_PORTS_CACHE: PortsCache = OnceLock::new();
 static PID_METADATA_CACHE: OnceLock<Mutex<HashMap<u32, PidMetadata>>> = OnceLock::new();
 static PID_CWD_CACHE: OnceLock<Mutex<HashMap<u32, Option<String>>>> = OnceLock::new();
 
-pub fn invalidate_ports_cache() {
-    if let Some(cache) = LISTENING_PORTS_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = None;
-        }
-    }
-    if let Some(cache) = FAST_PORTS_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = None;
-        }
-    }
-    if let Some(cache) = RAW_PORTS_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = None;
+fn clear_ports_caches_inner(shrink: bool) {
+    for cache in [&LISTENING_PORTS_CACHE, &FAST_PORTS_CACHE, &RAW_PORTS_CACHE] {
+        if let Some(cell) = cache.get() {
+            if let Ok(mut guard) = cell.lock() {
+                *guard = None;
+            }
         }
     }
     if let Some(cache) = PID_METADATA_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.clear();
+            if shrink {
+                guard.shrink_to_fit();
+            }
         }
     }
     if let Some(cache) = PID_CWD_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.clear();
+            if shrink {
+                guard.shrink_to_fit();
+            }
         }
     }
+}
+
+pub fn invalidate_ports_cache() {
+    clear_ports_caches_inner(false);
+}
+
+pub fn clear_caches() {
+    clear_ports_caches_inner(true);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,7 +247,11 @@ mod native_ports {
     }
 
     pub(super) fn list_listening_ports_native() -> Option<Vec<ListeningPort>> {
-        let pids = crate::proc_info::list_all_pids()?;
+        let pids = if unsafe { libc::geteuid() } == 0 {
+            crate::proc_info::list_all_pids()?
+        } else {
+            crate::proc_info::list_uid_pids()?
+        };
         let mut ports: BTreeMap<(u16, u32), ListeningPort> = BTreeMap::new();
         let mut fd_buf: Vec<libc::proc_fdinfo> = Vec::with_capacity(512);
         let sfi_size = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
@@ -480,6 +490,11 @@ pub fn cached_pid_cwds() -> HashMap<u32, Option<String>> {
 
 pub fn enrich_listening_ports(list: &mut [ListeningPort]) {
     if list.is_empty() {
+        if let Some(pid_cache) = PID_METADATA_CACHE.get() {
+            if let Ok(mut guard) = pid_cache.lock() {
+                guard.clear();
+            }
+        }
         return;
     }
 

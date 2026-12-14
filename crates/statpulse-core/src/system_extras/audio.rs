@@ -65,6 +65,12 @@ static NOW_PLAYING_CACHE: SwrCache<Option<NowPlayingItem>> = SwrCache::new();
 
 static AUDIO_MIXER_CACHE: SwrCache<Vec<AppAudioItem>> = SwrCache::new();
 
+pub(super) fn clear_expanded_caches() {
+    AUDIO_DEVICES_CACHE.clear();
+    AUDIO_MIXER_CACHE.clear();
+    NOW_PLAYING_CACHE.clear();
+}
+
 static SAVED_INPUT_GAIN: Mutex<u8> = Mutex::new(75);
 static DUCKED_APP_VOLUMES: Mutex<Vec<(u32, u32, f32)>> = Mutex::new(Vec::new());
 
@@ -402,7 +408,11 @@ fn read_app_audio_sessions_uncached() -> Vec<AppAudioItem> {
         .collect()
 }
 
-pub(super) fn collect_audio_snapshot_from_rows(rows: &[PsRow]) -> AudioSnapshot {
+pub(super) fn collect_audio_snapshot_scoped(
+    rows: &[PsRow],
+    deep: bool,
+    prior: Option<&AudioSnapshot>,
+) -> AudioSnapshot {
     let (output_volume, input_volume, output_muted, input_muted) = AUDIO_VOLUME_CACHE
         .get_or_refresh(
             Duration::from_secs(3),
@@ -410,15 +420,28 @@ pub(super) fn collect_audio_snapshot_from_rows(rows: &[PsRow]) -> AudioSnapshot 
         )
         .unwrap_or((50, 50, false, false));
 
-    let (output_devices, input_devices) =
-        AUDIO_DEVICES_CACHE.get_or_refresh(Duration::from_secs(3), read_audio_devices_uncached);
+    let (output_devices, input_devices) = if deep {
+        AUDIO_DEVICES_CACHE.get_or_refresh(Duration::from_secs(3), read_audio_devices_uncached)
+    } else if let Some(p) = prior {
+        (p.output_devices.clone(), p.input_devices.clone())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let (mic_in_use_by, camera_in_use) = collect_av_privacy();
     let now_playing = collect_now_playing_from_rows(rows);
-    let mixer_supported = crate::macos_bridge::audio_mixer_supported();
-    let app_sessions = if mixer_supported {
-        AUDIO_MIXER_CACHE.get_or_refresh(Duration::from_secs(5), read_app_audio_sessions_uncached)
+    let (mixer_supported, app_sessions) = if deep {
+        let supported = crate::macos_bridge::audio_mixer_supported();
+        let sessions = if supported {
+            AUDIO_MIXER_CACHE
+                .get_or_refresh(Duration::from_secs(5), read_app_audio_sessions_uncached)
+        } else {
+            Vec::new()
+        };
+        (supported, sessions)
+    } else if let Some(p) = prior {
+        (p.mixer_supported, p.app_sessions.clone())
     } else {
-        Vec::new()
+        (false, Vec::new())
     };
     AudioSnapshot {
         output_volume,

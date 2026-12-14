@@ -134,6 +134,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 .child(
                     row()
                         .key("ports-filter-chips")
+                        .w_full()
+                        .min_w(0.0)
                         .flex_wrap()
                         .gap(4.0)
                         .child(action_chip(

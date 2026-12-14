@@ -303,17 +303,14 @@ fn fnv1a_icon(rgba: &[u8], w: u32, h: u32, template: bool) -> u64 {
     }
 }
 
-pub fn sync_tray_presentation(
+pub fn apply_tray_presentation(
     tray: &Tray,
-    data: &LiveData,
+    presentation: menu_bar::MenuBarPresentation,
+    keep_awake_active: bool,
     last_icon_hash: &AtomicU64,
     last_title: &Mutex<Option<String>>,
 ) {
-    let Some(snapshot) = &data.telemetry else {
-        return;
-    };
-    let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
-    let tray_title = if data.awake.keep_awake_active {
+    let tray_title = if keep_awake_active {
         if presentation.title.is_empty() {
             "☕".to_string()
         } else {
@@ -352,6 +349,25 @@ pub fn sync_tray_presentation(
             let _ = tray.set_icon(default_tray_icon());
         }
     }
+}
+
+pub fn sync_tray_presentation(
+    tray: &Tray,
+    data: &LiveData,
+    last_icon_hash: &AtomicU64,
+    last_title: &Mutex<Option<String>>,
+) {
+    let Some(snapshot) = &data.telemetry else {
+        return;
+    };
+    let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
+    apply_tray_presentation(
+        tray,
+        presentation,
+        data.awake.keep_awake_active,
+        last_icon_hash,
+        last_title,
+    );
 }
 
 pub fn build_tray(
@@ -526,6 +542,7 @@ pub(crate) fn toggle_popover_window(
     let currently_visible = app_handle.is_visible();
     if currently_visible {
         runtime.window_visible.store(false, Ordering::SeqCst);
+        runtime.trim_collapsed_memory();
         if let Ok(guard) = tray_slot.lock()
             && let Some(tray) = guard.as_ref()
         {

@@ -121,6 +121,13 @@ static PING_CACHE: SwrCache<PingTuple> = SwrCache::new();
 
 static SSH_TUNNELS_CACHE: SwrCache<Sampled<Vec<SshTunnelItem>>> = SwrCache::new();
 
+pub(super) fn clear_expanded_caches() {
+    WIFI_CACHE.clear();
+    TAILSCALE_CACHE.clear();
+    TOP_NET_APPS_CACHE.clear();
+    SSH_TUNNELS_CACHE.clear();
+}
+
 fn sampled<T: Default>(reading: Option<T>) -> Sampled<T> {
     match reading {
         Some(value) => (value, Some(Ok(crate::clock::now_unix_ms()))),

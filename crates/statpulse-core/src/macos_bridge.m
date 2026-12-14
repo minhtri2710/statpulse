@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <math.h>
 #include <signal.h>
@@ -2134,14 +2135,15 @@ int sp_is_display_asleep_or_locked(void) {
     if (!session) {
         return 0;
     }
-    int locked = 0;
-    @autoreleasepool {
-        NSDictionary *dict = (__bridge NSDictionary *)session;
-        id val = dict[@"CGSSessionScreenIsLocked"];
-        if ([val respondsToSelector:@selector(boolValue)] && [val boolValue]) {
-            locked = 1;
-        }
-    }
+    CFTypeRef val = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    int locked =
+        (val && CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)val))
+            ? 1
+            : 0;
     CFRelease(session);
     return locked;
+}
+
+void sp_release_heap_pressure(void) {
+    malloc_zone_pressure_relief(NULL, 0);
 }

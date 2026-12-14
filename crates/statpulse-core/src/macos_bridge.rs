@@ -313,6 +313,7 @@ mod native {
             max_count: c_int,
         ) -> c_int;
         fn sp_is_display_asleep_or_locked() -> c_int;
+        fn sp_release_heap_pressure();
     }
 
     pub fn sample_apple_silicon_metrics() -> Option<AppleSiliconMetrics> {
@@ -698,6 +699,10 @@ mod native {
     pub fn is_display_asleep_or_locked() -> bool {
         unsafe { sp_is_display_asleep_or_locked() != 0 }
     }
+
+    pub fn release_heap_pressure() {
+        unsafe { sp_release_heap_pressure() }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -811,6 +816,8 @@ mod native {
     pub fn is_display_asleep_or_locked() -> bool {
         false
     }
+
+    pub fn release_heap_pressure() {}
 }
 
 pub use native::{
@@ -821,6 +828,6 @@ pub use native::{
     post_user_notification, read_native_apfs_space, read_native_thermal_pressure, read_native_wifi,
     read_now_playing_mediaremote, read_proc_rusage, read_quick_switch_state_native,
     rebind_audio_taps_to_default_output, register_global_hotkey, register_mic_mute_hotkey,
-    sample_apple_silicon_metrics, set_app_audio_volume, set_default_audio_device,
-    set_input_mute_native, set_native_audio_volume,
+    release_heap_pressure, sample_apple_silicon_metrics, set_app_audio_volume,
+    set_default_audio_device, set_input_mute_native, set_native_audio_volume,
 };

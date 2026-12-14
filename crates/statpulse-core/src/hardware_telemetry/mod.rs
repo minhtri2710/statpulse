@@ -4,7 +4,7 @@ pub mod snapshot;
 
 use adapters::{
     iokit::{IokitAdapter, IokitTrayAdapter},
-    process::ProcessAdapter,
+    process::{ProcessAdapter, ProcessLightAdapter},
     smc::{SmcAdapter, SmcMetricsAdapter, SmcTrayAdapter},
 };
 use contract::{
@@ -15,6 +15,12 @@ use snapshot::{HardwareTelemetry, IokitTelemetryAdapter, ProcessTelemetryAdapter
 impl ProcessTelemetryAdapter for ProcessAdapter {
     fn top_processes(&self) -> Availability<Vec<ProcessReading>> {
         ProcessAdapter::top_processes()
+    }
+}
+
+impl ProcessTelemetryAdapter for ProcessLightAdapter {
+    fn top_processes(&self) -> Availability<Vec<ProcessReading>> {
+        ProcessAdapter::top_processes_scoped(false)
     }
 }
 
@@ -62,6 +68,23 @@ pub fn capture_now(fan_actuation_status: FanActuationStatus) -> HardwareTelemetr
 /// skips spawning `/bin/ps` while the UI is hidden.
 pub fn capture_tray_now(fan_actuation_status: FanActuationStatus) -> HardwareTelemetrySnapshot {
     HardwareTelemetry::new(SmcTrayAdapter, IokitTrayAdapter, CachedOnlyProcessAdapter)
+        .capture(fan_actuation_status, crate::clock::now_unix_ms())
+}
+
+/// Expanded UI tick capture: reuses `SmcTrayAdapter` (live CPU/GPU + 4.5s chassis
+/// cache) and `IokitTrayAdapter` (4.5s battery cache) while reading live processes.
+pub fn capture_tray_with_procs_now(
+    fan_actuation_status: FanActuationStatus,
+) -> HardwareTelemetrySnapshot {
+    HardwareTelemetry::new(SmcTrayAdapter, IokitTrayAdapter, ProcessAdapter)
+        .capture(fan_actuation_status, crate::clock::now_unix_ms())
+}
+
+/// Expanded non-Apps tick capture: reads live UID process CPU/RSS without `proc_pid_rusage`.
+pub fn capture_tray_with_light_procs_now(
+    fan_actuation_status: FanActuationStatus,
+) -> HardwareTelemetrySnapshot {
+    HardwareTelemetry::new(SmcTrayAdapter, IokitTrayAdapter, ProcessLightAdapter)
         .capture(fan_actuation_status, crate::clock::now_unix_ms())
 }
 

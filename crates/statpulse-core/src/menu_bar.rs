@@ -428,6 +428,36 @@ pub fn render_menu_bar(
     }
 }
 
+pub type DynamicIslandTrayKey = (u8, [u8; 4], bool, bool);
+
+fn quantized_dynamic_island_load_step(cpu_celsius: Option<f64>) -> u8 {
+    let load = cpu_celsius
+        .map(|c| ((c as f32 - 35.0) / 55.0).clamp(0.2, 1.0))
+        .unwrap_or(0.4);
+    (load * 10.0).round() as u8
+}
+
+pub fn dynamic_island_tray_key(
+    snapshot: &HardwareTelemetrySnapshot,
+    preferences: &ApplicationPreferences,
+    keep_awake_active: bool,
+) -> Option<DynamicIslandTrayKey> {
+    if preferences.layout_density != LayoutDensity::DynamicIsland {
+        return None;
+    }
+    let cpu_celsius = match &snapshot.temperatures {
+        Availability::Available { value } => value.cpu_celsius,
+        _ => None,
+    };
+    let (accent, is_template) = resolve_accent_and_template(cpu_celsius, preferences);
+    Some((
+        quantized_dynamic_island_load_step(cpu_celsius),
+        accent,
+        is_template,
+        keep_awake_active,
+    ))
+}
+
 fn render_dynamic_island_menu_icon(
     cpu_celsius: Option<f64>,
     accent: [u8; 4],
@@ -441,10 +471,7 @@ fn render_dynamic_island_menu_icon(
 
     // Quantized so sub-degree jitter yields an identical bitmap and the tray
     // icon hash dedup skips the PNG encode + AppKit redraw.
-    let load = cpu_celsius
-        .map(|c| ((c as f32 - 35.0) / 55.0).clamp(0.2, 1.0))
-        .unwrap_or(0.4);
-    let load = (load * 10.0).round() / 10.0;
+    let load = quantized_dynamic_island_load_step(cpu_celsius) as f32 / 10.0;
     let draw_bar = |c: &mut Canvas, x: f32, h: f32| {
         let y = 18.0 - h / 2.0;
         c.fill_round_rect(x, y, 2.2, h, 1.1, accent);
@@ -1306,5 +1333,40 @@ mod tests {
             .icon_rgba
             .expect("dynamic island renders capsule icon");
         assert_eq!((w, h), (40, ICON_HEIGHT));
+    }
+
+    #[test]
+    fn dynamic_island_tray_key_absorbs_substep_jitter_and_tracks_visual_changes() {
+        let prefs = ApplicationPreferences {
+            layout_density: LayoutDensity::DynamicIsland,
+            ..Default::default()
+        };
+        let comfy = ApplicationPreferences::default();
+        assert_eq!(
+            dynamic_island_tray_key(&sample_snapshot(50.0, 0), &comfy, false),
+            None
+        );
+
+        let k50 = dynamic_island_tray_key(&sample_snapshot(50.0, 0), &prefs, false).unwrap();
+        let k51 = dynamic_island_tray_key(&sample_snapshot(51.0, 0), &prefs, false).unwrap();
+        assert_eq!(k50, k51);
+        assert_eq!(
+            render_menu_bar(&sample_snapshot(50.0, 0), &prefs, &[]),
+            render_menu_bar(&sample_snapshot(51.0, 0), &prefs, &[])
+        );
+
+        let k65_warm = dynamic_island_tray_key(&sample_snapshot(65.0, 0), &prefs, false).unwrap();
+        assert_ne!(k65_warm, k50);
+
+        let k_awake = dynamic_island_tray_key(&sample_snapshot(50.0, 0), &prefs, true).unwrap();
+        assert_ne!(k_awake, k50);
+
+        let look_prefs = ApplicationPreferences {
+            popover_look: PopoverLook::Neon,
+            ..prefs
+        };
+        let k_neon =
+            dynamic_island_tray_key(&sample_snapshot(50.0, 0), &look_prefs, false).unwrap();
+        assert_ne!(k_neon, k50);
     }
 }

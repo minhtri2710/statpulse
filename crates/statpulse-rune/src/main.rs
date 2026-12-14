@@ -155,6 +155,11 @@ fn main() {
     .release_gpu_when_closed()
     .wheel_glide(true)
     .trackpad_momentum(true)
+    .on_focus(|s, focused, _| {
+        if !focused && s.cmd_palette_open {
+            views::command_palette::close(s);
+        }
+    })
     .on_open_url(deep_link::open)
     .on_window(move |window| {
         if let Some(rt) = &window_rt {
@@ -190,11 +195,7 @@ fn main() {
         ..Default::default()
     })
     .on_close_request(|s, _tx| {
-        s.window_visible = false;
-        if let Some(rt) = &s.runtime {
-            rt.window_visible
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        }
+        s.hide_normal_window();
         CloseResponse::Close
     });
 
@@ -222,9 +223,10 @@ fn main() {
         );
         rt.attach_island(island_handle.clone());
         let ih_for_state = island_handle.clone();
-        island_handle.update(move |st, _| {
+        island_handle.update(move |st, tx| {
             st.island_handle = Some(ih_for_state);
             if open_on_launch && is_island_mode {
+                tx.animated();
                 st.expand_island();
             }
         });

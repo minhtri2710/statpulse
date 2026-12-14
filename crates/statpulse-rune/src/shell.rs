@@ -115,23 +115,58 @@ impl AppState {
         }
     }
 
+    pub fn is_island_expanding(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_island_expanding())
+    }
+
+    pub fn has_pending_action(&self) -> bool {
+        self.pending_action.is_some()
+    }
+
     pub fn expand_island(&mut self) {
-        self.island_expanded = true;
-        if let Some(h) = &self.island_handle {
-            h.request_keys();
-        }
-        if let Some(rt) = &self.runtime {
-            rt.set_island_expanded(true);
+        let expand_now = self
+            .runtime
+            .as_ref()
+            .is_none_or(|rt| rt.begin_island_expand());
+        if expand_now {
+            if let Some(rt) = &self.runtime {
+                self.live = rt.snapshot_live();
+            }
+            self.island_expanded = true;
+            if let Some(h) = &self.island_handle {
+                h.request_keys();
+            }
         }
     }
 
     pub fn collapse_island(&mut self) {
         self.island_expanded = false;
+        views::command_palette::close(self);
+        self.pending_action = None;
         if let Some(h) = &self.island_handle {
             h.release_keys();
         }
         if let Some(rt) = &self.runtime {
-            rt.set_island_expanded(false);
+            rt.begin_island_collapse();
+        }
+    }
+
+    pub fn toggle_command_palette(&mut self) {
+        self.cmd_palette_open = !self.cmd_palette_open;
+        self.cmd_selected_idx = 0;
+        if self.cmd_palette_open
+            && let Some(h) = &self.island_handle
+        {
+            h.request_keys();
+        }
+    }
+
+    fn open_pending_action(&mut self, action: PendingAction) {
+        self.pending_action = Some(action);
+        if let Some(h) = &self.island_handle {
+            h.request_keys();
         }
     }
 
@@ -171,7 +206,7 @@ impl AppState {
     }
 
     pub fn start_dust_blast(&mut self) {
-        self.pending_action = Some(PendingAction::DustBlast);
+        self.open_pending_action(PendingAction::DustBlast);
     }
 
     pub fn cancel_dust_blast(&mut self) {
@@ -282,7 +317,7 @@ impl AppState {
     }
 
     pub fn cleanup_orphaned_dev_servers(&mut self) {
-        self.pending_action = Some(PendingAction::CleanOrphans);
+        self.open_pending_action(PendingAction::CleanOrphans);
     }
 
     pub fn terminate_process(&mut self, pid: u32, name: impl Into<String>) {
@@ -297,7 +332,7 @@ impl AppState {
         } else {
             None
         };
-        self.pending_action = Some(PendingAction::StopProcess {
+        self.open_pending_action(PendingAction::StopProcess {
             pid,
             name: name.into(),
             target,
@@ -536,6 +571,20 @@ impl AppState {
         self.live.update_ready_version = None;
         self.spawn_rt(move |rt| rt.discard_update(&v));
     }
+
+    pub fn trim_ui_live_memory(&mut self) {
+        crate::runtime::trim_live_data_to_pill(&mut self.live);
+        statpulse_core::macos_bridge::release_heap_pressure();
+    }
+
+    pub fn hide_normal_window(&mut self) {
+        self.window_visible = false;
+        if let Some(rt) = &self.runtime {
+            rt.window_visible.store(false, Ordering::SeqCst);
+            rt.trim_collapsed_memory();
+        }
+        self.trim_ui_live_memory();
+    }
 }
 
 fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
@@ -626,6 +675,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
     // Left vertical navigation rail
     let brand_badge = row()
         .key("rail-brand")
+        .label("StatPulse Home")
         .size(28.0, 28.0)
         .center()
         .radius(8.0)
@@ -797,9 +847,10 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         header_right = header_right.child(
             row()
                 .key("hdr-awake-chip")
+                .label("Keep Awake active — open Awake tab")
                 .gap(3.0)
                 .px(6.0)
-                .py(3.0)
+                .py(4.0)
                 .radius(999.0)
                 .fill(palette.warn.alpha(0.18))
                 .border(1.0, palette.warn.alpha(0.45))
@@ -852,6 +903,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
         .child(
             row()
                 .key("btn-cycle-policy")
+                .label("Cycle thermal policy")
                 .px(SPACE_MD)
                 .min_h(CONTROL_HEIGHT)
                 .center()
@@ -879,10 +931,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
             "Command Palette",
             [HelpKey::cmd(), HelpKey::text("K")],
             &palette,
-            |s, _| {
-                s.cmd_palette_open = !s.cmd_palette_open;
-                s.cmd_selected_idx = 0;
-            },
+            |s, _| s.toggle_command_palette(),
         ))
         .child(header_icon_button(
             "btn-refresh",
@@ -909,10 +958,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                 [HelpKey::text("Esc")],
                 &palette,
                 |s, tx| {
-                    s.window_visible = false;
-                    if let Some(rt) = &s.runtime {
-                        rt.window_visible.store(false, Ordering::SeqCst);
-                    }
+                    s.hide_normal_window();
                     tx.close_window();
                 },
             )
@@ -951,7 +997,7 @@ pub fn render_workspace(s: &AppState, is_island_host: bool) -> El {
                         }),
                 )
                 .child(
-                    text(active_tab.title())
+                    text(active_tab.label())
                         .key("shell-title")
                         .min_w(0.0)
                         .shrink()
@@ -1208,9 +1254,10 @@ pub fn render_island_workspace(s: &AppState) -> El {
 
     let live_activity_pill = row()
         .key("di-live-activity")
+        .label("Live Activity — jump to view")
         .gap(5.0)
         .px(8.0)
-        .py(3.5)
+        .py(4.5)
         .radius(999.0)
         .fill(rgba(255, 255, 255, 0.08))
         .hover(rgba(255, 255, 255, 0.14))
@@ -1366,10 +1413,7 @@ pub fn render_island_workspace(s: &AppState) -> El {
             "Command Palette",
             [HelpKey::cmd(), HelpKey::text("K")],
             &palette,
-            |s, _| {
-                s.cmd_palette_open = !s.cmd_palette_open;
-                s.cmd_selected_idx = 0;
-            },
+            |s, _| s.toggle_command_palette(),
         ))
         .child(header_icon_button(
             "di-btn-collapse",
@@ -1555,6 +1599,9 @@ pub fn render_island_workspace_host(s: &AppState) -> El {
     };
 
     if let Some(card_el) = modal_card {
+        // Scope modals to `"island-workspace-host"` so `island-morph-shell` stays allowed
+        // and `OverlayInput::Regions` keeps full hit-test coverage for clicks & backdrop dismissal.
+        let card_el = card_el.modal_scope("island-workspace-host").hit();
         let backdrop = el()
             .key("di-modal-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1761,6 +1808,9 @@ pub fn render_workspace_host(s: &AppState, is_island_host: bool) -> El {
     };
 
     if let Some(card_el) = modal_card {
+        // Scope modals to `"island-workspace-host"` so `island-morph-shell` stays allowed
+        // and `OverlayInput::Regions` keeps full hit-test coverage for clicks & backdrop dismissal.
+        let card_el = card_el.modal_scope("island-workspace-host").hit();
         let backdrop = el()
             .key("modal-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1831,17 +1881,13 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.island_expanded {
                 s.collapse_island();
             } else {
-                s.window_visible = false;
-                if let Some(rt) = &s.runtime {
-                    rt.window_visible.store(false, Ordering::SeqCst);
-                }
+                s.hide_normal_window();
                 tx.close_window();
             }
             true
         }
         Key::Command('k') | Key::Command('p') => {
-            s.cmd_palette_open = !s.cmd_palette_open;
-            s.cmd_selected_idx = 0;
+            s.toggle_command_palette();
             true
         }
         Key::Command(',') => {
@@ -1872,10 +1918,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else if s.island_expanded {
                 s.collapse_island();
             } else {
-                s.window_visible = false;
-                if let Some(rt) = &s.runtime {
-                    rt.window_visible.store(false, Ordering::SeqCst);
-                }
+                s.hide_normal_window();
                 tx.close_window();
             }
             true

@@ -60,6 +60,12 @@ static CACHE_SCAN_CACHE: SwrCache<Vec<RebuildableCacheItem>> = SwrCache::new();
 static APFS_SNAPSHOT_CACHE: SwrCache<u32> = SwrCache::new();
 static PURGEABLE_BYTES_CACHE: SwrCache<u64> = SwrCache::new();
 
+pub(super) fn clear_expanded_caches() {
+    HOMEBREW_OUTDATED_CACHE.clear();
+    CACHE_SCAN_CACHE.clear();
+    SSD_HEALTH_CACHE.clear();
+}
+
 static WORKSPACE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_workspace_roots(roots: Vec<String>) {

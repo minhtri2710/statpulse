@@ -36,6 +36,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         looks_grid = looks_grid.child(
             row()
                 .key(format!("design-look-{look:?}"))
+                .label(format!("Switch popover look to {name}"))
                 .min_w(0.0)
                 .gap(6.0)
                 .px(SPACE_MD)
@@ -154,6 +155,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         let active = prefs.menu_bar_style == style;
         styles_grid = styles_grid.child(
             el().key(format!("design-mbs-{id}"))
+                .label(format!("Switch menu bar style to {label}"))
                 .min_w(0.0)
                 .center_y()
                 .px(SPACE_MD)

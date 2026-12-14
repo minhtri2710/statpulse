@@ -925,6 +925,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         );
         let copy_btn = el()
             .key("home-health-copy")
+            .label("Copy Health Report Markdown")
             .px(8.0)
             .py(4.0)
             .radius(if palette.pill_buttons { 999.0 } else { 6.0 })

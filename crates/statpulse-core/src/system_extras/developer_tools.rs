@@ -186,6 +186,20 @@ static AI_TOKENS_CACHE: SwrCache<AiTokenUsageSummary> = SwrCache::new();
 
 static WORKTREES_CACHE: SwrCache<Vec<GitWorktreeItem>> = SwrCache::new();
 
+pub(super) fn clear_expanded_caches(keep_ai_tokens: bool) {
+    OLLAMA_CACHE.clear();
+    CONTAINER_CACHE.clear();
+    LAUNCH_AGENTS_CACHE.clear();
+    WORKTREES_CACHE.clear();
+    if !keep_ai_tokens {
+        AI_TOKENS_CACHE.clear();
+        if let Ok(mut guard) = ai_file_usage_cache().lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
 pub fn resolve_git_branch(project_path: &str) -> Option<String> {
     let dot_git = Path::new(project_path).join(".git");
     let head_path = if dot_git.is_dir() {

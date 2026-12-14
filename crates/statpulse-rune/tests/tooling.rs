@@ -202,6 +202,7 @@ fn dashboard_controls_stay_inside_their_rows_at_minimum_width() {
             "ports",
             &[
                 ("ports-filters-row", "ports-exposed-badge"),
+                ("ports-filters-row", "ports-flt-hide-sys"),
                 ("port-top-5432-3102", "port-ctr-5432"),
                 ("port-top-5432-3102", "port-kill-5432"),
             ],
@@ -388,5 +389,73 @@ fn settings_owns_the_named_workspace_choices() {
     ] {
         let element = elements.iter().find(|e| e["key"] == key).unwrap();
         assert_eq!(element["label"], label);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn island_notch_strip_aligns_wings_and_centers_bridge() {
+    for (size, strip_w) in [("488x200", 488.0_f64), ("560x200", 560.0_f64)] {
+        let tree = scene_elements_with_args("island-expanded", &["--size", size]);
+        let rect = |key| scene_rect(&tree, key);
+        let [_, strip_y, sw, strip_h] = rect("island-top-strip");
+        assert!((sw - strip_w).abs() < 0.1, "{size}: strip width {sw}");
+        let strip_mid_y = strip_y + strip_h / 2.0;
+
+        let dot = rect("island-sev-dot");
+        assert!(
+            ((dot[1] + dot[3] / 2.0) - strip_mid_y).abs() < 0.1,
+            "{size}: sev-dot not centered"
+        );
+        for i in 0..5 {
+            let key = format!("di-wave-{i}");
+            let bar = scene_rect(&tree, &key);
+            assert!(
+                ((bar[1] + bar[3] / 2.0) - strip_mid_y).abs() < 0.1,
+                "{size}: di-wave-{i} not centered"
+            );
+        }
+
+        let left_txt = rect("island-left-txt");
+        let metrics = rect("island-metrics");
+        assert!(
+            (left_txt[1] - metrics[1]).abs() < 1.0,
+            "{size}: wing text y mismatch {} vs {}",
+            left_txt[1],
+            metrics[1]
+        );
+        assert!(
+            ((left_txt[1] + left_txt[3] / 2.0) - (metrics[1] + metrics[3] / 2.0)).abs() < 0.25,
+            "{size}: wing text vertical center mismatch"
+        );
+
+        let gap = rect("island-notch-gap");
+        let glow = rect("di-notch-glow");
+        assert!(
+            ((gap[0] + gap[2] / 2.0) - strip_w / 2.0).abs() < 0.1,
+            "{size}: notch gap off-center {}",
+            gap[0] + gap[2] / 2.0
+        );
+        assert!(
+            ((glow[0] + glow[2] / 2.0) - strip_w / 2.0).abs() < 0.1,
+            "{size}: notch glow off-center {}",
+            glow[0] + glow[2] / 2.0
+        );
+
+        let left_wing = rect("island-left-wing");
+        let right_wing = rect("island-right-wing");
+        assert!(
+            left_wing[0] + left_wing[2] <= gap[0] + 0.05,
+            "{size}: left wing overlaps notch gap"
+        );
+        assert!(
+            right_wing[0] >= gap[0] + gap[2] - 0.05,
+            "{size}: right wing overlaps notch gap"
+        );
+        assert!(
+            right_wing[0] + right_wing[2] <= strip_w - 12.0 + 0.05,
+            "{size}: right wing overflows right padding ({})",
+            right_wing[0] + right_wing[2]
+        );
     }
 }

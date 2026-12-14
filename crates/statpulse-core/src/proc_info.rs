@@ -10,6 +10,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SHARED_PS_TTL: Duration = Duration::from_secs(2);
 
 static SHARED_PS: Mutex<Option<(Instant, Arc<String>)>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static SHARED_UID_PROCS: Mutex<Option<(Instant, Arc<Vec<NativeUidProcessSample>>)>> =
+    Mutex::new(None);
+#[cfg(target_os = "macos")]
+type PidPathCache = Mutex<HashMap<(u32, u64), Arc<str>>>;
+#[cfg(target_os = "macos")]
+static PID_PATH_CACHE: OnceLock<PidPathCache> = OnceLock::new();
 static UID_CPU_PREV: OnceLock<Mutex<HashMap<u32, (Instant, u64)>>> = OnceLock::new();
 
 pub(crate) fn fresh_shared_ps_snapshot() -> Option<Arc<String>> {
@@ -18,7 +25,33 @@ pub(crate) fn fresh_shared_ps_snapshot() -> Option<Arc<String>> {
     (captured_at.elapsed() < SHARED_PS_TTL).then(|| table.clone())
 }
 
-fn format_etime(elapsed_secs: u64) -> String {
+pub(crate) fn trim_caches() {
+    if let Ok(mut guard) = SHARED_PS.try_lock() {
+        *guard = None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut guard) = SHARED_UID_PROCS.try_lock() {
+            *guard = None;
+        }
+        if let Some(cache) = PID_PATH_CACHE.get() {
+            if let Ok(mut guard) = cache.try_lock() {
+                if guard.capacity() > 256 {
+                    guard.shrink_to(64);
+                }
+            }
+        }
+    }
+    if let Some(prev) = UID_CPU_PREV.get() {
+        if let Ok(mut guard) = prev.try_lock() {
+            if guard.capacity() > 256 {
+                guard.shrink_to(64);
+            }
+        }
+    }
+}
+
+pub(crate) fn format_etime(elapsed_secs: u64) -> String {
     let days = elapsed_secs / 86_400;
     let hours = (elapsed_secs % 86_400) / 3600;
     let mins = (elapsed_secs % 3600) / 60;
@@ -44,6 +77,15 @@ pub(crate) fn user_ps_snapshot_native() -> Option<String> {
     let mut out = String::with_capacity(procs.len() * 72);
 
     for p in &procs {
+        #[cfg(target_os = "macos")]
+        let comm = if is_script_interpreter(&p.comm) {
+            resolve_interpreter_agent_comm(p.pid, p.comm.clone()).0
+        } else {
+            p.comm.clone()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let comm = &p.comm;
+
         let pcpu = match prev_guard.get(&p.pid) {
             Some(&(prev_at, prev_ns)) => {
                 let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
@@ -61,11 +103,101 @@ pub(crate) fn user_ps_snapshot_native() -> Option<String> {
         let _ = writeln!(
             out,
             "{} {} {} {} {:.1} {} {}",
-            p.pid, p.ppid, state, etime, pcpu, p.rss_kb, p.comm
+            p.pid, p.ppid, state, etime, pcpu, p.rss_kb, comm
         );
     }
     *prev_guard = next_prev;
     Some(out)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct NativeUidPsRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub etime: String,
+    pub pcpu: f64,
+    pub rss_kb: u64,
+    pub comm: String,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_uid_ps_rows() -> Option<Vec<NativeUidPsRow>> {
+    let samples = shared_uid_process_samples()?;
+    let now = Instant::now();
+    let now_epoch_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let prev_lock = UID_CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_prev = HashMap::with_capacity(samples.len());
+    let mut rows = Vec::with_capacity(samples.len());
+
+    for s in samples.iter() {
+        let pcpu = match prev_guard.get(&s.pid) {
+            Some(&(prev_at, prev_ns)) => {
+                let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
+                if wall_ns > 0.0 && s.total_cpu_ns >= prev_ns {
+                    ((s.total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        next_prev.insert(s.pid, (now, s.total_cpu_ns));
+        rows.push(NativeUidPsRow {
+            pid: s.pid,
+            ppid: s.ppid,
+            etime: format_etime(now_epoch_sec.saturating_sub(s.start_sec)),
+            pcpu: round1(pcpu),
+            rss_kb: s.rss_kb,
+            comm: s.comm.to_string(),
+        });
+    }
+    *prev_guard = next_prev;
+    Some(rows)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn self_process_cost_native() -> Option<(f64, f64)> {
+    let pid = std::process::id();
+    let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            (&raw mut info).cast(),
+            expected,
+        )
+    };
+    if got != expected {
+        return None;
+    }
+    let (numer, denom) = mach_timebase();
+    let raw_ticks = info
+        .ptinfo
+        .pti_total_user
+        .saturating_add(info.ptinfo.pti_total_system);
+    let total_cpu_ns = (raw_ticks / denom)
+        .saturating_mul(numer)
+        .saturating_add(((raw_ticks % denom).saturating_mul(numer)) / denom);
+    let now = Instant::now();
+    let prev_lock = UID_CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let pcpu = match prev_guard.get(&pid) {
+        Some(&(prev_at, prev_ns)) => {
+            let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
+            if wall_ns > 0.0 && total_cpu_ns >= prev_ns {
+                ((total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+    prev_guard.insert(pid, (now, total_cpu_ns));
+    let mem_mb = round1((info.ptinfo.pti_resident_size / 1024) as f64 / 1024.0);
+    Some((round1(pcpu), mem_mb))
 }
 
 /// One coalesced `ps` table (`pid ppid state etime pcpu rss comm`) shared by
@@ -155,23 +287,25 @@ pub(crate) fn canonical_process_name(comm: &str) -> String {
 }
 
 pub(crate) fn classify_coding_agent(comm: &str) -> Option<&'static str> {
-    let canonical = canonical_process_name(comm);
-    let lower = canonical.to_ascii_lowercase();
-    if lower == "claude" || lower == "claude code" {
+    let canonical = canonical_process_name_str(comm);
+    if canonical.eq_ignore_ascii_case("claude") || canonical.eq_ignore_ascii_case("claude code") {
         Some("Claude Code")
-    } else if lower == "codex" {
+    } else if canonical.eq_ignore_ascii_case("codex") {
         Some("Codex")
-    } else if lower == "cursor" {
+    } else if canonical.eq_ignore_ascii_case("cursor") {
         Some("Cursor")
-    } else if lower == "agy" || lower == "antigravity" {
+    } else if canonical.eq_ignore_ascii_case("agy") || canonical.eq_ignore_ascii_case("antigravity")
+    {
         Some("Antigravity")
-    } else if lower == "windsurf" {
+    } else if canonical.eq_ignore_ascii_case("windsurf") {
         Some("Windsurf")
-    } else if lower == "aider" {
+    } else if canonical.eq_ignore_ascii_case("aider") {
         Some("Aider")
-    } else if lower == "opencode" {
+    } else if canonical.eq_ignore_ascii_case("opencode") {
         Some("OpenCode")
-    } else if lower == "pi" || lower == "pi-coding-agent" {
+    } else if canonical.eq_ignore_ascii_case("pi")
+        || canonical.eq_ignore_ascii_case("pi-coding-agent")
+    {
         Some("Pi")
     } else {
         None
@@ -182,11 +316,207 @@ pub(crate) fn classify_ai_agent(comm: &str) -> Option<&'static str> {
     if let Some(coding) = classify_coding_agent(comm) {
         return Some(coding);
     }
-    if canonical_process_name(comm).eq_ignore_ascii_case("ollama") {
+    if canonical_process_name_str(comm).eq_ignore_ascii_case("ollama") {
         Some("Ollama")
     } else {
         None
     }
+}
+
+pub(crate) fn is_script_interpreter(comm: &str) -> bool {
+    let base = canonical_process_name_str(comm);
+    base.eq_ignore_ascii_case("node")
+        || base.eq_ignore_ascii_case("nodejs")
+        || base.eq_ignore_ascii_case("bun")
+        || base.eq_ignore_ascii_case("deno")
+        || base.eq_ignore_ascii_case("python")
+        || base.eq_ignore_ascii_case("python3")
+        || base.get(..8).is_some_and(|p| {
+            p.eq_ignore_ascii_case("python3.") || p.eq_ignore_ascii_case("python2.")
+        })
+}
+
+pub(crate) fn parse_procargs2_argv(raw: &[u8], max_args: usize) -> Vec<String> {
+    let Some(argc_bytes) = raw.get(..std::mem::size_of::<i32>()) else {
+        return Vec::new();
+    };
+    let argc = i32::from_ne_bytes(argc_bytes.try_into().unwrap_or([0; 4]));
+    if argc <= 0 || max_args == 0 {
+        return Vec::new();
+    }
+
+    let mut i = std::mem::size_of::<i32>();
+    // Skip exec_path and NUL alignment padding before argv[0].
+    while i < raw.len() && raw[i] != 0 {
+        i += 1;
+    }
+    while i < raw.len() && raw[i] == 0 {
+        i += 1;
+    }
+
+    let limit = (argc as usize).min(max_args);
+    let mut argv = Vec::with_capacity(limit);
+    while i < raw.len() && argv.len() < limit {
+        let start = i;
+        while i < raw.len() && raw[i] != 0 {
+            i += 1;
+        }
+        // Stop on an empty slot (e.g. after uv_set_process_title zeroes remaining
+        // argv slots) so we never bleed past the NUL padding into envp.
+        if start == i {
+            break;
+        }
+        argv.push(String::from_utf8_lossy(&raw[start..i]).into_owned());
+        if i < raw.len() && raw[i] == 0 {
+            i += 1;
+        }
+    }
+    argv
+}
+
+fn classify_coding_agent_from_script_path(path: &str) -> Option<&'static str> {
+    if let Some(agent) = classify_coding_agent(path) {
+        return Some(agent);
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, &seg) in segments.iter().enumerate() {
+        if !seg.eq_ignore_ascii_case("node_modules") {
+            continue;
+        }
+        let Some(&next) = segments.get(idx + 1) else {
+            continue;
+        };
+        let pkg = if next.starts_with('@') {
+            segments.get(idx + 2).copied()
+        } else {
+            Some(next)
+        };
+        if let Some(pkg_name) = pkg {
+            if pkg_name.eq_ignore_ascii_case("pi-coding-agent") {
+                return Some("Pi");
+            }
+            if pkg_name.eq_ignore_ascii_case("claude-code") {
+                return Some("Claude Code");
+            }
+            if pkg_name.eq_ignore_ascii_case("codex") {
+                return Some("Codex");
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_agent_comm_from_argv(argv: &[String]) -> Option<String> {
+    let first = argv.first()?.trim();
+    if !first.is_empty() {
+        if classify_coding_agent(first).is_some() {
+            return Some(first.to_string());
+        }
+        if let Some(tok) = first.split_whitespace().next() {
+            if classify_coding_agent(tok).is_some() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+
+    let mut idx = 1;
+    while idx < argv.len() {
+        let arg = argv[idx].trim();
+        if arg.is_empty() || matches!(arg, "-e" | "--eval" | "-p" | "--print" | "-c" | "--") {
+            break;
+        }
+        if arg == "-m" {
+            if let Some(next) = argv.get(idx + 1).map(|s| s.trim()) {
+                if classify_coding_agent(next).is_some() {
+                    return Some(next.to_string());
+                }
+            }
+            break;
+        }
+        if matches!(
+            arg,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--conditions"
+                | "-C"
+                | "--cwd"
+                | "--env-file"
+                | "-W"
+                | "-X"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if classify_coding_agent(arg).is_some() {
+            return Some(arg.to_string());
+        }
+        if let Some(agent_name) = classify_coding_agent_from_script_path(arg) {
+            return match agent_name {
+                "Pi" => Some("pi-coding-agent".to_string()),
+                "Claude Code" => Some("claude".to_string()),
+                "Codex" => Some("codex".to_string()),
+                _ => Some(arg.to_string()),
+            };
+        }
+        break;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_pid_procargs2_argv(pid: u32, max_args: usize) -> Option<Vec<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut len: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < std::mem::size_of::<libc::c_int>() + 2 || len > 1_048_576 {
+        return None;
+    }
+    let mut buf = vec![0_u8; len];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < std::mem::size_of::<libc::c_int>() + 2 {
+        return None;
+    }
+    let actual_len = len.min(buf.len());
+    Some(parse_procargs2_argv(&buf[..actual_len], max_args))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_interpreter_agent_comm(pid: u32, comm: String) -> (String, bool) {
+    if !is_script_interpreter(&comm) {
+        return (comm, false);
+    }
+    if let Some(argv) = read_pid_procargs2_argv(pid, 8) {
+        if let Some(agent_comm) = resolve_agent_comm_from_argv(&argv) {
+            return (agent_comm, true);
+        }
+    }
+    (comm, false)
 }
 
 pub(crate) fn is_dev_server_binary(comm: &str) -> bool {
@@ -297,12 +627,33 @@ pub(crate) fn list_all_pids() -> Option<Vec<libc::pid_t>> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn list_uid_pids() -> Option<Vec<libc::pid_t>> {
+    list_pids_by(PROC_UID_ONLY, unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) struct NativeUidProcessSample {
     pub pid: u32,
+    pub ppid: u32,
     pub is_stopped: bool,
+    pub start_sec: u64,
     pub total_cpu_ns: u64,
     pub rss_kb: u64,
-    pub comm: String,
+    pub comm: Arc<str>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn shared_uid_process_samples() -> Option<Arc<Vec<NativeUidProcessSample>>> {
+    let mut guard = SHARED_UID_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((captured_at, cached)) = guard.as_ref() {
+        if captured_at.elapsed() < SHARED_PS_TTL {
+            return Some(cached.clone());
+        }
+    }
+    let samples = list_uid_process_samples()?;
+    let arc = Arc::new(samples);
+    *guard = Some((Instant::now(), arc.clone()));
+    Some(arc)
 }
 
 #[cfg(target_os = "macos")]
@@ -312,7 +663,15 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
     let (numer, denom) = mach_timebase();
     let expected = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
     let mut path_buf = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let path_cache = PID_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut prev_paths = std::mem::take(&mut *path_cache.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut next_paths = HashMap::with_capacity(pids.len());
     let mut out = Vec::with_capacity(pids.len());
+    let now_epoch_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
 
     for pid in pids {
         let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
@@ -336,36 +695,60 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
             .saturating_mul(numer)
             .saturating_add(((raw_ticks % denom).saturating_mul(numer)) / denom);
 
-        let plen =
-            unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
-        let comm = if plen > 0 {
-            let end = (plen as usize).min(path_buf.len());
-            cstr_from_bytes(&path_buf[..end])
+        let pid_u32 = pid as u32;
+        let start_sec = info.pbsd.pbi_start_tvsec;
+        let comm: Arc<str> = if let Some(cached) = prev_paths.remove(&(pid_u32, start_sec)) {
+            next_paths.insert((pid_u32, start_sec), Arc::clone(&cached));
+            cached
         } else {
-            None
-        }
-        .or_else(|| {
-            let raw_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    info.pbsd.pbi_comm.as_ptr().cast::<u8>(),
-                    info.pbsd.pbi_comm.len(),
-                )
+            let plen = unsafe {
+                libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32)
             };
-            cstr_from_bytes(raw_bytes)
-        });
-        let Some(comm) = comm else {
-            continue;
+            let resolved = if plen > 0 {
+                let end = (plen as usize).min(path_buf.len());
+                cstr_from_bytes(&path_buf[..end])
+            } else {
+                None
+            }
+            .or_else(|| {
+                let raw_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        info.pbsd.pbi_comm.as_ptr().cast::<u8>(),
+                        info.pbsd.pbi_comm.len(),
+                    )
+                };
+                cstr_from_bytes(raw_bytes)
+            });
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            let is_interp = is_script_interpreter(&resolved);
+            let (resolved, matched_agent) = if is_interp {
+                resolve_interpreter_agent_comm(pid_u32, resolved)
+            } else {
+                (resolved, false)
+            };
+            let arc: Arc<str> = Arc::from(resolved);
+            let should_cache =
+                !is_interp || matched_agent || now_epoch_sec.saturating_sub(start_sec) > 3;
+            if should_cache {
+                next_paths.insert((pid_u32, start_sec), Arc::clone(&arc));
+            }
+            arc
         };
 
         out.push(NativeUidProcessSample {
-            pid: pid as u32,
+            pid: pid_u32,
+            ppid: info.pbsd.pbi_ppid,
             is_stopped: info.pbsd.pbi_status == SSTOP_STATUS,
+            start_sec,
             total_cpu_ns,
             rss_kb: info.ptinfo.pti_resident_size / 1024,
             comm,
         });
     }
 
+    *path_cache.lock().unwrap_or_else(|e| e.into_inner()) = next_paths;
     Some(out)
 }
 
@@ -513,15 +896,22 @@ pub(crate) fn pid_ppid_and_comm(pid: u32) -> Option<(u32, String)> {
         };
         cstr_from_bytes(raw_bytes)
     })?;
+    let (comm, _) = resolve_interpreter_agent_comm(pid, comm);
     Some((short.pbsi_ppid, comm))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
+    use super::{
+        classify_ai_agent, is_script_interpreter, parse_procargs2_argv,
+        resolve_agent_comm_from_argv,
+    };
+    #[cfg(target_os = "macos")]
     use super::{
         list_all_pids, pid_cwd, pid_ppid_and_comm, pid_short_name, user_ps_snapshot_native,
     };
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn user_ps_snapshot_native_includes_current_process() {
         let raw = user_ps_snapshot_native().expect("libproc user snapshot");
@@ -538,6 +928,7 @@ mod tests {
         assert!(parts[5].parse::<u64>().is_ok());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn libproc_helpers_inspect_current_process() {
         let self_pid = std::process::id();
@@ -560,5 +951,105 @@ mod tests {
         let (ppid, comm) = pid_ppid_and_comm(self_pid).expect("pid_ppid_and_comm");
         assert!(ppid > 0);
         assert!(!comm.is_empty());
+    }
+
+    #[test]
+    fn parse_procargs2_argv_handles_process_title_and_startup_layouts() {
+        // After uv_set_process_title("pi"): argc=2, exec_path, alignment NULs, "pi",
+        // trailing NULs over old argv[1], then envp. Must stop before envp.
+        let mut raw_title = Vec::new();
+        raw_title.extend_from_slice(&2_i32.to_ne_bytes());
+        raw_title.extend_from_slice(b"/Users/dev/.local/share/mise/installs/node/lts/bin/node");
+        raw_title.extend_from_slice(&[0; 5]);
+        raw_title.extend_from_slice(b"pi");
+        raw_title.extend_from_slice(&[0; 24]);
+        raw_title.extend_from_slice(b"STARSHIP_SHELL=fish\0PATH=/usr/bin\0");
+        assert_eq!(parse_procargs2_argv(&raw_title, 8), vec!["pi"]);
+
+        // Startup / wrapper layout before uv_set_process_title:
+        let mut raw_startup = Vec::new();
+        raw_startup.extend_from_slice(&2_i32.to_ne_bytes());
+        raw_startup.extend_from_slice(b"/opt/homebrew/bin/node\0\0\0");
+        raw_startup.extend_from_slice(
+            b"node\0/Users/dev/.pi/agent/install/releases/1.8.0/node_modules/.bin/pi\0",
+        );
+        assert_eq!(
+            parse_procargs2_argv(&raw_startup, 8),
+            vec![
+                "node",
+                "/Users/dev/.pi/agent/install/releases/1.8.0/node_modules/.bin/pi"
+            ]
+        );
+
+        // Standard multi-arg native binary:
+        let mut raw_agy = Vec::new();
+        raw_agy.extend_from_slice(&2_i32.to_ne_bytes());
+        raw_agy.extend_from_slice(b"/opt/homebrew/bin/agy\0\0\0");
+        raw_agy.extend_from_slice(b"agy\0--dangerously-skip-permissions\0TMPDIR=/tmp\0");
+        assert_eq!(
+            parse_procargs2_argv(&raw_agy, 8),
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+    }
+
+    #[test]
+    fn resolve_agent_comm_from_argv_classifies_agents_without_false_positives() {
+        let cases = [
+            (vec!["pi"], Some("Pi")),
+            (vec!["pi --model glm-5"], Some("Pi")),
+            (
+                vec![
+                    "node",
+                    "/Users/dev/.pi/agent/install/releases/1.8.0/node_modules/.bin/pi",
+                ],
+                Some("Pi"),
+            ),
+            (
+                vec![
+                    "node",
+                    "--no-warnings",
+                    "/Users/dev/.pi/agent/install/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                ],
+                Some("Pi"),
+            ),
+            (vec!["python3", "-m", "aider"], Some("Aider")),
+        ];
+        for (argv, expected) in cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let resolved = resolve_agent_comm_from_argv(&owned);
+            let classified = resolved.as_deref().and_then(classify_ai_agent);
+            assert_eq!(classified, expected, "argv={argv:?}, resolved={resolved:?}");
+        }
+
+        let negatives = [
+            vec!["node", "server.js", "pi"],
+            vec!["node", "-e", "pi"],
+            vec!["node", "/Users/dev/claude-code/server.js"],
+            vec!["python3", "-c", "print('aider')"],
+        ];
+        for argv in negatives {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                resolve_agent_comm_from_argv(&owned),
+                None,
+                "unexpected match for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_script_interpreter_matches_runtimes_only() {
+        assert!(is_script_interpreter("/Users/dev/.local/bin/node"));
+        assert!(is_script_interpreter("/opt/homebrew/bin/bun"));
+        assert!(is_script_interpreter("/opt/homebrew/bin/python3.12"));
+        assert!(is_script_interpreter(
+            "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python"
+        ));
+
+        assert!(!is_script_interpreter("/opt/homebrew/bin/agy"));
+        assert!(!is_script_interpreter(
+            "/Applications/Cursor.app/Contents/MacOS/Cursor"
+        ));
+        assert!(!is_script_interpreter("/sbin/ping"));
     }
 }
