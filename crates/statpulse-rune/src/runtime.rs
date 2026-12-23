@@ -52,11 +52,12 @@ use statpulse_core::thermal_policy::state::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
 const DISPLAY_SLEEP_CADENCE_FLOOR_MS: u32 = 4_000;
+const BATTERY_MISSING_GRACE: Duration = Duration::from_secs(15);
 
 fn adaptive_floor_ms(display_asleep_or_locked: bool) -> u32 {
     if display_asleep_or_locked {
@@ -957,6 +958,22 @@ fn release_disabled_charge_hold(
     *runtime = ChargePolicyRuntime::default();
 }
 
+/// A hold cannot be judged without a charge level, and fan heartbeats keep the helper's shared
+/// lease alive, so nothing else would end it.
+fn release_charge_hold_without_battery(
+    runtime: &mut ChargePolicyRuntime,
+    missing_since: &mut Option<Instant>,
+    now: Instant,
+    enable_charging: impl FnOnce() -> Result<(), String>,
+) {
+    let since = *missing_since.get_or_insert(now);
+    if runtime.last_applied_enabled == Some(false)
+        && now.saturating_duration_since(since) >= BATTERY_MISSING_GRACE
+    {
+        release_disabled_charge_hold(runtime, enable_charging);
+    }
+}
+
 fn reevaluate_awake_rules(
     awake: &Mutex<KeepAwakeManager>,
     enabled: bool,
@@ -1083,6 +1100,7 @@ pub struct StatPulseRuntime {
     hooks_state: Arc<AgentHooksState>,
     prometheus: PrometheusServerManager,
     charge_runtime: Mutex<ChargePolicyRuntime>,
+    battery_missing_since: Mutex<Option<Instant>>,
     alerts: Mutex<AlertEvaluator>,
     telemetry_interval_tx: watch::Sender<u32>,
     pub live: Arc<Mutex<LiveData>>,
@@ -1236,6 +1254,7 @@ impl StatPulseRuntime {
             hooks_state,
             prometheus,
             charge_runtime: Mutex::new(ChargePolicyRuntime::default()),
+            battery_missing_since: Mutex::new(None),
             alerts: Mutex::new(AlertEvaluator::default()),
             telemetry_interval_tx,
             live: Arc::new(Mutex::new(live)),
@@ -1686,10 +1705,26 @@ impl StatPulseRuntime {
         if let Ok(mut charge) = self.charge_runtime.lock() {
             if !prefs.enabled_features.devices {
                 release_disabled_charge_hold(&mut charge, || client::set_charging_enabled(true));
-            } else if let Availability::Available { value } = &snapshot.battery
-                && periodic_charge_policy_active(&prefs.charge_limit, &charge)
-            {
-                charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
+            } else {
+                let mut missing_since = self.battery_missing_since.lock().unwrap();
+                match &snapshot.battery {
+                    Availability::Available { value } if value.charge_percent.is_some() => {
+                        *missing_since = None;
+                        if periodic_charge_policy_active(&prefs.charge_limit, &charge) {
+                            charge_policy::enforce_charge_policy(
+                                &prefs.charge_limit,
+                                value,
+                                &mut charge,
+                            );
+                        }
+                    }
+                    _ => release_charge_hold_without_battery(
+                        &mut charge,
+                        &mut missing_since,
+                        Instant::now(),
+                        || client::set_charging_enabled(true),
+                    ),
+                }
             }
         }
 
