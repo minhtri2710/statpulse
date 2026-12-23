@@ -1,5 +1,6 @@
 import { Action, ActionPanel, Icon, List, showToast, Toast } from "@raycast/api";
 import { useEffect, useState } from "react";
+import { stillListening } from "./port-owner";
 import { runStatPulseCli } from "./statpulse";
 
 interface ListeningPort {
@@ -16,11 +17,12 @@ export default function Command() {
   const [ports, setPorts] = useState<ListeningPort[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
+  const listPorts = async () => JSON.parse(await runStatPulseCli(["ports", "--json"])) as ListeningPort[];
+
   const load = async () => {
     setIsLoading(true);
     try {
-      const raw = await runStatPulseCli(["ports", "--json"]);
-      setPorts(JSON.parse(raw) as ListeningPort[]);
+      setPorts(await listPorts());
     } catch (err) {
       await showToast({ style: Toast.Style.Failure, title: "Failed to list ports", message: String(err) });
     } finally {
@@ -32,8 +34,14 @@ export default function Command() {
     void load();
   }, []);
 
-  const killPort = async (port: number) => {
+  const killPort = async (picked: ListeningPort) => {
+    const { port } = picked;
     try {
+      if (!stillListening(ports, await listPorts(), picked)) {
+        await showToast({ style: Toast.Style.Failure, title: `Port ${port} changed owner; nothing was killed` });
+        await load();
+        return;
+      }
       const msg = await runStatPulseCli(["kill", String(port)]);
       await showToast({ style: Toast.Style.Success, title: msg });
       await load();
@@ -57,7 +65,7 @@ export default function Command() {
               {p.project_path && (
                 <Action.ShowInFinder title="Reveal Project in Finder" path={p.project_path} />
               )}
-              <Action title="Kill Port Process" style={Action.Style.Destructive} onAction={() => killPort(p.port)} />
+              <Action title="Kill Port Process" style={Action.Style.Destructive} onAction={() => killPort(p)} />
               <Action.CopyToClipboard title="Copy Localhost URL" content={`http://localhost:${p.port}`} />
               <Action title="Refresh" onAction={load} />
             </ActionPanel>
