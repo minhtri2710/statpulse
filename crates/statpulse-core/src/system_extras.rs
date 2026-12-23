@@ -13,7 +13,7 @@ use crate::proc_info::{cmd_stdout, round1};
 use network::{NetworkSnapshot, TailscaleStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use storage::{count_apfs_snapshots, sample_root_disk_metrics, DiskMetrics};
 
@@ -365,9 +365,9 @@ pub(super) struct ExtrasCache {
     // `entry` is never held while a fetch runs, so readers such as
     // `latest_cached_snapshot` never wait behind a collection.
     fetch_gate: Mutex<()>,
-    entry: RwLock<Option<(Instant, ExtrasScope, SystemExtrasSnapshot)>>,
-    // Bumped by `invalidate`; a fetch that straddles an invalidation returns
-    // its result but does not publish it.
+    entry: RwLock<Option<(Instant, ExtrasScope, Arc<SystemExtrasSnapshot>)>>,
+    // Bumped by `invalidate` and `trim_to_pill`; a fetch that straddles one
+    // returns its result but does not publish it.
     generation: AtomicU64,
 }
 
@@ -383,9 +383,12 @@ impl ExtrasCache {
     }
 
     fn fresh(&self, scope: ExtrasScope) -> Option<SystemExtrasSnapshot> {
-        let guard = self.entry.read().unwrap_or_else(|e| e.into_inner());
-        let (ts, saved_scope, cached) = guard.as_ref()?;
-        (ts.elapsed() < Self::TTL && saved_scope.satisfies(scope)).then(|| cached.clone())
+        let cached = {
+            let guard = self.entry.read().unwrap_or_else(|e| e.into_inner());
+            let (ts, saved_scope, cached) = guard.as_ref()?;
+            (ts.elapsed() < Self::TTL && saved_scope.satisfies(scope)).then(|| cached.clone())?
+        };
+        Some(SystemExtrasSnapshot::clone(&cached))
     }
 
     // Callers queue behind an in-flight collection and reuse its result.
@@ -403,19 +406,21 @@ impl ExtrasCache {
             return cached;
         }
         let generation = self.generation.load(AtomicOrdering::SeqCst);
-        let prior = self.peek_latest();
-        let snapshot = fetch(prior.as_ref());
+        let prior = self.latest_shared();
+        let snapshot = fetch(prior.as_deref());
+        let published = Arc::new(snapshot.clone());
         let mut entry = self.entry.write().unwrap_or_else(|e| e.into_inner());
         if self.generation.load(AtomicOrdering::SeqCst) == generation {
-            *entry = Some((Instant::now(), scope, snapshot.clone()));
+            *entry = Some((Instant::now(), scope, published));
         }
         snapshot
     }
 
     pub(super) fn trim_to_pill(&self, keep_agents: bool, keep_ai_tokens: bool) {
         let mut entry = self.entry.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, AtomicOrdering::SeqCst);
         if let Some((_, scope, snap)) = entry.as_mut() {
-            snap.trim_to_pill_only(keep_agents, keep_ai_tokens);
+            Arc::make_mut(snap).trim_to_pill_only(keep_agents, keep_ai_tokens);
             *scope = ExtrasScope::Pill;
         }
     }
@@ -426,12 +431,17 @@ impl ExtrasCache {
         *entry = None;
     }
 
-    fn peek_latest(&self) -> Option<SystemExtrasSnapshot> {
+    fn latest_shared(&self) -> Option<Arc<SystemExtrasSnapshot>> {
         self.entry
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|(_, _, snapshot)| snapshot.clone())
+    }
+
+    fn peek_latest(&self) -> Option<SystemExtrasSnapshot> {
+        self.latest_shared()
+            .map(|snapshot| SystemExtrasSnapshot::clone(&snapshot))
     }
 }
 
@@ -553,7 +563,7 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
         if let Ok(mut guard) = lock.lock() {
             guard.value = value;
             guard.updated_at = Some(Instant::now());
-            guard.in_flight = false;
+            guard.generation += 1;
         }
     }
 
@@ -569,7 +579,7 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
         if let Some(lock) = self.cell.get() {
             if let Ok(mut guard) = lock.lock() {
                 guard.updated_at = None;
-                guard.in_flight = false;
+                guard.generation += 1;
             }
         }
     }
@@ -579,7 +589,7 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
             if let Ok(mut guard) = lock.lock() {
                 guard.value = T::default();
                 guard.updated_at = None;
-                guard.in_flight = false;
+                guard.generation += 1;
             }
         }
     }
@@ -588,7 +598,12 @@ impl<T: Clone + Default + Send + 'static> SwrCache<T> {
 #[derive(Default)]
 pub(super) struct SwrEntry<T> {
     pub(super) updated_at: Option<Instant>,
+    // Only the running fetch clears this, so an invalidation never lets a second
+    // fetch run beside it.
     pub(super) in_flight: bool,
+    // Bumped by `store`, `invalidate` and `clear`; a fetch that straddles one
+    // discards its result.
+    pub(super) generation: u64,
     pub(super) value: T,
 }
 
@@ -649,13 +664,16 @@ where
             return current;
         }
         guard.in_flight = true;
+        let generation = guard.generation;
         drop(guard);
         let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetcher));
         if let Ok(mut guard) = lock.lock() {
             guard.in_flight = false;
             if let Ok(val) = fresh {
-                guard.value = val.clone();
-                guard.updated_at = Some(Instant::now());
+                if guard.generation == generation {
+                    guard.value = val.clone();
+                    guard.updated_at = Some(Instant::now());
+                }
                 return val;
             }
             return guard.value.clone();
@@ -664,13 +682,16 @@ where
     }
     if !guard.in_flight {
         guard.in_flight = true;
+        let generation = guard.generation;
         drop(guard);
         std::thread::spawn(move || {
             let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetcher));
             if let Ok(mut guard) = lock.lock() {
                 if let Ok(val) = fresh {
-                    guard.value = val;
-                    guard.updated_at = Some(Instant::now());
+                    if guard.generation == generation {
+                        guard.value = val;
+                        guard.updated_at = Some(Instant::now());
+                    }
                 }
                 guard.in_flight = false;
             }
@@ -1557,6 +1578,67 @@ Pages occupied by compressor:                 131072.
             default_extras_snapshot(0)
         });
         assert!(cache.peek_latest().is_none());
+    }
+
+    #[test]
+    fn extras_cache_trim_during_fetch_discards_the_untrimmed_result() {
+        let cache = ExtrasCache::new();
+        cache.get(ExtrasScope::Full, |_| {
+            cache.trim_to_pill(false, false);
+            default_extras_snapshot(0)
+        });
+        assert!(cache.peek_latest().is_none());
+    }
+
+    #[test]
+    fn swr_cache_never_serves_a_fetch_that_straddles_an_invalidation_as_fresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        type Reset = fn(&'static SwrCache<u32>);
+        static INVALIDATED: SwrCache<u32> = SwrCache::new();
+        static CLEARED: SwrCache<u32> = SwrCache::new();
+        static STORED: SwrCache<u32> = SwrCache::new();
+        let cases: [(&'static SwrCache<u32>, Reset, u32); 3] = [
+            (&INVALIDATED, |c| c.invalidate(), 2),
+            (&CLEARED, |c| c.clear(), 2),
+            (&STORED, |c| c.store(7), 7),
+        ];
+        const TTL: Duration = Duration::from_secs(60);
+        for (cache, reset, expected) in cases {
+            let running = Arc::new(AtomicUsize::new(0));
+            let overlaps = Arc::new(AtomicUsize::new(0));
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let old_running = running.clone();
+            cache.get_or_refresh(TTL, move || {
+                old_running.fetch_add(1, Ordering::SeqCst);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                old_running.fetch_sub(1, Ordering::SeqCst);
+                1
+            });
+            started_rx.recv().unwrap();
+            reset(cache);
+
+            let refresh = || {
+                let (running, overlaps) = (running.clone(), overlaps.clone());
+                cache.get_or_refresh(TTL, move || {
+                    overlaps.fetch_add(running.load(Ordering::SeqCst), Ordering::SeqCst);
+                    2
+                })
+            };
+            refresh();
+            std::thread::sleep(Duration::from_millis(20));
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && refresh() != expected {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(refresh(), expected);
+            assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
