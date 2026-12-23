@@ -120,6 +120,8 @@ pub struct CachePin {
     pub dev: u64,
     pub ino: u64,
     pub kib: u64,
+    /// Newest modification time in the whole tree: builds rewrite nested files
+    /// without touching the leaf directory itself.
     pub mtime_unix_secs: u64,
 }
 
@@ -433,9 +435,17 @@ fn open_target(home: &Path, rel: &Path, roots: &[String]) -> io::Result<PinnedTa
 }
 
 /// Allocated 512-byte blocks under `dir` on `device`, deduplicating
-/// hardlinked files within this one root — matching `du -skx`.
-fn allocated_blocks(dir: &OwnedFd, device: Dev, seen: &mut HashSet<u64>) -> io::Result<u64> {
-    let mut total = fs::fstat(dir)?.st_blocks.max(0) as u64;
+/// hardlinked files within this one root — matching `du -skx`. Raises
+/// `newest_mtime` to the newest entry seen.
+fn allocated_blocks(
+    dir: &OwnedFd,
+    device: Dev,
+    seen: &mut HashSet<u64>,
+    newest_mtime: &mut i64,
+) -> io::Result<u64> {
+    let dir_st = fs::fstat(dir)?;
+    *newest_mtime = (*newest_mtime).max(dir_st.st_mtime);
+    let mut total = dir_st.st_blocks.max(0) as u64;
     for item in Dir::read_from(dir)? {
         let item = item?;
         let name = item.file_name();
@@ -467,9 +477,12 @@ fn allocated_blocks(dir: &OwnedFd, device: Dev, seen: &mut HashSet<u64>) -> io::
                 ));
             }
             check_trusted_dir(&child, &s)?;
-            total = total.saturating_add(allocated_blocks(&child, device, seen)?);
-        } else if stat.st_dev == device && (stat.st_nlink <= 1 || seen.insert(stat.st_ino)) {
-            total = total.saturating_add(stat.st_blocks.max(0) as u64);
+            total = total.saturating_add(allocated_blocks(&child, device, seen, newest_mtime)?);
+        } else {
+            *newest_mtime = (*newest_mtime).max(stat.st_mtime);
+            if stat.st_dev == device && (stat.st_nlink <= 1 || seen.insert(stat.st_ino)) {
+                total = total.saturating_add(stat.st_blocks.max(0) as u64);
+            }
         }
     }
     Ok(total)
@@ -490,7 +503,8 @@ pub fn inspect_in_roots(
         Err(e) => return Err(e),
     };
     let mut seen = HashSet::new();
-    let blocks = allocated_blocks(&pin.leaf, pin.device, &mut seen)?;
+    let mut newest_mtime = 0;
+    let blocks = allocated_blocks(&pin.leaf, pin.device, &mut seen, &mut newest_mtime)?;
     let kib = blocks.div_ceil(2);
     if kib < min_kib {
         return Ok(None);
@@ -500,7 +514,7 @@ pub fn inspect_in_roots(
         dev: st.st_dev as u64,
         ino: st.st_ino,
         kib,
-        mtime_unix_secs: st.st_mtime.max(0) as u64,
+        mtime_unix_secs: newest_mtime.max(0) as u64,
     }))
 }
 
@@ -671,6 +685,25 @@ mod tests {
         clean(tmp.path(), &rel, pin.dev, pin.ino).unwrap();
         assert!(leaf.is_dir());
         assert_eq!(std::fs::read_dir(&leaf).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn age_follows_the_newest_entry_not_the_leaf_directory() {
+        let (tmp, rel) = project_home();
+        let leaf = tmp.path().join(&rel);
+        // `cargo build` rewrites files below target/debug without touching target/.
+        let status = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .arg(&leaf)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pin = inspect(tmp.path(), &rel, 0).unwrap().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(now - pin.mtime_unix_secs < 3_600);
     }
 
     #[test]
