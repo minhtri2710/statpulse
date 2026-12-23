@@ -125,27 +125,19 @@ pub fn enforce_charge_policy(
     battery: &BatteryReading,
     runtime: &mut ChargePolicyRuntime,
 ) {
-    enforce_with(
-        prefs,
-        battery,
-        runtime,
-        crate::power_management::is_sleeping(),
-        client::set_charging_enabled,
-    );
+    // A tick already running when sleep begins must not inhibit charging again
+    // after the sleep restore: nothing would release it until wake.
+    crate::power_management::while_awake(|| {
+        enforce_with(prefs, battery, runtime, client::set_charging_enabled);
+    });
 }
 
 fn enforce_with(
     prefs: &ChargeLimitPreferences,
     battery: &BatteryReading,
     runtime: &mut ChargePolicyRuntime,
-    is_sleeping: bool,
     mut set_charging_enabled: impl FnMut(bool) -> Result<(), String>,
 ) {
-    // A tick already running when sleep begins must not inhibit charging again
-    // after the sleep restore: nothing would release it until wake.
-    if is_sleeping {
-        return;
-    }
     let (desired, _) = evaluate_charge_policy(prefs, runtime, battery);
     let applied = if desired {
         runtime.last_applied_enabled == Some(false) && set_charging_enabled(true).is_ok()
@@ -160,6 +152,10 @@ fn enforce_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power_management::PowerState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn bat(pct: i32, temp: f64, charging: bool) -> BatteryReading {
         BatteryReading {
@@ -213,7 +209,7 @@ mod tests {
         let mut rt = ChargePolicyRuntime::default();
         let mut writes = Vec::new();
         let mut tick = |rt: &mut ChargePolicyRuntime, charging| {
-            enforce_with(&prefs, &bat(80, 30.0, charging), rt, false, |on| {
+            enforce_with(&prefs, &bat(80, 30.0, charging), rt, |on| {
                 writes.push(on);
                 Ok(())
             });
@@ -241,13 +237,62 @@ mod tests {
         };
         let mut rt = ChargePolicyRuntime::default();
         let mut writes = Vec::new();
+        let power = PowerState::new();
         for is_sleeping in [false, false, true, false] {
-            enforce_with(&prefs, &bat(85, 30.0, false), &mut rt, is_sleeping, |on| {
-                writes.push((is_sleeping, on));
-                Ok(())
+            if is_sleeping {
+                power.on_will_sleep(|| ());
+            } else {
+                power.on_did_wake();
+            }
+            power.while_awake(|| {
+                enforce_with(&prefs, &bat(85, 30.0, false), &mut rt, |on| {
+                    writes.push((is_sleeping, on));
+                    Ok(())
+                });
             });
         }
         assert_eq!(writes, vec![(false, false); 3]);
+    }
+
+    #[test]
+    fn sleep_restore_waits_for_an_inhibit_already_past_its_awake_check() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: false,
+            ..Default::default()
+        };
+        let power = PowerState::new();
+        let charging = AtomicBool::new(true);
+        let (paused, worker_paused) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let (restored, restore_ran) = mpsc::channel();
+        let (power_ref, prefs, charging_ref) = (&power, &prefs, &charging);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                power_ref.while_awake(|| {
+                    let mut rt = ChargePolicyRuntime::default();
+                    enforce_with(prefs, &bat(85, 30.0, false), &mut rt, |on| {
+                        paused.send(()).unwrap();
+                        resumed.recv().unwrap();
+                        charging_ref.store(on, Ordering::SeqCst);
+                        Ok(())
+                    });
+                });
+            });
+            worker_paused.recv().unwrap();
+            scope.spawn(move || {
+                power_ref.on_will_sleep(|| {
+                    charging_ref.store(true, Ordering::SeqCst);
+                    restored.send(()).unwrap();
+                });
+            });
+            let early = restore_ran.recv_timeout(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert!(early.is_err(), "restored before the pending inhibit landed");
+            restore_ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        assert!(charging.load(Ordering::SeqCst));
     }
 
     #[test]

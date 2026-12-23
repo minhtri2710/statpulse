@@ -4,14 +4,17 @@ use std::sync::Mutex;
 /// Shared sleep signal: the OS callback flips the flag, policy decisions read
 /// it inside their own lock. The restore it triggers is supplied by the
 /// composition root, so this module never imports policy types.
-struct PowerState {
+pub(crate) struct PowerState {
     sleeping: AtomicBool,
+    // Held across a hardware hold's awake check and its write.
+    awake_writes: Mutex<()>,
 }
 
 impl PowerState {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             sleeping: AtomicBool::new(false),
+            awake_writes: Mutex::new(()),
         }
     }
 
@@ -19,12 +22,31 @@ impl PowerState {
         self.sleeping.load(Ordering::Relaxed)
     }
 
-    fn on_will_sleep(&self, restore: impl FnOnce()) {
+    pub(crate) fn on_will_sleep(&self, restore: impl FnOnce()) {
         self.sleeping.store(true, Ordering::Relaxed);
+        // Let a write that already passed its awake check finish, so the
+        // restore comes after it. Later ones see the flag and are skipped.
+        // Released before restoring: `restore` takes the policy lock.
+        drop(self.lock_awake_writes());
         restore();
     }
 
-    fn on_did_wake(&self) {
+    /// Run `write` unless the Mac is going to sleep. The sleep restore waits
+    /// for it, so nothing written here can outlast that restore.
+    pub(crate) fn while_awake(&self, write: impl FnOnce()) {
+        let _guard = self.lock_awake_writes();
+        if !self.is_sleeping() {
+            write();
+        }
+    }
+
+    fn lock_awake_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.awake_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn on_did_wake(&self) {
         self.sleeping.store(false, Ordering::Relaxed);
     }
 }
@@ -35,6 +57,10 @@ static RESTORE_FN: Mutex<Option<RestoreCallback>> = Mutex::new(None);
 
 pub fn is_sleeping() -> bool {
     POWER.is_sleeping()
+}
+
+pub(crate) fn while_awake(write: impl FnOnce()) {
+    POWER.while_awake(write);
 }
 
 pub fn restore_system_auto() {
