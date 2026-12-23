@@ -109,7 +109,9 @@ static WIFI_CACHE: SwrCache<Sampled<WifiDiagnostics>> = SwrCache::new();
 
 static TAILSCALE_CACHE: SwrCache<Sampled<TailscaleStatus>> = SwrCache::new();
 
-static NET_SAMPLE_STATE: OnceLock<Mutex<Option<(Instant, u64, u64)>>> = OnceLock::new();
+// The interface is part of the sample: counters of two interfaces do not subtract.
+type NetSample = (Instant, String, u64, u64);
+static NET_SAMPLE_STATE: Mutex<Option<NetSample>> = Mutex::new(None);
 
 type NettopAppState = Option<(Instant, HashMap<String, (u64, u64)>)>;
 
@@ -236,18 +238,17 @@ fn apply_network_counters(
     rx_bytes: u64,
     tx_bytes: u64,
 ) {
-    let state = NET_SAMPLE_STATE.get_or_init(|| Mutex::new(None));
     let (mut rx_rate, mut tx_rate) = (0.0, 0.0);
-    if let Ok(mut guard) = state.lock() {
+    if let Ok(mut guard) = NET_SAMPLE_STATE.lock() {
         let now = Instant::now();
-        if let Some((prev_time, prev_rx, prev_tx)) = *guard {
-            let dt = now.duration_since(prev_time).as_secs_f64();
-            if dt >= 0.2 {
-                rx_rate = rx_bytes.saturating_sub(prev_rx) as f64 / dt;
-                tx_rate = tx_bytes.saturating_sub(prev_tx) as f64 / dt;
+        if let Some((prev_time, prev_iface, prev_rx, prev_tx)) = guard.as_ref() {
+            let dt = now.duration_since(*prev_time).as_secs_f64();
+            if dt >= 0.2 && *prev_iface == best_iface {
+                rx_rate = rx_bytes.saturating_sub(*prev_rx) as f64 / dt;
+                tx_rate = tx_bytes.saturating_sub(*prev_tx) as f64 / dt;
             }
         }
-        *guard = Some((now, rx_bytes, tx_bytes));
+        *guard = Some((now, best_iface.clone(), rx_bytes, tx_bytes));
     }
 
     let gb = 1024.0 * 1024.0 * 1024.0;
@@ -1022,6 +1023,26 @@ utun6      1280  100.93.250.37 100.93.250.37   100     - 1000        100     - 1
         assert_eq!(vpn_ip.as_deref(), Some("100.93.250.37"));
         assert_eq!(rx, 5_000_000_000);
         assert_eq!(tx, 1_500_000_000);
+    }
+
+    #[test]
+    fn switching_interface_does_not_report_a_traffic_spike() {
+        let table = |iface: &str, rx: u64| {
+            format!(
+                "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\n\
+                 {iface} 1500 <Link#15> 02:00:00:00:00:00 1 0 {rx} 1 0 {rx} 0\n\
+                 {iface} 1500 192.168.1 192.168.1.5 1 - {rx} 1 - {rx} -\n"
+            )
+        };
+        let mut snap = NetworkSnapshot::default();
+        sample_network_traffic(&table("en0", 1_000), &mut snap);
+        std::thread::sleep(Duration::from_millis(250));
+        sample_network_traffic(&table("en7", 50_000_000_000), &mut snap);
+        assert_eq!(snap.interface, "en7");
+        assert_eq!((snap.rx_bytes_per_sec, snap.tx_bytes_per_sec), (0.0, 0.0));
+        std::thread::sleep(Duration::from_millis(250));
+        sample_network_traffic(&table("en7", 50_001_000_000), &mut snap);
+        assert!(snap.rx_bytes_per_sec > 0.0);
     }
 
     #[test]
