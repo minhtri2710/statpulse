@@ -229,6 +229,14 @@ pub fn resolve_git_branch(project_path: &str) -> Option<String> {
 // Cheap yes/no probe for the keep-awake rule: same command classifier as the
 // session list, but no ports, SSD, or network collection.
 pub fn ai_agent_active() -> bool {
+    // The shared sample already answers most calls without a `ps`; `ps` still
+    // decides a "no" because it also lists the processes of other users.
+    #[cfg(target_os = "macos")]
+    if crate::proc_info::shared_uid_process_samples()
+        .is_some_and(|rows| rows.iter().any(|p| classify_ai_agent(&p.comm).is_some()))
+    {
+        return true;
+    }
     cmd_stdout("/bin/ps", &["-axo", "comm="]).is_some_and(|raw| {
         raw.lines()
             .any(|comm| classify_ai_agent(comm.trim()).is_some())
