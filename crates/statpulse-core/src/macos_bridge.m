@@ -1862,7 +1862,8 @@ static int read_proc_args_line(pid_t pid, char *out, size_t out_sz) {
     if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len < sizeof(int) + 2) {
         return 0;
     }
-    if (len > 65536) len = 65536;
+    // A short buffer makes the kernel drop the start (argc, argv), so allow ARG_MAX.
+    if (len > 1048576) len = 1048576;
     char *buf = (char *)malloc(len);
     if (!buf) return 0;
     if (sysctl(mib, 3, buf, &len, NULL, 0) != 0 || len < sizeof(int) + 2) {
