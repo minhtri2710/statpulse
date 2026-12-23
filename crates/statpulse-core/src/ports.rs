@@ -390,16 +390,21 @@ pub fn list_listening_ports_fast() -> Result<Vec<ListeningPort>, String> {
 }
 
 pub fn cached_listening_ports_snapshot() -> Vec<ListeningPort> {
-    for cache in [&LISTENING_PORTS_CACHE, &FAST_PORTS_CACHE] {
-        if let Some(lock) = cache.get() {
-            if let Ok(guard) = lock.lock() {
-                if let Some((_, cached)) = guard.as_ref() {
-                    return cached.clone();
+    newest_cached_ports([&LISTENING_PORTS_CACHE, &FAST_PORTS_CACHE])
+}
+
+fn newest_cached_ports(caches: [&PortsCache; 2]) -> Vec<ListeningPort> {
+    let mut newest: Option<(Instant, Vec<ListeningPort>)> = None;
+    for lock in caches.into_iter().filter_map(OnceLock::get) {
+        if let Ok(guard) = lock.lock() {
+            if let Some((captured_at, cached)) = guard.as_ref() {
+                if newest.as_ref().is_none_or(|(at, _)| captured_at > at) {
+                    newest = Some((*captured_at, cached.clone()));
                 }
             }
         }
     }
-    Vec::new()
+    newest.map(|(_, list)| list).unwrap_or_default()
 }
 
 pub fn list_listening_ports() -> Result<Vec<ListeningPort>, String> {
@@ -864,6 +869,22 @@ Google\\x20Chrome 500 beowulf 12u IPv4 0x555  0t0  TCP 127.0.0.1:59000 (LISTEN)
         assert_eq!(parsed[3].port, 59000);
         assert_eq!(parsed[3].process_name, "Google Chrome");
         assert!(!parsed[3].is_system);
+    }
+
+    #[test]
+    fn cached_snapshot_prefers_the_most_recent_scan() {
+        let list = |port: u16| {
+            parse_lsof_listening_ports(&format!(
+                "node 46409 dev 1u IPv4 0x1 0t0 TCP 127.0.0.1:{port} (LISTEN)"
+            ))
+        };
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_secs(60);
+        let enriched: PortsCache = OnceLock::from(Mutex::new(Some((earlier, list(3000)))));
+        let fast: PortsCache = OnceLock::from(Mutex::new(Some((later, list(4000)))));
+        assert_eq!(newest_cached_ports([&enriched, &fast])[0].port, 4000);
+        assert_eq!(newest_cached_ports([&fast, &enriched])[0].port, 4000);
+        assert!(newest_cached_ports([&OnceLock::new(), &OnceLock::new()]).is_empty());
     }
 
     #[test]

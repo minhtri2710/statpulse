@@ -13,11 +13,43 @@ static SHARED_PS: Mutex<Option<(Instant, Arc<String>)>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static SHARED_UID_PROCS: Mutex<Option<(Instant, Arc<Vec<NativeUidProcessSample>>)>> =
     Mutex::new(None);
+/// Resolved path plus the kernel `pbi_comm` it was resolved under; `exec` keeps
+/// the PID and start time but changes `pbi_comm`.
 #[cfg(target_os = "macos")]
-type PidPathCache = Mutex<HashMap<(u32, u64), Arc<str>>>;
+type PidPathMap = HashMap<(u32, u64), ([libc::c_char; 16], Arc<str>)>;
+pub(crate) type CpuPrevMap = HashMap<u32, (Instant, u64)>;
 #[cfg(target_os = "macos")]
-static PID_PATH_CACHE: OnceLock<PidPathCache> = OnceLock::new();
-static UID_CPU_PREV: OnceLock<Mutex<HashMap<u32, (Instant, u64)>>> = OnceLock::new();
+#[derive(Default)]
+struct UidScanState {
+    paths: PidPathMap,
+    cpu_prev: CpuPrevMap,
+}
+#[cfg(target_os = "macos")]
+static UID_SCAN_STATE: OnceLock<Mutex<UidScanState>> = OnceLock::new();
+static UID_CPU_PREV: OnceLock<Mutex<CpuPrevMap>> = OnceLock::new();
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn compute_cpu_percent_delta(
+    prev_map: &CpuPrevMap,
+    next_prev: &mut CpuPrevMap,
+    pid: u32,
+    total_cpu_ns: u64,
+    now: Instant,
+) -> f64 {
+    let pcpu = match prev_map.get(&pid) {
+        Some(&(prev_at, prev_ns)) => {
+            let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
+            if wall_ns > 0.0 && total_cpu_ns >= prev_ns {
+                ((total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+    next_prev.insert(pid, (now, total_cpu_ns));
+    pcpu
+}
 
 pub(crate) fn fresh_shared_ps_snapshot() -> Option<Arc<String>> {
     let guard = SHARED_PS.lock().unwrap_or_else(|e| e.into_inner());
@@ -34,10 +66,13 @@ pub(crate) fn trim_caches() {
         if let Ok(mut guard) = SHARED_UID_PROCS.try_lock() {
             *guard = None;
         }
-        if let Some(cache) = PID_PATH_CACHE.get() {
-            if let Ok(mut guard) = cache.try_lock() {
-                if guard.capacity() > 256 {
-                    guard.shrink_to(64);
+        if let Some(state) = UID_SCAN_STATE.get() {
+            if let Ok(mut guard) = state.try_lock() {
+                if guard.paths.capacity() > 256 {
+                    guard.paths.shrink_to(64);
+                }
+                if guard.cpu_prev.capacity() > 256 {
+                    guard.cpu_prev.shrink_to(64);
                 }
             }
         }
@@ -123,36 +158,19 @@ pub(crate) struct NativeUidPsRow {
 #[cfg(target_os = "macos")]
 pub(crate) fn native_uid_ps_rows() -> Option<Vec<NativeUidPsRow>> {
     let samples = shared_uid_process_samples()?;
-    let now = Instant::now();
     let now_epoch_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let prev_lock = UID_CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next_prev = HashMap::with_capacity(samples.len());
     let mut rows = Vec::with_capacity(samples.len());
 
     for s in samples.iter() {
-        let pcpu = match prev_guard.get(&s.pid) {
-            Some(&(prev_at, prev_ns)) => {
-                let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
-                if wall_ns > 0.0 && s.total_cpu_ns >= prev_ns {
-                    ((s.total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
-                } else {
-                    0.0
-                }
-            }
-            None => 0.0,
-        };
-        next_prev.insert(s.pid, (now, s.total_cpu_ns));
         rows.push(NativeUidPsRow {
             pid: s.pid,
             ppid: s.ppid,
             etime: format_etime(now_epoch_sec.saturating_sub(s.start_sec)),
-            pcpu: round1(pcpu),
+            pcpu: round1(s.pcpu),
             rss_kb: s.rss_kb,
             comm: s.comm.to_string(),
         });
     }
-    *prev_guard = next_prev;
     Some(rows)
 }
 
@@ -278,8 +296,22 @@ pub(crate) fn canonical_process_name_str(comm: &str) -> &str {
             return app_name;
         }
     }
+    if let Some(tool) = versioned_install_name(trimmed) {
+        return tool;
+    }
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
     base.strip_prefix('-').unwrap_or(base)
+}
+
+/// `claude` for `…/claude/versions/2.1.357`: self-updating installs name the
+/// executable after its version, so the tool name is two directories up.
+fn versioned_install_name(path: &str) -> Option<&str> {
+    let (dir, file) = path.rsplit_once('/')?;
+    if !file.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let tool = dir.strip_suffix("/versions")?.rsplit('/').next()?;
+    (!tool.is_empty()).then_some(tool)
 }
 
 pub(crate) fn canonical_process_name(comm: &str) -> String {
@@ -637,7 +669,8 @@ pub(crate) struct NativeUidProcessSample {
     pub ppid: u32,
     pub is_stopped: bool,
     pub start_sec: u64,
-    pub total_cpu_ns: u64,
+    /// CPU use since the previous scan; 0 for a PID first seen in this scan.
+    pub pcpu: f64,
     pub rss_kb: u64,
     pub comm: Arc<str>,
 }
@@ -663,9 +696,14 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
     let (numer, denom) = mach_timebase();
     let expected = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
     let mut path_buf = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let path_cache = PID_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut prev_paths = std::mem::take(&mut *path_cache.lock().unwrap_or_else(|e| e.into_inner()));
+    // Held for the whole scan so a concurrent caller never sees it half-built.
+    let mut state = UID_SCAN_STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut next_paths = HashMap::with_capacity(pids.len());
+    let mut next_cpu = HashMap::with_capacity(pids.len());
+    let now = Instant::now();
     let mut out = Vec::with_capacity(pids.len());
     let now_epoch_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -697,8 +735,13 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
 
         let pid_u32 = pid as u32;
         let start_sec = info.pbsd.pbi_start_tvsec;
-        let comm: Arc<str> = if let Some(cached) = prev_paths.remove(&(pid_u32, start_sec)) {
-            next_paths.insert((pid_u32, start_sec), Arc::clone(&cached));
+        let kernel_comm = info.pbsd.pbi_comm;
+        let cached = state
+            .paths
+            .remove(&(pid_u32, start_sec))
+            .filter(|(seen_comm, _)| *seen_comm == kernel_comm);
+        let comm: Arc<str> = if let Some((_, cached)) = cached {
+            next_paths.insert((pid_u32, start_sec), (kernel_comm, Arc::clone(&cached)));
             cached
         } else {
             let plen = unsafe {
@@ -732,7 +775,7 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
             let should_cache =
                 !is_interp || matched_agent || now_epoch_sec.saturating_sub(start_sec) > 3;
             if should_cache {
-                next_paths.insert((pid_u32, start_sec), Arc::clone(&arc));
+                next_paths.insert((pid_u32, start_sec), (kernel_comm, Arc::clone(&arc)));
             }
             arc
         };
@@ -742,13 +785,22 @@ pub(crate) fn list_uid_process_samples() -> Option<Vec<NativeUidProcessSample>> 
             ppid: info.pbsd.pbi_ppid,
             is_stopped: info.pbsd.pbi_status == SSTOP_STATUS,
             start_sec,
-            total_cpu_ns,
+            pcpu: compute_cpu_percent_delta(
+                &state.cpu_prev,
+                &mut next_cpu,
+                pid_u32,
+                total_cpu_ns,
+                now,
+            ),
             rss_kb: info.ptinfo.pti_resident_size / 1024,
             comm,
         });
     }
 
-    *path_cache.lock().unwrap_or_else(|e| e.into_inner()) = next_paths;
+    *state = UidScanState {
+        paths: next_paths,
+        cpu_prev: next_cpu,
+    };
     Some(out)
 }
 
@@ -802,6 +854,9 @@ pub(crate) fn pid_path(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn path_file_name(path: &str) -> Option<String> {
+    if let Some(tool) = versioned_install_name(path) {
+        return Some(tool.to_string());
+    }
     Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -835,6 +890,11 @@ pub(crate) fn pid_short_name(pid: u32) -> Option<String> {
     if len > 0 {
         let end = (len as usize).min(buf.len());
         if let Some(name) = cstr_from_bytes(&buf[..end]) {
+            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                if let Some(tool) = pid_path(pid).as_deref().and_then(versioned_install_name) {
+                    return Some(tool.to_string());
+                }
+            }
             return Some(name);
         }
     }
@@ -908,7 +968,8 @@ mod tests {
     };
     #[cfg(target_os = "macos")]
     use super::{
-        list_all_pids, pid_cwd, pid_ppid_and_comm, pid_short_name, user_ps_snapshot_native,
+        list_all_pids, list_uid_process_samples, pid_cwd, pid_ppid_and_comm, pid_short_name,
+        user_ps_snapshot_native,
     };
 
     #[cfg(target_os = "macos")]
@@ -926,6 +987,59 @@ mod tests {
         assert!(parts[3].contains(':'));
         assert!(parts[4].parse::<f64>().is_ok());
         assert!(parts[5].parse::<u64>().is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uid_samples_follow_exec_within_the_same_pid() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _; exec /bin/sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let comm_of = || {
+            list_uid_process_samples()
+                .expect("uid samples")
+                .into_iter()
+                .find(|s| s.pid == pid)
+                .map(|s| s.comm.to_string())
+        };
+        let before = comm_of();
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::pid_path(pid).as_deref() != Some("/bin/sleep")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let after = comm_of();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(before.as_deref(), Some("/bin/sleep"));
+        assert_eq!(after.as_deref(), Some("/bin/sleep"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn consumers_of_one_shared_sample_see_the_same_cpu_percent() {
+        let self_cpu = || {
+            super::native_uid_ps_rows()
+                .expect("rows")
+                .into_iter()
+                .find(|r| r.pid == std::process::id())
+                .expect("current pid")
+                .pcpu
+        };
+        let _ = self_cpu();
+        let busy_until = std::time::Instant::now() + std::time::Duration::from_millis(2200);
+        while std::time::Instant::now() < busy_until {
+            std::hint::spin_loop();
+        }
+        let first = self_cpu();
+        let second = self_cpu();
+        assert!(first > 0.0, "first consumer got {first}");
+        assert!(second > 0.0, "second consumer got {second}");
     }
 
     #[cfg(target_os = "macos")]
@@ -1035,6 +1149,67 @@ mod tests {
                 "unexpected match for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn versioned_installs_are_named_after_the_tool() {
+        let claude = "/Users/dev/.local/share/claude/versions/2.1.357";
+        assert_eq!(super::canonical_process_name_str(claude), "claude");
+        assert_eq!(classify_ai_agent(claude), Some("Claude Code"));
+        for (path, name) in [
+            ("/Users/dev/.nvm/versions/node/v20.1.0/bin/node", "node"),
+            ("/opt/tool/versions/run", "run"),
+            ("/versions/2.1.357", "2.1.357"),
+            ("2.1.357", "2.1.357"),
+        ] {
+            assert_eq!(super::canonical_process_name_str(path), name, "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libproc_names_resolve_versioned_installs() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("claude/versions");
+        std::fs::create_dir_all(&dir).expect("create versions dir");
+        let exe = dir.join("2.1.357");
+        std::fs::copy(std::env::current_exe().expect("test exe"), &exe).expect("copy test exe");
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "proc_info::tests::versioned_install_child",
+            ])
+            .env("STATPULSE_VERSIONED_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn versioned binary");
+        let pid = child.id();
+        let short = pid_short_name(pid);
+        let port_name = super::pid_short_name_and_system(pid).0;
+        let sampled = list_uid_process_samples()
+            .expect("uid samples")
+            .into_iter()
+            .find(|s| s.pid == pid)
+            .and_then(|s| classify_ai_agent(&s.comm));
+        let parent = pid_ppid_and_comm(pid).and_then(|(_, comm)| classify_ai_agent(&comm));
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(short.as_deref(), Some("claude"));
+        assert_eq!(port_name.as_deref(), Some("claude"));
+        assert_eq!(sampled, Some("Claude Code"));
+        assert_eq!(parent, Some("Claude Code"));
+    }
+
+    #[test]
+    #[ignore = "child process body for libproc_names_resolve_versioned_installs"]
+    fn versioned_install_child() {
+        if std::env::var_os("STATPULSE_VERSIONED_CHILD").is_none() {
+            return;
+        }
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0_u8; 1]);
     }
 
     #[test]

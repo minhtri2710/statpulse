@@ -9,13 +9,9 @@ const MAX_TOP_PROCESSES: usize = 24;
 
 type ProcessCacheEntry = Option<(Instant, bool, Availability<Vec<ProcessReading>>)>;
 type RusagePrevMap = HashMap<u32, (Instant, u64, u64)>;
-#[cfg(any(test, target_os = "macos"))]
-type CpuPrevMap = HashMap<u32, (Instant, u64)>;
 
 static PROCESS_CACHE: OnceLock<Mutex<ProcessCacheEntry>> = OnceLock::new();
 static RUSAGE_PREV: OnceLock<Mutex<RusagePrevMap>> = OnceLock::new();
-#[cfg(target_os = "macos")]
-static CPU_PREV: OnceLock<Mutex<CpuPrevMap>> = OnceLock::new();
 
 pub struct ProcessAdapter;
 
@@ -63,29 +59,6 @@ impl ProcessAdapter {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn compute_cpu_percent_delta(
-    prev_map: &CpuPrevMap,
-    next_prev: &mut CpuPrevMap,
-    pid: u32,
-    total_cpu_ns: u64,
-    now: Instant,
-) -> f64 {
-    let pcpu = match prev_map.get(&pid) {
-        Some(&(prev_at, prev_ns)) => {
-            let wall_ns = now.duration_since(prev_at).as_nanos() as f64;
-            if wall_ns > 0.0 && total_cpu_ns >= prev_ns {
-                ((total_cpu_ns - prev_ns) as f64 / wall_ns) * 100.0
-            } else {
-                0.0
-            }
-        }
-        None => 0.0,
-    };
-    next_prev.insert(pid, (now, total_cpu_ns));
-    pcpu
-}
-
 #[cfg(target_os = "macos")]
 fn read_native_top_processes(include_rusage: bool) -> Availability<Vec<ProcessReading>> {
     let Some(samples) = crate::proc_info::shared_uid_process_samples() else {
@@ -94,24 +67,13 @@ fn read_native_top_processes(include_rusage: bool) -> Availability<Vec<ProcessRe
         };
     };
 
-    let now = Instant::now();
-    let prev_lock = CPU_PREV.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut prev_guard = prev_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next_prev = HashMap::with_capacity(samples.len());
-
-    let grouped = collect_grouped_apps(samples.iter().map(|s| {
-        let pcpu =
-            compute_cpu_percent_delta(&prev_guard, &mut next_prev, s.pid, s.total_cpu_ns, now);
-        ProcessSample {
-            pid: s.pid,
-            is_paused: s.is_stopped,
-            pcpu,
-            rss_kb: s.rss_kb,
-            comm: &s.comm,
-        }
+    let grouped = collect_grouped_apps(samples.iter().map(|s| ProcessSample {
+        pid: s.pid,
+        is_paused: s.is_stopped,
+        pcpu: s.pcpu,
+        rss_kb: s.rss_kb,
+        comm: &s.comm,
     }));
-    *prev_guard = next_prev;
-    drop(prev_guard);
 
     let mut readings = select_top_multi(&grouped, MAX_TOP_PROCESSES);
     if include_rusage {
@@ -240,20 +202,18 @@ struct AppAccumulator {
 
 fn collect_grouped_apps<'a>(
     samples: impl Iterator<Item = ProcessSample<'a>>,
-) -> BTreeMap<String, AppAccumulator> {
-    let mut grouped: BTreeMap<String, AppAccumulator> = BTreeMap::new();
+) -> BTreeMap<&'a str, AppAccumulator> {
+    let mut grouped: BTreeMap<&'a str, AppAccumulator> = BTreeMap::new();
 
     for sample in samples {
         let name = canonical_process_name_str(sample.comm);
         if name.is_empty() || name == "ps" {
             continue;
         }
-        let entry = grouped
-            .entry(name.to_string())
-            .or_insert_with(|| AppAccumulator {
-                best_cpu_for_pid: -1.0,
-                ..Default::default()
-            });
+        let entry = grouped.entry(name).or_insert_with(|| AppAccumulator {
+            best_cpu_for_pid: -1.0,
+            ..Default::default()
+        });
         entry.cpu_sum += sample.pcpu;
         entry.rss_kb_sum = entry.rss_kb_sum.saturating_add(sample.rss_kb);
         entry.process_count = entry.process_count.saturating_add(1);
@@ -296,7 +256,7 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
             }
             let memory_mb = round1(acc.rss_kb_sum as f64 / 1024.0);
             Some(ProcessReading {
-                name,
+                name: name.to_string(),
                 cpu_percent,
                 memory_mb,
                 process_count: acc.process_count,
@@ -323,7 +283,7 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
 /// Keeps the deduplicated union of top CPU and top RAM consumers (so memory-heavy
 /// idle processes like Docker/Ollama/Chrome never disappear under MEM sorting).
 fn select_top_multi(
-    grouped: &BTreeMap<String, AppAccumulator>,
+    grouped: &BTreeMap<&str, AppAccumulator>,
     max_items: usize,
 ) -> Vec<ProcessReading> {
     let mut all: Vec<ProcessReading> = grouped
@@ -336,7 +296,7 @@ fn select_top_multi(
                 return None;
             }
             Some(ProcessReading {
-                name: name.clone(),
+                name: name.to_string(),
                 cpu_percent,
                 memory_mb,
                 process_count: acc.process_count,
@@ -423,7 +383,7 @@ pub(crate) fn compute_rusage_deltas(
 }
 
 fn enrich_processes_with_rusage(
-    grouped: &BTreeMap<String, AppAccumulator>,
+    grouped: &BTreeMap<&str, AppAccumulator>,
     readings: &mut [ProcessReading],
 ) {
     if readings.is_empty() {
@@ -433,7 +393,7 @@ fn enrich_processes_with_rusage(
     let mut rusage_by_pid: HashMap<u32, crate::macos_bridge::NativeProcRusage> = HashMap::new();
 
     for reading in readings.iter() {
-        if let Some(acc) = grouped.get(&reading.name) {
+        if let Some(acc) = grouped.get(reading.name.as_str()) {
             for &(pid, _, _) in acc.pids.iter().take(12) {
                 if let Some(ru) = crate::macos_bridge::read_proc_rusage(pid) {
                     rusage_samples.push((
@@ -454,7 +414,7 @@ fn enrich_processes_with_rusage(
     };
 
     for reading in readings.iter_mut() {
-        let Some(acc) = grouped.get(&reading.name) else {
+        let Some(acc) = grouped.get(reading.name.as_str()) else {
             continue;
         };
         let mut footprint_bytes = 0_u64;
@@ -495,6 +455,8 @@ fn enrich_processes_with_rusage(
 mod tests {
     use super::*;
     use crate::proc_info::canonical_process_name;
+    #[cfg(target_os = "macos")]
+    use crate::proc_info::{compute_cpu_percent_delta, CpuPrevMap};
 
     #[test]
     fn canonical_name_rolls_up_app_bundles_and_strips_paths() {
