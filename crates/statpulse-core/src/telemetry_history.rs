@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -169,6 +170,8 @@ struct HistoryInner {
 
 pub struct TelemetryHistoryStore {
     persist_path: Option<PathBuf>,
+    // Set when a file exists at `persist_path` that could not be loaded.
+    preserve_existing: AtomicBool,
     inner: Mutex<HistoryInner>,
 }
 
@@ -181,9 +184,15 @@ impl Default for TelemetryHistoryStore {
 impl TelemetryHistoryStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
         let mut inner = HistoryInner::default();
+        let mut preserve_existing = false;
         if let Some(ref path) = persist_path {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                if let Ok(persisted) = serde_json::from_str::<PersistedTelemetryHistory>(&raw) {
+            let loaded = std::fs::read(path).and_then(|raw| {
+                serde_json::from_slice::<PersistedTelemetryHistory>(&raw)
+                    .map_err(std::io::Error::from)
+            });
+            match loaded {
+                Err(error) => preserve_existing = error.kind() != std::io::ErrorKind::NotFound,
+                Ok(persisted) => {
                     let now = now_ms();
                     inner.buckets_1h = persisted
                         .buckets_1h
@@ -213,6 +222,7 @@ impl TelemetryHistoryStore {
         }
         Self {
             persist_path,
+            preserve_existing: AtomicBool::new(preserve_existing),
             inner: Mutex::new(inner),
         }
     }
@@ -256,9 +266,27 @@ impl TelemetryHistoryStore {
             }
         };
 
-        if let (Some(path), Some(data)) = (&self.persist_path, maybe_snapshot) {
-            let _ = write_persisted_atomic(path, &data);
+        if let Some(data) = maybe_snapshot {
+            let _ = self.persist(&data);
         }
+    }
+
+    fn persist(&self, data: &PersistedTelemetryHistory) -> Result<(), String> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        if self.preserve_existing.load(Ordering::SeqCst) {
+            let backup = path.with_extension(format!("json.unreadable-{}", now_ms()));
+            match std::fs::rename(path, backup) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "unreadable history could not be set aside: {error}"
+                    ));
+                }
+                _ => self.preserve_existing.store(false, Ordering::SeqCst),
+            }
+        }
+        write_persisted_atomic(path, data)
     }
 
     pub fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
@@ -296,8 +324,8 @@ impl TelemetryHistoryStore {
             build_payload(&guard, "2m")
         };
 
-        if let (Some(path), Some(data)) = (&self.persist_path, persist_data) {
-            let _ = write_persisted_atomic(path, &data);
+        if let Some(data) = persist_data {
+            let _ = self.persist(&data);
         }
         payload
     }
@@ -336,9 +364,7 @@ impl TelemetryHistoryStore {
             data.recent_sessions.insert(0, summary.clone());
             data.recent_sessions.truncate(MAX_RECORDED_SESSIONS);
         }
-        if let Some(path) = &self.persist_path {
-            write_persisted_atomic(path, &data)?;
-        }
+        self.persist(&data)?;
         if let Some(recording) = guard.active_recording.take().filter(|_| summary.is_some()) {
             guard.last_session_samples = recording.samples;
         }
@@ -725,6 +751,49 @@ mod tests {
         );
         let decoded: PersistedTelemetryHistory = serde_json::from_value(interim).unwrap();
         assert_eq!(HistorySample::from(decoded.buckets_1h[0].clone()), sample);
+    }
+
+    #[test]
+    fn unreadable_history_is_set_aside_instead_of_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry-history.json");
+        std::fs::write(&path, b"{truncated").unwrap();
+
+        let store = TelemetryHistoryStore::new(Some(path.clone()));
+        store.finish_recording_and_flush().unwrap();
+        store.finish_recording_and_flush().unwrap();
+
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|other| *other != path)
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"{truncated");
+        serde_json::from_slice::<PersistedTelemetryHistory>(&std::fs::read(&path).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn history_written_by_the_released_version_loads() {
+        let now = now_ms();
+        let sample = format!(
+            r#"{{"ts_ms":{now},"temp":61.5,"cpu":12.0,"mem_pct":55.0,"fan_rpm":1800.0,"sys_power":22.5,"gpu_pct":30.0,"net_down_kbps":0.0,"net_up_kbps":4.0,"net_down_missing":true}}"#
+        );
+        let json = format!(
+            "{{\n  \"buckets_1h\": [{sample}],\n  \"buckets_24h\": [{sample}],\n  \"buckets_7d\": [{sample}],\n  \"recent_sessions\": [{{\"id\":\"rec-1\",\"label\":\"Before\",\"started_at_ms\":1,\"ended_at_ms\":2,\"duration_secs\":0,\"sample_count\":1,\"avg_temp\":60.0,\"peak_temp\":61.0,\"avg_cpu\":10.0,\"avg_power_w\":20.0,\"avg_fan_rpm\":1800.0}}]\n}}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry-history.json");
+        std::fs::write(&path, json).unwrap();
+
+        for window in ["1h", "24h", "7d"] {
+            let payload = read_persisted_payload(&path, window);
+            assert_eq!(payload.samples.len(), 1);
+            assert_eq!(payload.samples[0].net_down_kbps, None);
+            assert_eq!(payload.samples[0].net_up_kbps, Some(4.0));
+            assert_eq!(payload.recent_sessions.len(), 1);
+        }
     }
 
     #[test]
