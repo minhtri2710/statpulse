@@ -105,6 +105,11 @@ pub fn try_accept_once(
 ) -> Result<bool, String> {
     match listener.accept() {
         Ok((stream, _)) => {
+            // macOS hands the listener's O_NONBLOCK to accepted sockets, which
+            // would turn a client that has not written yet into a failed read.
+            stream
+                .set_nonblocking(false)
+                .map_err(|error| error.to_string())?;
             serve_connection(stream, authorized_uid, hardware, lease)?;
             Ok(true)
         }
@@ -203,7 +208,7 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_once, send_command, serve_connection_with_timeout};
+    use super::{accept_once, send_command, serve_connection_with_timeout, try_accept_once};
     use crate::fan_actuation::lease::ActuationLease;
     use crate::fan_actuation::protocol::{FanCommand, FanEnvelope, FanHardware, FanResponse};
     use std::collections::BTreeMap;
@@ -376,6 +381,61 @@ mod tests {
         let hardware = server.join().unwrap();
         assert!(response.contains("error"));
         assert_eq!(hardware.restored, vec![0, 1]);
+    }
+
+    #[test]
+    fn slow_first_write_on_a_nonblocking_listener_is_not_an_error() {
+        // The daemon's listener is non-blocking and wakes on connect, so it can
+        // reach the read before the client has written its request.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            client
+                .write_all(b"{\"command\":\"set_target\",\"fan_id\":0,\"rpm\":3200}\n")
+                .unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        });
+
+        let mut hardware = FixtureHardware::default().with_fan(0, 1200, 6000);
+        let mut lease = ActuationLease::new(Duration::from_secs(5), Instant::now());
+        let uid = unsafe { libc::geteuid() };
+        assert!(try_accept_once(&listener, uid, &mut hardware, &mut lease).unwrap());
+
+        let reply = writer.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<FanResponse>(&reply).unwrap(),
+            FanResponse::Ok
+        );
+        assert_eq!(hardware.targets.get(&0), Some(&3200));
+        assert!(hardware.restored.is_empty());
+    }
+
+    #[test]
+    fn oversized_request_is_refused_and_restores_system_auto() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        client.write_all(&[b' '; 4097]).unwrap();
+        let mut hardware = FixtureHardware::default().with_fan(0, 1200, 6000);
+        let mut lease = ActuationLease::new(Duration::from_secs(5), Instant::now());
+        serve_connection_with_timeout(
+            server,
+            uid,
+            &mut hardware,
+            &mut lease,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("too large"), "{reply}");
+        assert_eq!(hardware.restored, vec![0]);
     }
 
     #[test]
