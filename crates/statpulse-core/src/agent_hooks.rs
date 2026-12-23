@@ -1,17 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Notify};
 
 const APPROVAL_TIMEOUT_SECS: u64 = 115;
 const STALE_SESSION_MS: u64 = 2 * 3_600 * 1_000;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+// Tool inputs and results can be large, but not unbounded.
+const MAX_REQUEST_BYTES: u64 = 32 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentApprovalRequest {
@@ -239,9 +243,10 @@ async fn handle_hook_connection(state: Arc<AgentHooksState>, mut stream: UnixStr
     }
 
     let (reader, mut writer) = stream.split();
-    let mut lines = BufReader::new(reader);
+    let mut lines = BufReader::new(reader.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
-    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+    let read = tokio::time::timeout(REQUEST_TIMEOUT, lines.read_line(&mut line)).await;
+    if !matches!(read, Ok(Ok(1..))) {
         return;
     }
 
@@ -255,10 +260,39 @@ async fn handle_hook_connection(state: Arc<AgentHooksState>, mut stream: UnixStr
         }
     };
 
-    let response = process_hook_envelope(&state, envelope).await;
+    let mut rest = Vec::new();
+    let response = tokio::select! {
+        biased;
+        response = process_hook_envelope(&state, envelope) => response,
+        // The hook process is gone, so nobody can receive a decision.
+        _ = lines.read_to_end(&mut rest) => return,
+    };
     if let Ok(mut json) = serde_json::to_string(&response) {
         json.push('\n');
         let _ = writer.write_all(json.as_bytes()).await;
+    }
+}
+
+// Withdraws an unanswered approval however its request ends: timeout or a
+// vanished client.
+struct PendingGuard<'a> {
+    state: &'a AgentHooksState,
+    req_id: String,
+    session_id: String,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|w| w.request.id != self.req_id);
+        let unanswered = guard.len() != before;
+        drop(guard);
+        if unanswered {
+            self.state
+                .update_session_status(&self.session_id, "working");
+            self.state.notify.notify_waiters();
+        }
     }
 }
 
@@ -347,14 +381,15 @@ async fn process_hook_envelope(
         }
         state.notify.notify_waiters();
 
+        let _pending = PendingGuard {
+            state,
+            req_id,
+            session_id,
+        };
         let decision =
             match tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx).await {
                 Ok(Ok(dec)) => dec,
-                _ => {
-                    let mut guard = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.retain(|w| w.request.id != req_id);
-                    "defer".to_string()
-                }
+                _ => "defer".to_string(),
             };
 
         if decision == "allow" || decision == "deny" {
@@ -411,7 +446,7 @@ fn rand_suffix() -> u64 {
 }
 
 pub fn handle_hook_cli(source: &str) -> Result<i32, String> {
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, Read};
     use std::os::unix::net::UnixStream as StdUnixStream;
 
     let mut stdin_buf = String::new();
@@ -474,19 +509,45 @@ fn hook_command_string() -> String {
     "statpulse hook claude-code".to_string()
 }
 
+// Ours is the command this build writes, or a StatPulse executable in the form
+// every release has written: `<exe> hook claude-code`, quoted if it has spaces.
+fn is_statpulse_command(item: &serde_json::Value) -> bool {
+    let Some(cmd) = item.get("command").and_then(|c| c.as_str()) else {
+        return false;
+    };
+    if cmd == hook_command_string() {
+        return true;
+    }
+    let Some(exe) = cmd.strip_suffix(" hook claude-code") else {
+        return false;
+    };
+    let exe = match exe.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
+        Some(quoted) => quoted,
+        None if exe.contains(char::is_whitespace) => return false,
+        None => exe,
+    };
+    Path::new(exe)
+        .file_name()
+        .is_some_and(|name| name == "statpulse" || name == "statpulse-rune")
+}
+
 fn is_statpulse_hook_entry(entry: &serde_json::Value) -> bool {
     entry
         .get("hooks")
         .and_then(|h| h.as_array())
-        .map(|arr| {
-            arr.iter().any(|item| {
-                item.get("command")
-                    .and_then(|c| c.as_str())
-                    .map(|cmd| cmd.contains("hook claude-code"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+        .is_some_and(|arr| arr.iter().any(is_statpulse_command))
+}
+
+// Removes only StatPulse's commands; an entry goes away when nothing is left.
+fn remove_statpulse_commands(entry: &mut serde_json::Value) -> bool {
+    if !is_statpulse_hook_entry(entry) {
+        return true;
+    }
+    let Some(items) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+        return true;
+    };
+    items.retain(|item| !is_statpulse_command(item));
+    !items.is_empty()
 }
 
 pub fn are_claude_hooks_installed() -> bool {
@@ -559,7 +620,7 @@ pub fn install_claude_code_hooks(
         let arr = entry
             .as_array_mut()
             .ok_or_else(|| format!("hooks.{ev} must be an array"))?;
-        arr.retain(|item| !is_statpulse_hook_entry(item));
+        arr.retain_mut(remove_statpulse_commands);
         if enable {
             arr.push(serde_json::json!({
                 "hooks": [{
@@ -577,11 +638,27 @@ pub fn install_claude_code_hooks(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{formatted}\n")).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    write_settings(&path, &format!("{formatted}\n")).map_err(|e| e.to_string())?;
 
     Ok(enable)
+}
+
+// Atomic replace that writes through a symlinked settings file and keeps its
+// permissions: it can hold API keys.
+fn write_settings(path: &Path, contents: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(contents.as_bytes())?;
+    if let Ok(existing) = std::fs::metadata(&path) {
+        file.as_file().set_permissions(existing.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -630,6 +707,97 @@ mod tests {
         let resp = fut.await.unwrap();
         assert_eq!(resp["decision"], "allow");
         assert_eq!(resp["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    }
+
+    #[tokio::test]
+    async fn approval_is_withdrawn_when_the_hook_client_disconnects() {
+        let state = Arc::new(AgentHooksState::new(PathBuf::from("/tmp/unused-test.sock")));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let connection = tokio::spawn(handle_hook_connection(Arc::clone(&state), server));
+        client
+            .write_all(b"{\"source\":\"claude-code\",\"payload\":{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"gone\",\"cwd\":\"/Users/dev/project\"}}\n")
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if !state.status().pending_approvals.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.status().pending_approvals.len(), 1);
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), connection)
+            .await
+            .expect("the request must end with its client")
+            .unwrap();
+        let status = state.status();
+        assert!(status.pending_approvals.is_empty());
+        assert_eq!(status.sessions[0].status, "working");
+    }
+
+    #[test]
+    fn install_keeps_the_settings_symlink_mode_and_other_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles.json");
+        let settings = dir.path().join("settings.json");
+        // The user merged StatPulse's command into an entry of their own.
+        std::fs::write(
+            &target,
+            serde_json::json!({
+                "hooks": { "Stop": [{ "hooks": [
+                    { "type": "command", "command": "user-notify" },
+                    { "type": "command", "command": "/Applications/StatPulse.app/Contents/MacOS/statpulse hook claude-code" },
+                    { "type": "command", "command": "other-tool hook claude-code" },
+                    { "type": "command", "command": "/Users/me/dev/statpulse/bin/user-notify hook claude-code" },
+                    { "type": "command", "command": "\"/Users/me/My Apps/StatPulse.app/Contents/MacOS/statpulse\" hook claude-code" }
+                ] }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+
+        install_claude_code_hooks(false, Some(&settings)).unwrap();
+
+        assert!(std::fs::symlink_metadata(&settings)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        let commands: Vec<_> = json["hooks"]["Stop"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "user-notify",
+                "other-tool hook claude-code",
+                "/Users/me/dev/statpulse/bin/user-notify hook claude-code"
+            ]
+        );
+    }
+
+    #[test]
+    fn install_leaves_neighbouring_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let backup = dir.path().join("settings.json.tmp");
+        std::fs::write(&backup, b"user backup").unwrap();
+
+        install_claude_code_hooks(true, Some(&settings)).unwrap();
+
+        assert_eq!(std::fs::read(&backup).unwrap(), b"user backup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
