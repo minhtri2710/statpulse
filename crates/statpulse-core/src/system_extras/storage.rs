@@ -1,11 +1,11 @@
 use super::cache_cleanup;
-use super::SwrCache;
+use super::{cmd_stdout, cmd_stdout_within, SwrCache};
 use crate::application_preferences::contract::default_workspace_roots;
-use crate::proc_info::{cmd_stdout, find_cli_binary, round1};
+use crate::proc_info::{find_cli_binary, round1};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DiskMetrics {
@@ -60,24 +60,23 @@ static CACHE_SCAN_CACHE: SwrCache<Vec<RebuildableCacheItem>> = SwrCache::new();
 static APFS_SNAPSHOT_CACHE: SwrCache<u32> = SwrCache::new();
 static PURGEABLE_BYTES_CACHE: SwrCache<u64> = SwrCache::new();
 
-pub(super) fn clear_expanded_caches() {
-    HOMEBREW_OUTDATED_CACHE.clear();
-    CACHE_SCAN_CACHE.clear();
-    SSD_HEALTH_CACHE.clear();
-}
-
 static WORKSPACE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_workspace_roots(roots: Vec<String>) {
     let lock = WORKSPACE_ROOTS.get_or_init(|| Mutex::new(default_workspace_roots()));
+    let roots = if roots.is_empty() {
+        default_workspace_roots()
+    } else {
+        roots
+    };
+    // Every preference save lands here; only new roots make the scan stale.
     if let Ok(mut guard) = lock.lock() {
-        *guard = if roots.is_empty() {
-            default_workspace_roots()
-        } else {
-            roots
-        };
+        if *guard == roots {
+            return;
+        }
+        *guard = roots;
     }
-    CACHE_SCAN_CACHE.store(Vec::new());
+    CACHE_SCAN_CACHE.clear();
     super::EXTRAS_CACHE.invalidate();
 }
 
@@ -229,26 +228,17 @@ fn scan_rebuildable_caches_uncached() -> Vec<RebuildableCacheItem> {
         return Vec::new();
     };
     let roots = current_workspace_roots();
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut results = Vec::new();
     for (id, label, rel, min_kib) in discover_cache_targets(&home, &roots) {
         let Ok(Some(pin)) = cache_cleanup::inspect_in_roots(&home, &rel, min_kib, &roots) else {
             continue;
-        };
-        let age_days = if pin.mtime_unix_secs > 0 && now_secs > pin.mtime_unix_secs {
-            ((now_secs - pin.mtime_unix_secs) / 86_400) as u32
-        } else {
-            0
         };
         results.push(RebuildableCacheItem {
             id: format!("{id}@{}:{}", pin.dev, pin.ino),
             label,
             path: home.join(&rel).to_string_lossy().into_owned(),
             size_mb: round1(pin.kib as f64 / 1024.0),
-            age_days,
+            age_days: cache_cleanup::age_days(pin.mtime_unix_secs),
         });
     }
     results.sort_by(|a, b| b.size_mb.total_cmp(&a.size_mb));
@@ -283,7 +273,7 @@ pub fn clean_rebuildable_cache(cache_id: &str) -> Result<Vec<RebuildableCacheIte
         .find(|(id, _, _, _)| id == logical_id)
         .ok_or_else(|| format!("Unknown cache target: {cache_id}"))?;
 
-    cache_cleanup::clean_in_roots(&home, &target_rel, expected_dev, expected_ino, &roots)
+    cache_cleanup::clean_in_roots(&home, &target_rel, expected_dev, expected_ino, 0, &roots)
         .map_err(|e| e.to_string())?;
 
     let fresh = scan_rebuildable_caches_uncached();
@@ -306,7 +296,15 @@ pub fn clean_stale_rebuildable_caches(
             continue;
         };
         if let Some((_, _, rel, _)) = targets.iter().find(|(id, _, _, _)| id == logical_id) {
-            if cache_cleanup::clean_in_roots(&home, rel, expected_dev, expected_ino, &roots).is_ok()
+            if cache_cleanup::clean_in_roots(
+                &home,
+                rel,
+                expected_dev,
+                expected_ino,
+                min_age_days,
+                &roots,
+            )
+            .is_ok()
             {
                 cleaned += 1;
             }
@@ -364,8 +362,12 @@ pub fn parse_ssd_smart_json(nvme_json: &str, smartctl_raw: &str) -> SsdHealthMet
 
 pub(super) fn collect_ssd_health() -> SsdHealthMetrics {
     SSD_HEALTH_CACHE.get_or_refresh(Duration::from_secs(180), || {
-        let nvme_json = cmd_stdout("/usr/sbin/system_profiler", &["SPNVMeDataType", "-json"])
-            .unwrap_or_default();
+        let nvme_json = cmd_stdout_within(
+            "/usr/sbin/system_profiler",
+            &["SPNVMeDataType", "-json"],
+            Duration::from_secs(30),
+        )
+        .unwrap_or_default();
         let smartctl_raw =
             find_cli_binary(&["/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"])
                 .and_then(|bin| cmd_stdout(bin, &["-A", "/dev/disk0"]))
@@ -414,7 +416,9 @@ pub(super) fn collect_homebrew_outdated() -> HomebrewOutdatedInfo {
         let Some(brew) = find_cli_binary(&["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) else {
             return HomebrewOutdatedInfo::default();
         };
-        let raw = cmd_stdout(brew, &["outdated", "--quiet"]).unwrap_or_default();
+        // brew may update its index over the network first.
+        let limit = Duration::from_secs(120);
+        let raw = cmd_stdout_within(brew, &["outdated", "--quiet"], limit).unwrap_or_default();
         let all: Vec<String> = raw
             .lines()
             .map(str::trim)
@@ -476,6 +480,31 @@ pub fn run_nvme_benchmark() -> Result<DiskBenchmarkResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_workspace_roots_never_marks_an_empty_scan_as_fresh() {
+        let item = RebuildableCacheItem {
+            id: "a@1:2".into(),
+            label: "a".into(),
+            path: "/a".into(),
+            size_mb: 1.0,
+            age_days: 0,
+        };
+        let is_fresh = || {
+            let guard = CACHE_SCAN_CACHE.cell.get().unwrap().lock().unwrap();
+            guard.updated_at.is_some()
+        };
+        let original = current_workspace_roots();
+        CACHE_SCAN_CACHE.store(vec![item.clone()]);
+        set_workspace_roots(original.clone());
+        assert_eq!(CACHE_SCAN_CACHE.peek(), vec![item]);
+        assert!(is_fresh());
+
+        set_workspace_roots(vec!["Elsewhere".into()]);
+        assert!(CACHE_SCAN_CACHE.peek().is_empty());
+        assert!(!is_fresh());
+        set_workspace_roots(original);
+    }
 
     #[test]
     fn parses_df_root() {

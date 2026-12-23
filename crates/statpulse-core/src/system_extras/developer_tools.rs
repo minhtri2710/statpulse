@@ -1,8 +1,8 @@
-use super::{parse_ps_rows, split_token, PsRow, SwrCache};
+use super::{cmd_stdout, cmd_stdout_within, parse_ps_rows, split_token, PsRow, SwrCache};
 use crate::application_preferences::contract::QuickSwitchId;
 use crate::ports::{self, ListeningPort};
 use crate::proc_info::{
-    canonical_process_name, classify_ai_agent, cmd_stdout, find_cli_binary, http_get_localhost,
+    canonical_process_name, classify_ai_agent, find_cli_binary, http_get_localhost,
     is_dev_server_binary, round1, round2,
 };
 use serde::{Deserialize, Serialize};
@@ -189,8 +189,7 @@ static WORKTREES_CACHE: SwrCache<Vec<GitWorktreeItem>> = SwrCache::new();
 pub(super) fn clear_expanded_caches(keep_ai_tokens: bool) {
     OLLAMA_CACHE.clear();
     CONTAINER_CACHE.clear();
-    LAUNCH_AGENTS_CACHE.clear();
-    WORKTREES_CACHE.clear();
+    // Launch agents and worktrees stay: a few KB that cost many processes to rebuild.
     if !keep_ai_tokens {
         AI_TOKENS_CACHE.clear();
         if let Ok(mut guard) = ai_file_usage_cache().lock() {
@@ -230,6 +229,14 @@ pub fn resolve_git_branch(project_path: &str) -> Option<String> {
 // Cheap yes/no probe for the keep-awake rule: same command classifier as the
 // session list, but no ports, SSD, or network collection.
 pub fn ai_agent_active() -> bool {
+    // The shared sample already answers most calls without a `ps`; `ps` still
+    // decides a "no" because it also lists the processes of other users.
+    #[cfg(target_os = "macos")]
+    if crate::proc_info::shared_uid_process_samples()
+        .is_some_and(|rows| rows.iter().any(|p| classify_ai_agent(&p.comm).is_some()))
+    {
+        return true;
+    }
     cmd_stdout("/bin/ps", &["-axo", "comm="]).is_some_and(|raw| {
         raw.lines()
             .any(|comm| classify_ai_agent(comm.trim()).is_some())
@@ -569,21 +576,51 @@ impl ProcessTarget {
         None
     }
 
-    pub fn terminate(self) -> Result<(), String> {
-        let result = verify_user_owned_target_pid(self.pid);
+    fn started_before(self, time: std::time::SystemTime) -> bool {
+        let (secs, micros) = self.start;
+        std::time::UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros) < time
+    }
+
+    /// Runs `check` on the PID and confirms that it still names this process.
+    fn verify_with(self, check: impl FnOnce(u32) -> Result<(), String>) -> Result<(), String> {
+        let result = check(self.pid);
         if Self::read(self.pid) != Some(self) {
             return Err(format!(
                 "Process {} changed or exited. Refresh before trying again.",
                 self.pid
             ));
         }
-        result?;
+        result
+    }
+
+    pub fn terminate(self) -> Result<(), String> {
+        self.verify_with(verify_user_owned_target_pid)?;
         send_termination_signal(self.pid)
     }
 }
 
+fn verify_signal_target(pid: u32) -> Result<(), String> {
+    match ProcessTarget::capture(pid) {
+        Ok(target) => target.verify_with(verify_user_owned_target_pid),
+        // The ownership check gives the clearer reason when it fails too.
+        Err(e) => verify_user_owned_target_pid(pid).and(Err(e)),
+    }
+}
+
+/// Terminates a PID taken from a listing that began at `listed_at`. A process
+/// that started later only reuses the listed PID.
+fn terminate_listed_process(pid: u32, listed_at: std::time::SystemTime) -> Result<(), String> {
+    let target = ProcessTarget::capture(pid)?;
+    if !target.started_before(listed_at) {
+        return Err(format!(
+            "Process {pid} changed or exited. Refresh before trying again."
+        ));
+    }
+    target.terminate()
+}
+
 pub fn terminate_user_process(pid: u32) -> Result<(), String> {
-    verify_user_owned_target_pid(pid)?;
+    verify_signal_target(pid)?;
     send_termination_signal(pid)
 }
 
@@ -601,7 +638,7 @@ fn send_termination_signal(pid: u32) -> Result<(), String> {
 }
 
 pub fn set_process_paused(pid: u32, paused: bool) -> Result<(), String> {
-    verify_user_owned_target_pid(pid)?;
+    verify_signal_target(pid)?;
     let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
     let sig_name = if paused { "SIGSTOP" } else { "SIGCONT" };
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
@@ -616,13 +653,13 @@ pub fn set_process_paused(pid: u32, paused: bool) -> Result<(), String> {
 }
 
 pub fn cleanup_orphaned_dev_servers() -> Result<u32, String> {
+    let listed_at = std::time::SystemTime::now();
     let ps_raw =
         cmd_stdout("/bin/ps", &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,comm="]).unwrap_or_default();
-    let ports = ports::list_listening_ports().unwrap_or_default();
-    let orphans = detect_orphaned_dev_servers(&ps_raw, &ports);
+    let orphans = detect_orphaned_dev_servers(&ps_raw, &[]);
     let mut terminated = 0_u32;
     for item in orphans {
-        if terminate_user_process(item.pid).is_ok() {
+        if terminate_listed_process(item.pid, listed_at).is_ok() {
             terminated += 1;
         }
     }
@@ -887,6 +924,30 @@ fn find_ollama_bin() -> Option<&'static str> {
         .or_else(|| cmd_stdout("/usr/bin/which", &["ollama"]).map(|_| "ollama"))
 }
 
+fn local_llm_runtime(p: &ListeningPort) -> Option<&'static str> {
+    let lower_proc = p.process_name.to_ascii_lowercase();
+    if p.port == 1234 || lower_proc.contains("lmstudio") || lower_proc == "lms" {
+        Some("LM Studio")
+    } else if lower_proc.contains("llama-server") || lower_proc.contains("mlx") {
+        Some("llama.cpp / MLX")
+    } else if p.port == 8000 && lower_proc.contains("python") {
+        Some("vLLM / MLX")
+    } else {
+        None
+    }
+}
+
+/// The process that serves `runtime` on `port` in this port list.
+fn find_llm_server<'a>(
+    ports: &'a [ListeningPort],
+    port: u16,
+    runtime: &str,
+) -> Option<&'a ListeningPort> {
+    ports
+        .iter()
+        .find(|p| p.port == port && local_llm_runtime(p) == Some(runtime))
+}
+
 fn collect_ollama_models_uncached() -> Vec<OllamaModelItem> {
     let mut models = Vec::new();
     let addr = "127.0.0.1:11434".parse().unwrap();
@@ -900,17 +961,7 @@ fn collect_ollama_models_uncached() -> Vec<OllamaModelItem> {
     }
     let open_ports = ports::cached_listening_ports_snapshot();
     for p in open_ports {
-        let lower_proc = p.process_name.to_ascii_lowercase();
-        let runtime = if p.port == 1234 || lower_proc.contains("lmstudio") || lower_proc == "lms" {
-            Some("LM Studio")
-        } else if lower_proc.contains("llama-server") || lower_proc.contains("mlx") {
-            Some("llama.cpp / MLX")
-        } else if p.port == 8000 && lower_proc.contains("python") {
-            Some("vLLM / MLX")
-        } else {
-            None
-        };
-        if let Some(rt) = runtime {
+        if let Some(rt) = local_llm_runtime(&p) {
             models.extend(probe_openai_runtime_models(p.port, rt));
         }
     }
@@ -944,10 +995,11 @@ pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaM
         return unload_ollama_model(name);
     }
     if let Some(port) = id.split('-').find_map(|seg| seg.parse::<u16>().ok()) {
-        if let Some(p) = ports::cached_listening_ports_snapshot()
-            .into_iter()
-            .find(|p| p.port == port)
-        {
+        // The cached list can be old: its PID may belong to another process now.
+        ports::invalidate_ports_cache();
+        let listed_at = std::time::SystemTime::now();
+        let open_ports = ports::list_listening_ports_fast()?;
+        if let Some(p) = find_llm_server(&open_ports, port, runtime) {
             if runtime.contains("LM Studio") {
                 if let Some(lms) = find_cli_binary(&["/opt/homebrew/bin/lms", "/usr/local/bin/lms"])
                 {
@@ -956,7 +1008,7 @@ pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaM
                     return Err("Use LM Studio UI or `lms` CLI to unload models.".into());
                 }
             } else {
-                terminate_user_process(p.pid)?;
+                terminate_listed_process(p.pid, listed_at)?;
             }
             let fresh = collect_ollama_models_uncached();
             OLLAMA_CACHE.store(fresh.clone());
@@ -1378,6 +1430,35 @@ pub(super) fn parse_launch_agent_plist(plist_path: &Path) -> (String, String) {
     (label, program)
 }
 
+type FileStamp = (u64, u64, i64, i64);
+
+/// First signing authority of `program`. `codesign` runs again only when the
+/// file changed. Authorities are printed from verbosity 2 on.
+fn signing_authority(program: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    static CACHE: Mutex<BTreeMap<String, (FileStamp, Option<String>)>> =
+        Mutex::new(BTreeMap::new());
+    let meta = std::fs::metadata(program).ok()?;
+    let stamp = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((saved, authority)) = guard.get(program) {
+            if *saved == stamp {
+                return authority.clone();
+            }
+        }
+    }
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-dvv", program])
+        .output()
+        .ok()?;
+    let authority = parse_codesign_output(&String::from_utf8_lossy(&output.stderr)).authority;
+    if let Ok(mut guard) = CACHE.lock() {
+        guard.insert(program.to_string(), (stamp, authority.clone()));
+    }
+    authority
+}
+
 fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
     let mut dirs = vec![("/Library/LaunchAgents".to_string(), "System")];
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -1426,13 +1507,8 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
                     if !binary_exists {
                         return (false, None, false);
                     }
-                    let raw = Command::new("/usr/bin/codesign")
-                        .args(["-dv", program])
-                        .output()
-                        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
-                        .unwrap_or_default();
-                    let parsed = parse_codesign_output(&raw);
-                    (parsed.authority.is_some(), parsed.authority, true)
+                    let authority = signing_authority(program);
+                    (authority.is_some(), authority, true)
                 })
             })
             .collect();
@@ -1691,7 +1767,7 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
             for chunk in out.chunks_mut(chunk_size) {
                 s.spawn(move || {
                     for wt in chunk {
-                        if let Some(status_raw) = cmd_stdout(
+                        if let Some(status_raw) = cmd_stdout_within(
                             "/usr/bin/git",
                             &[
                                 "--no-optional-locks",
@@ -1700,6 +1776,7 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
                                 "status",
                                 "--porcelain",
                             ],
+                            Duration::from_secs(30),
                         ) {
                             wt.dirty = !status_raw.trim().is_empty();
                         }
@@ -2092,6 +2169,9 @@ pub fn model_token_rates_per_million(model: Option<&str>) -> (f64, f64, f64) {
 }
 
 struct ParsedJsonlLine {
+    /// Hash of the message and request ids. Claude Code writes one line per
+    /// content block and repeats the message's usage on each of them.
+    message_key: Option<u64>,
     ts_ms: Option<u64>,
     inp: u64,
     out: u64,
@@ -2168,11 +2248,18 @@ fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let message_key = msg.and_then(|m| m["id"].as_str()).map(|id| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (id, val["requestId"].as_str()).hash(&mut hasher);
+        hasher.finish()
+    });
     let reported_cost = has_explicit_usage
         .then(|| usage.get("cost").and_then(|c| c["total"].as_f64()))
         .flatten()
         .filter(|c| c.is_finite() && *c > 0.0);
     Some(ParsedJsonlLine {
+        message_key,
         ts_ms,
         inp,
         out,
@@ -2202,11 +2289,48 @@ pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
     parse_agent_jsonl_usage_line_with_cost(line).map(|(usage, _)| usage)
 }
 
+/// Identifies one state of a log file. A replaced file can keep its length and
+/// its mtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogStamp {
+    mtime_ns: u64,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+impl LogStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Self {
+            mtime_ns,
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn mtime_ms(self) -> u64 {
+        self.mtime_ns / 1_000_000
+    }
+}
+
+struct UsageLog {
+    stamp: LogStamp,
+    path: PathBuf,
+}
+
 fn collect_recent_jsonl_files_with_len(
     root: &Path,
     depth: u8,
     cutoff_ms: u64,
-    out: &mut Vec<(u64, u64, PathBuf)>,
+    out: &mut Vec<UsageLog>,
 ) {
     if depth == 0 {
         return;
@@ -2226,14 +2350,9 @@ fn collect_recent_jsonl_files_with_len(
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    let mtime_ms = mtime
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    if mtime_ms >= cutoff_ms {
-                        out.push((mtime_ms, meta.len(), p));
-                    }
+                let stamp = LogStamp::of(&meta);
+                if stamp.mtime_ms() >= cutoff_ms {
+                    out.push(UsageLog { stamp, path: p });
                 }
             }
         }
@@ -2249,13 +2368,13 @@ fn collect_recent_jsonl_files(
 ) {
     let mut with_len = Vec::new();
     collect_recent_jsonl_files_with_len(root, depth, cutoff_ms, &mut with_len);
-    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
+    out.extend(with_len.into_iter().map(|f| (f.stamp.mtime_ms(), f.path)));
 }
 
 fn collect_antigravity_transcripts_with_len(
     brain_root: &Path,
     cutoff_ms: u64,
-    out: &mut Vec<(u64, u64, PathBuf)>,
+    out: &mut Vec<UsageLog>,
 ) {
     let Ok(entries) = std::fs::read_dir(brain_root) else {
         return;
@@ -2271,14 +2390,12 @@ fn collect_antigravity_transcripts_with_len(
         if !meta.is_file() {
             continue;
         }
-        if let Ok(mtime) = meta.modified() {
-            let mtime_ms = mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            if mtime_ms >= cutoff_ms {
-                out.push((mtime_ms, meta.len(), transcript));
-            }
+        let stamp = LogStamp::of(&meta);
+        if stamp.mtime_ms() >= cutoff_ms {
+            out.push(UsageLog {
+                stamp,
+                path: transcript,
+            });
         }
     }
 }
@@ -2291,12 +2408,14 @@ fn collect_antigravity_transcripts(
 ) {
     let mut with_len = Vec::new();
     collect_antigravity_transcripts_with_len(brain_root, cutoff_ms, &mut with_len);
-    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
+    out.extend(with_len.into_iter().map(|f| (f.stamp.mtime_ms(), f.path)));
 }
 
-#[derive(Clone)]
 struct CachedUsageLine {
-    ts_ms: u64,
+    offset: u64,
+    message_key: Option<u64>,
+    /// `None` when the line has no timestamp; the file's mtime stands in.
+    ts_ms: Option<u64>,
     inp: u64,
     out: u64,
     cache_read: u64,
@@ -2305,36 +2424,94 @@ struct CachedUsageLine {
     model: Option<String>,
 }
 
-#[derive(Clone)]
 struct CachedJsonlFileUsage {
-    mtime_ms: u64,
-    len: u64,
+    stamp: LogStamp,
+    /// End of the last complete line read; an append resumes here.
+    parsed_to: u64,
+    /// The bytes just before `parsed_to`, to tell an append from a rewrite.
+    tail: Vec<u8>,
     lines: Vec<CachedUsageLine>,
 }
+
+const JSONL_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const JSONL_TAIL_BYTES: u64 = 256;
 
 fn ai_file_usage_cache() -> &'static Mutex<HashMap<PathBuf, CachedJsonlFileUsage>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<(u64, Vec<CachedUsageLine>)> {
+fn read_jsonl_tail(file: &std::fs::File, end: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+
+    let len = end.min(JSONL_TAIL_BYTES);
+    let mut tail = vec![0_u8; len as usize];
+    file.read_exact_at(&mut tail, end - len).ok()?;
+    Some(tail)
+}
+
+/// Usage lines in the last 8 MiB of `path`. When `prior` shows the file only
+/// grew, just the appended bytes are read. This assumes that agents only append:
+/// a longer in-place rewrite that keeps the tail bytes is not detected.
+fn parse_jsonl_file_usage(
+    path: &Path,
+    listed: LogStamp,
+    prior: Option<CachedJsonlFileUsage>,
+) -> Option<CachedJsonlFileUsage> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > 8 * 1024 * 1024 {
-        let _ = file.seek(SeekFrom::End(-(8 * 1024 * 1024)));
-    }
-    let reader = BufReader::new(file);
-    let mut lines = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return prior;
+    };
+    // The listed mtime is kept, so a write since the listing forces a new read.
+    let stamp = LogStamp {
+        mtime_ns: listed.mtime_ns,
+        ..LogStamp::of(&file.metadata().ok()?)
+    };
+    let window_start = stamp.len.saturating_sub(JSONL_WINDOW_BYTES);
+    let resumed = prior.filter(|p| {
+        (p.stamp.dev, p.stamp.ino) == (stamp.dev, stamp.ino)
+            && stamp.len > p.stamp.len
+            && p.parsed_to >= window_start
+            && read_jsonl_tail(&file, p.parsed_to).as_ref() == Some(&p.tail)
+    });
+    let (mut offset, mut lines) = match resumed {
+        Some(mut p) => {
+            // An unterminated last line is read again from its start.
+            p.lines
+                .retain(|l| l.offset >= window_start && l.offset < p.parsed_to);
+            (p.parsed_to, p.lines)
+        }
+        None => (window_start, Vec::new()),
+    };
+    let mut line_by_key: HashMap<u64, usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| Some((l.message_key?, i)))
+        .collect();
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut parsed_to = offset;
+    let mut reader = BufReader::new(&file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let Ok(read @ 1..) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        let line_start = offset;
+        offset += read as u64;
+        if raw.ends_with(b"\n") {
+            parsed_to = offset;
+        }
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
         if !line.contains("usage") && !line.contains("input_tokens") {
             continue;
         }
-        let Some(parsed) = parse_agent_jsonl_usage_full(&line) else {
+        let Some(parsed) = parse_agent_jsonl_usage_full(line) else {
             continue;
         };
-        let ts_ms = parsed.ts_ms.unwrap_or(mtime_ms);
         let line_cost = parsed.reported_cost.unwrap_or_else(|| {
             let (in_rate, out_rate, cache_rate) =
                 model_token_rates_per_million(parsed.model.as_deref());
@@ -2345,17 +2522,34 @@ fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<(u64, Vec<Cached
                 + parsed.cache_write as f64 * write_rate)
                 / 1_000_000.0
         });
-        lines.push(CachedUsageLine {
-            ts_ms,
+        let entry = CachedUsageLine {
+            offset: line_start,
+            message_key: parsed.message_key,
+            ts_ms: parsed.ts_ms,
             inp: parsed.inp,
             out: parsed.out,
             cache_read: parsed.cache_read,
             cache_write: parsed.cache_write,
             line_cost,
             model: parsed.model,
-        });
+        };
+        match entry.message_key.and_then(|key| line_by_key.get(&key)) {
+            Some(&i) => lines[i] = entry,
+            None => {
+                if let Some(key) = entry.message_key {
+                    line_by_key.insert(key, lines.len());
+                }
+                lines.push(entry);
+            }
+        }
     }
-    Some((len, lines))
+    let tail = read_jsonl_tail(&file, parsed_to)?;
+    Some(CachedJsonlFileUsage {
+        stamp,
+        parsed_to,
+        tail,
+        lines,
+    })
 }
 
 fn extract_project_label(path: &Path) -> String {
@@ -2392,7 +2586,7 @@ fn extract_project_label(path: &Path) -> String {
 
 fn aggregate_ai_token_usage_with_lens(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>,
-    files: &[(u64, u64, PathBuf)],
+    files: &[UsageLog],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
     let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
@@ -2400,7 +2594,10 @@ fn aggregate_ai_token_usage_with_lens(
     let cutoff_5h = now_ms.saturating_sub(5 * 3_600 * 1_000);
     let cutoff_1h = now_ms.saturating_sub(3_600 * 1_000);
 
-    let active_sessions_24h = files.iter().filter(|(mt, _, _)| *mt >= cutoff_24h).count() as u32;
+    let active_sessions_24h = files
+        .iter()
+        .filter(|f| f.stamp.mtime_ms() >= cutoff_24h)
+        .count() as u32;
     let mut summary = AiTokenUsageSummary {
         active_sessions_24h,
         ..Default::default()
@@ -2414,33 +2611,29 @@ fn aggregate_ai_token_usage_with_lens(
     let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
     let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
 
-    let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, _, p)| p).collect();
-    let misses: Vec<(u64, &PathBuf)> = if let Ok(mut guard) = cache.lock() {
+    let active_paths: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
+    let misses: Vec<(&UsageLog, Option<CachedJsonlFileUsage>)> = if let Ok(mut guard) = cache.lock()
+    {
         guard.retain(|path, _| active_paths.contains(path));
         files
             .iter()
-            .filter(|(mtime_ms, len_now, path)| {
-                !guard
-                    .get(path)
-                    .is_some_and(|entry| entry.mtime_ms == *mtime_ms && entry.len == *len_now)
+            .filter_map(|f| {
+                let hit = guard
+                    .get(&f.path)
+                    .is_some_and(|entry| entry.stamp == f.stamp);
+                (!hit).then(|| (f, guard.remove(&f.path)))
             })
-            .map(|(mtime_ms, _, path)| (*mtime_ms, path))
             .collect()
     } else {
-        files.iter().map(|(mt, _, p)| (*mt, p)).collect()
+        files.iter().map(|f| (f, None)).collect()
     };
 
     let parsed_misses: Vec<(PathBuf, CachedJsonlFileUsage)> = misses
         .into_iter()
-        .filter_map(|(mtime_ms, path)| {
-            let (actual_len, lines) = parse_jsonl_file_usage(path, mtime_ms)?;
+        .filter_map(|(f, prior)| {
             Some((
-                path.clone(),
-                CachedJsonlFileUsage {
-                    mtime_ms,
-                    len: actual_len,
-                    lines,
-                },
+                f.path.clone(),
+                parse_jsonl_file_usage(&f.path, f.stamp, prior)?,
             ))
         })
         .collect();
@@ -2450,14 +2643,15 @@ fn aggregate_ai_token_usage_with_lens(
             guard.insert(path, entry);
         }
 
-        for (_, _, path) in files {
+        for UsageLog { path, .. } in files {
             let Some(cached_file) = guard.get(path) else {
                 continue;
             };
             let project_label = extract_project_label(path);
 
             for entry in &cached_file.lines {
-                if entry.ts_ms < cutoff_7d {
+                let ts_ms = entry.ts_ms.unwrap_or(cached_file.stamp.mtime_ms());
+                if ts_ms < cutoff_7d {
                     continue;
                 }
                 let total = entry
@@ -2468,7 +2662,7 @@ fn aggregate_ai_token_usage_with_lens(
                 summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
                 cost_7d += entry.line_cost;
 
-                if entry.ts_ms >= cutoff_24h {
+                if ts_ms >= cutoff_24h {
                     summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
                     summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
                     summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
@@ -2495,17 +2689,16 @@ fn aggregate_ai_token_usage_with_lens(
                         project_map.insert(project_label.clone(), (total, entry.line_cost));
                     }
                 }
-                if entry.ts_ms >= cutoff_5h {
+                if ts_ms >= cutoff_5h {
                     summary.window_5h_tokens = summary.window_5h_tokens.saturating_add(total);
-                    earliest_5h_ts =
-                        Some(earliest_5h_ts.map_or(entry.ts_ms, |e| e.min(entry.ts_ms)));
+                    earliest_5h_ts = Some(earliest_5h_ts.map_or(ts_ms, |e| e.min(ts_ms)));
                 }
-                if entry.ts_ms >= cutoff_1h {
+                if ts_ms >= cutoff_1h {
                     summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
                     cost_1h += entry.line_cost;
                 }
-                if entry.ts_ms >= latest_model_ts && entry.model.is_some() {
-                    latest_model_ts = entry.ts_ms;
+                if ts_ms >= latest_model_ts && entry.model.is_some() {
+                    latest_model_ts = ts_ms;
                     latest_model = entry.model.clone();
                 }
             }
@@ -2528,7 +2721,13 @@ fn aggregate_ai_token_usage_with_lens(
             cost_usd_24h: round2(cost),
         })
         .collect();
-    by_model.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    // Map order is random; ties need a fixed order or rows swap on refresh.
+    by_model.sort_by(|a, b| {
+        b.cost_usd_24h
+            .total_cmp(&a.cost_usd_24h)
+            .then(b.tokens_24h.cmp(&a.tokens_24h))
+            .then_with(|| a.model.cmp(&b.model))
+    });
     by_model.truncate(5);
     summary.by_model = by_model;
 
@@ -2540,7 +2739,12 @@ fn aggregate_ai_token_usage_with_lens(
             cost_usd_24h: round2(cost),
         })
         .collect();
-    by_project.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    by_project.sort_by(|a, b| {
+        b.cost_usd_24h
+            .total_cmp(&a.cost_usd_24h)
+            .then(b.tokens_24h.cmp(&a.tokens_24h))
+            .then_with(|| a.project.cmp(&b.project))
+    });
     by_project.truncate(5);
     summary.by_project = by_project;
 
@@ -2553,11 +2757,17 @@ fn aggregate_ai_token_usage(
     files: &[(u64, PathBuf)],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
-    let with_lens: Vec<(u64, u64, PathBuf)> = files
+    let with_lens: Vec<UsageLog> = files
         .iter()
         .filter_map(|(mt, path)| {
-            let len = std::fs::metadata(path).ok()?.len();
-            Some((*mt, len, path.clone()))
+            let stamp = LogStamp {
+                mtime_ns: mt * 1_000_000,
+                ..LogStamp::of(&std::fs::metadata(path).ok()?)
+            };
+            Some(UsageLog {
+                stamp,
+                path: path.clone(),
+            })
         })
         .collect();
     aggregate_ai_token_usage_with_lens(cache, &with_lens, now_ms)
@@ -2579,7 +2789,7 @@ fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
         cutoff_7d,
         &mut files,
     );
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.stamp.mtime_ns));
     files.truncate(96);
 
     aggregate_ai_token_usage_with_lens(ai_file_usage_cache(), &files, now_ms)
@@ -2608,6 +2818,80 @@ mod tests {
         assert!(observed_exit.unwrap().is_none());
     }
     use crate::ports::ListeningPort;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_target_knows_whether_it_predates_a_listing() {
+        let before = std::time::SystemTime::now();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let after = std::time::SystemTime::now();
+        let target = ProcessTarget::capture(child.id());
+        let _ = child.kill();
+        child.wait().unwrap();
+        let target = target.unwrap();
+        assert!(!target.started_before(before));
+        assert!(target.started_before(after));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_started_after_the_listing_is_not_terminated() {
+        let listed_at = std::time::SystemTime::now();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let refused = terminate_listed_process(child.id(), listed_at);
+        let alive = child.try_wait().unwrap().is_none();
+        let stopped = terminate_listed_process(child.id(), std::time::SystemTime::now());
+        if stopped.is_err() {
+            let _ = child.kill();
+        }
+        child.wait().unwrap();
+        assert!(refused.is_err());
+        assert!(alive);
+        assert_eq!(stopped, Ok(()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_exits_during_the_ownership_check_fails_it() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let target = ProcessTarget::capture(child.id());
+        let verified = target.map(|t| {
+            t.verify_with(|_| {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                Ok(())
+            })
+        });
+        assert!(verified.unwrap().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signing_authority_is_read_for_a_signed_binary() {
+        let authority = signing_authority("/bin/ls");
+        assert!(authority.is_some());
+        assert_eq!(signing_authority("/bin/ls"), authority);
+        assert_eq!(signing_authority("/nonexistent"), None);
+    }
+
+    #[test]
+    fn stopping_a_model_never_targets_another_process_on_its_port() {
+        let port = |process_name: &str| ListeningPort {
+            port: 8080,
+            pid: 42,
+            process_name: process_name.into(),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            is_system: false,
+            project_path: None,
+            launcher: None,
+            container_name: None,
+        };
+        let runtime = "llama.cpp / MLX";
+        assert!(find_llm_server(&[port("llama-server")], 8080, runtime).is_some());
+        assert!(find_llm_server(&[port("nginx")], 8080, runtime).is_none());
+        assert!(find_llm_server(&[port("llama-server")], 8081, runtime).is_none());
+    }
 
     #[test]
     fn detects_ai_agents_and_orphaned_servers() {
@@ -2759,7 +3043,13 @@ mod tests {
         assert_eq!(cache.lock().unwrap().len(), 1);
 
         // Cache hit reuses parsed usage even if contents are replaced with same byte len.
-        let cached_len = cache.lock().unwrap().get(&transcript_path).unwrap().len;
+        let cached_len = cache
+            .lock()
+            .unwrap()
+            .get(&transcript_path)
+            .unwrap()
+            .stamp
+            .len;
         let same_len_garbage = "x".repeat(cached_len as usize);
         std::fs::write(&transcript_path, same_len_garbage).unwrap();
         let mtime_unchanged = vec![(found[0].0, transcript_path.clone())];
@@ -2774,6 +3064,132 @@ mod tests {
         let empty = aggregate_ai_token_usage(&cache, &[], now_ms);
         assert_eq!(empty.active_sessions_24h, 0);
         assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_lines_of_one_message_count_once() {
+        let line = |id: &str, out: u64| {
+            format!(
+                r#"{{"timestamp":"2026-11-27T08:00:00Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-opus-5","usage":{{"input_tokens":10,"output_tokens":{out},"cache_read_input_tokens":1000}}}}}}"#
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let cache = Mutex::new(HashMap::new());
+        std::fs::write(&path, format!("{}\n{}\n", line("a", 1), line("a", 40))).unwrap();
+        let first = aggregate_ai_token_usage(&cache, &[(1, path.clone())], now_ms);
+        assert_eq!((first.input_tokens_24h, first.output_tokens_24h), (10, 40));
+
+        let more = format!("{}\n{}\n", line("a", 50), line("b", 5));
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            more.as_bytes(),
+        )
+        .unwrap();
+        let second = aggregate_ai_token_usage(&cache, &[(2, path)], now_ms);
+        assert_eq!(
+            (second.input_tokens_24h, second.output_tokens_24h),
+            (20, 55)
+        );
+    }
+
+    #[test]
+    fn reading_an_appended_log_matches_a_full_read() {
+        let mut log = String::new();
+        for i in 0..40 {
+            let ts = match i % 3 {
+                0 => String::new(),
+                _ => format!(r#""timestamp":"2026-11-27T08:{i:02}:00Z","#),
+            };
+            log.push_str(&format!(
+                "{{{ts}\"message\":{{\"id\":\"m{}\",\"model\":\"claude-ế{}\",\"usage\":{{\"input_tokens\":{i},\"output_tokens\":3}}}}}}\n",
+                i / 2,
+                i % 4,
+            ));
+        }
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T09:00:00Z").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let cache = Mutex::new(HashMap::new());
+        let raw = log.as_bytes();
+        // 97 does not divide the line length, so appends end inside lines.
+        for (step, end) in (0..raw.len()).step_by(97).chain([raw.len()]).enumerate() {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let have = file.metadata().unwrap().len() as usize;
+            std::io::Write::write_all(&mut file, &raw[have..end]).unwrap();
+            let files = [(now_ms - 1_000 + step as u64, path.clone())];
+            assert_eq!(
+                aggregate_ai_token_usage(&cache, &files, now_ms),
+                aggregate_ai_token_usage(&Mutex::new(HashMap::new()), &files, now_ms),
+            );
+        }
+        // A longer rewrite is not an append.
+        std::fs::write(&path, format!("{{}}\n{log}{}", log.replace("m1", "n1"))).unwrap();
+        let files = [(now_ms, path)];
+        assert_eq!(
+            aggregate_ai_token_usage(&cache, &files, now_ms),
+            aggregate_ai_token_usage(&Mutex::new(HashMap::new()), &files, now_ms),
+        );
+    }
+
+    #[test]
+    fn a_replaced_log_with_the_same_length_is_read_again() {
+        let usage = |tokens: u64| {
+            format!(
+                r#"{{"timestamp":"2026-11-27T08:00:00Z","usage":{{"input_tokens":{tokens},"output_tokens":2}}}}"#
+            )
+        };
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let cache = Mutex::new(HashMap::new());
+        let input_tokens = |mtime_ns: u64| {
+            let stamp = LogStamp {
+                mtime_ns,
+                ..LogStamp::of(&std::fs::metadata(&path).unwrap())
+            };
+            let files = [UsageLog {
+                stamp,
+                path: path.clone(),
+            }];
+            aggregate_ai_token_usage_with_lens(&cache, &files, now_ms).input_tokens_24h
+        };
+        std::fs::write(&path, usage(10)).unwrap();
+        assert_eq!(input_tokens(1_000_000), 10);
+
+        // Another file with the same length and mtime takes the path.
+        let next = dir.path().join("next");
+        std::fs::write(&next, usage(20)).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(input_tokens(1_000_000), 20);
+
+        // The same file changes again within one millisecond.
+        std::fs::write(&path, usage(30)).unwrap();
+        assert_eq!(input_tokens(1_000_001), 30);
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_does_not_drop_the_rest_of_the_file() {
+        let usage =
+            r#"{"timestamp":"2026-11-27T08:00:00Z","usage":{"input_tokens":10,"output_tokens":2}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        // The 8 MiB window of a large log can start in the middle of a character.
+        let mut raw = vec![0xA9];
+        raw.extend_from_slice(format!(" usage\n{usage}\n").as_bytes());
+        std::fs::write(&path, raw).unwrap();
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let summary = aggregate_ai_token_usage(&cache, &[(1, path)], now_ms);
+        assert_eq!(summary.input_tokens_24h, 10);
     }
 
     #[test]
