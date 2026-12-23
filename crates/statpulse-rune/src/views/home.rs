@@ -5,8 +5,8 @@ use crate::shell::AppState;
 use crate::theme::{LookPalette, ThermalLoad, hex, rgba};
 use crate::views::{
     CONTROL_RADIUS, LABEL_SIZE, SPACE_MD, SPACE_SM, TITLE_SIZE, action_chip, card,
-    format_memory_mb, format_rate_bps, identified, kv_row, mini_sparkline, page, progress_bar,
-    responsive_grid, section_head, text_style,
+    format_memory_mb, format_rate_bps, kv_row, mini_sparkline, page, progress_bar, responsive_grid,
+    section_head, text_style,
 };
 use rune::{Color, El, Shadow, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -592,10 +592,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         if let Some(p) = hot_culprit {
             let pid = p.primary_pid;
             let name = p.name.clone();
-            attn = attn.child(identified(
-                format!("attn-hot-row-{pid}"),
+            attn = attn.child(
                 row()
-                    .key("attn-hot-proc")
+                    .key(format!("attn-hot-proc-{pid}"))
                     .w_full()
                     .justify_between()
                     .center_y()
@@ -617,7 +616,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         palette,
                         move |s| s.terminate_process(pid, &name),
                     )),
-            ));
+            );
         }
         if high_thermal {
             attn = attn.child(

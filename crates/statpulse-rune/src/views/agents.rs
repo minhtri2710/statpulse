@@ -3,7 +3,7 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
 use crate::views::{
-    DETAIL_SIZE, SPACE_MD, action_chip, card, identified, kv_row, page, section_head, text_style,
+    DETAIL_SIZE, SPACE_MD, action_chip, card, kv_row, page, section_head, text_style,
 };
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -301,8 +301,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             let name_stop = m.name.clone();
             let rt_stop = m.runtime.clone();
             let is_ollama = m.runtime.eq_ignore_ascii_case("Ollama");
-            llm_card = llm_card.child(identified(
-                format!("agents-llm-row-{}-{}", m.runtime, m.id),
+            llm_card = llm_card.child(
                 row()
                     .key(format!("agents-llm-{i}"))
                     .w_full()
@@ -332,7 +331,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     )
                     .child(
                         row()
-                            .key(format!("agents-llm-{i}-acts"))
+                            .key(format!("agents-llm-acts-{}-{}", m.runtime, m.id))
                             .gap(4.0)
                             .child(action_chip(
                                 format!("agents-llm-{i}-bench"),
@@ -361,7 +360,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                                 },
                             )),
                     ),
-            ));
+            );
         }
     }
     if let Some(bench) = &data.llm_benchmark {
@@ -389,10 +388,9 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
         for (i, w) in extras.worktrees.iter().take(8).enumerate() {
             let p_open = w.path.clone();
             let p_finder = w.path.clone();
-            wt_card = wt_card.child(identified(
-                format!("agents-wt-row-{}", w.path),
+            wt_card = wt_card.child(
                 row()
-                    .key(format!("agents-wt-{i}"))
+                    .key(format!("agents-wt-row-{}", w.path))
                     .w_full()
                     .justify_between()
                     .center_y()
@@ -441,7 +439,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                                 move |s| s.reveal_in_finder(&p_finder),
                             )),
                     ),
-            ));
+            );
         }
         root = root.child(wt_card);
     }

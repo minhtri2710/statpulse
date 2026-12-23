@@ -1,9 +1,7 @@
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{
-    SPACE_MD, action_chip, card, identified, kv_row, page, section_head, text_style,
-};
+use crate::views::{SPACE_MD, action_chip, card, kv_row, page, section_head, text_style};
 use crate::workspace;
 use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
@@ -697,10 +695,9 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             .filter(|(ri, _)| *ri != idx)
             .map(|(_, p)| p.clone())
             .collect();
-        roots_card = roots_card.child(identified(
-            format!("set-root-row-{root_path}"),
+        roots_card = roots_card.child(
             row()
-                .key(format!("set-root-{i}"))
+                .key(format!("set-root-row-{root_path}"))
                 .help(root_path.clone())
                 .w_full()
                 .justify_between()
@@ -727,7 +724,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         });
                     },
                 )),
-        ));
+        );
     }
 
     let about_card = card("set-about-card", palette)

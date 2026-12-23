@@ -53,12 +53,6 @@ pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
     style
 }
 
-/// Puts a list row under a key naming its item. Rune identifies an element by its key path, so
-/// without this a press or focus held across a refresh moves to whatever takes the row's place.
-pub fn identified(item: String, row: El) -> El {
-    col().key(item).w_full().child(row)
-}
-
 pub fn card(key: impl Into<String>, palette: &LookPalette) -> El {
     col()
         .key(key.into())
@@ -354,6 +348,8 @@ mod tests {
 }
 
 #[cfg(test)]
+// Rune identifies an element by its key path: actions in a list need their item in that path, or
+// a press held across a refresh acts on whatever took the row's place.
 mod row_identity_tests {
     use crate::navigation::AppTab;
     use crate::runtime::headless_fixture;
@@ -396,7 +392,7 @@ mod row_identity_tests {
     }
 
     #[test]
-    fn rows_with_actions_are_identified_by_their_item() {
+    fn actions_sit_under_a_key_naming_their_item() {
         let data = headless_fixture();
         let extras = data.extras.as_ref().unwrap();
         let mut expected = vec![(AppTab::Settings, "set-root-row-/a".to_string())];
@@ -410,7 +406,7 @@ mod row_identity_tests {
             extras
                 .containers
                 .iter()
-                .map(|c| (AppTab::System, format!("sys-cont-row-{}", c.id))),
+                .map(|c| (AppTab::System, format!("sys-cont-acts-{}", c.id))),
         );
         expected.extend(
             extras
@@ -427,7 +423,7 @@ mod row_identity_tests {
         expected.extend(extras.ollama_models.iter().map(|m| {
             (
                 AppTab::Agents,
-                format!("agents-llm-row-{}-{}", m.runtime, m.id),
+                format!("agents-llm-acts-{}-{}", m.runtime, m.id),
             )
         }));
         expected.extend(
@@ -440,7 +436,7 @@ mod row_identity_tests {
 
         for (tab, key) in expected {
             let rt = runtime(tab);
-            assert!(rt.find(&key).is_some(), "{tab:?} has no row keyed {key}");
+            assert!(rt.find(&key).is_some(), "{tab:?} has nothing keyed {key}");
         }
     }
 }
