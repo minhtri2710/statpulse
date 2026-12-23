@@ -1338,6 +1338,8 @@ pub struct StatPulseRuntime {
     last_island_alert_id: AtomicU64,
     last_island_approval_count: AtomicUsize,
     last_collapsed_pill_key: Mutex<Option<island::CollapsedPillKey>>,
+    /// Held from reading live data until the tray shows it, so an older look cannot land last.
+    tray_update: Mutex<()>,
     last_island_tray_key: Mutex<Option<statpulse_core::menu_bar::DynamicIslandTrayKey>>,
     app_slot: Mutex<Option<AppHandle<AppState>>>,
     tray_slot: Mutex<Option<Arc<Mutex<Option<Tray>>>>>,
@@ -1498,6 +1500,7 @@ impl StatPulseRuntime {
             last_island_alert_id: AtomicU64::new(0),
             last_island_approval_count: AtomicUsize::new(0),
             last_collapsed_pill_key: Mutex::new(None),
+            tray_update: Mutex::new(()),
             last_island_tray_key: Mutex::new(None),
             app_slot: Mutex::new(None),
             tray_slot: Mutex::new(None),
@@ -3389,6 +3392,7 @@ impl StatPulseRuntime {
     pub fn push_live_to_ui(&self) {
         let window_visible = self.window_visible.load(Ordering::Relaxed);
         let alert = self.current_island_alert();
+        let tray_update = self.tray_update.lock().unwrap();
         let (tray_render, island_changed) = {
             let live = self.live.lock().unwrap();
             (
@@ -3398,6 +3402,7 @@ impl StatPulseRuntime {
         };
 
         self.apply_tray_render(tray_render);
+        drop(tray_update);
         if island_changed {
             self.sync_island(false, false);
         }
