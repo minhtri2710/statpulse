@@ -2289,11 +2289,48 @@ pub fn parse_agent_jsonl_usage_line(line: &str) -> Option<JsonlLineUsage> {
     parse_agent_jsonl_usage_line_with_cost(line).map(|(usage, _)| usage)
 }
 
+/// Identifies one state of a log file. A replaced file can keep its length and
+/// its mtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogStamp {
+    mtime_ns: u64,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+impl LogStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Self {
+            mtime_ns,
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn mtime_ms(self) -> u64 {
+        self.mtime_ns / 1_000_000
+    }
+}
+
+struct UsageLog {
+    stamp: LogStamp,
+    path: PathBuf,
+}
+
 fn collect_recent_jsonl_files_with_len(
     root: &Path,
     depth: u8,
     cutoff_ms: u64,
-    out: &mut Vec<(u64, u64, PathBuf)>,
+    out: &mut Vec<UsageLog>,
 ) {
     if depth == 0 {
         return;
@@ -2313,14 +2350,9 @@ fn collect_recent_jsonl_files_with_len(
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    let mtime_ms = mtime
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    if mtime_ms >= cutoff_ms {
-                        out.push((mtime_ms, meta.len(), p));
-                    }
+                let stamp = LogStamp::of(&meta);
+                if stamp.mtime_ms() >= cutoff_ms {
+                    out.push(UsageLog { stamp, path: p });
                 }
             }
         }
@@ -2336,13 +2368,13 @@ fn collect_recent_jsonl_files(
 ) {
     let mut with_len = Vec::new();
     collect_recent_jsonl_files_with_len(root, depth, cutoff_ms, &mut with_len);
-    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
+    out.extend(with_len.into_iter().map(|f| (f.stamp.mtime_ms(), f.path)));
 }
 
 fn collect_antigravity_transcripts_with_len(
     brain_root: &Path,
     cutoff_ms: u64,
-    out: &mut Vec<(u64, u64, PathBuf)>,
+    out: &mut Vec<UsageLog>,
 ) {
     let Ok(entries) = std::fs::read_dir(brain_root) else {
         return;
@@ -2358,14 +2390,12 @@ fn collect_antigravity_transcripts_with_len(
         if !meta.is_file() {
             continue;
         }
-        if let Ok(mtime) = meta.modified() {
-            let mtime_ms = mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            if mtime_ms >= cutoff_ms {
-                out.push((mtime_ms, meta.len(), transcript));
-            }
+        let stamp = LogStamp::of(&meta);
+        if stamp.mtime_ms() >= cutoff_ms {
+            out.push(UsageLog {
+                stamp,
+                path: transcript,
+            });
         }
     }
 }
@@ -2378,10 +2408,12 @@ fn collect_antigravity_transcripts(
 ) {
     let mut with_len = Vec::new();
     collect_antigravity_transcripts_with_len(brain_root, cutoff_ms, &mut with_len);
-    out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
+    out.extend(with_len.into_iter().map(|f| (f.stamp.mtime_ms(), f.path)));
 }
 
 struct CachedUsageLine {
+    offset: u64,
+    message_key: Option<u64>,
     /// `None` when the line has no timestamp; the file's mtime stands in.
     ts_ms: Option<u64>,
     inp: u64,
@@ -2393,46 +2425,84 @@ struct CachedUsageLine {
 }
 
 struct CachedJsonlFileUsage {
-    mtime_ms: u64,
-    len: u64,
-    /// Device and inode: a replaced file can keep its length and mtime.
-    file_id: (u64, u64),
+    stamp: LogStamp,
+    /// End of the last complete line read; an append resumes here.
+    parsed_to: u64,
+    /// The bytes just before `parsed_to`, to tell an append from a rewrite.
+    tail: Vec<u8>,
     lines: Vec<CachedUsageLine>,
 }
 
 const JSONL_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const JSONL_TAIL_BYTES: u64 = 256;
 
 fn ai_file_usage_cache() -> &'static Mutex<HashMap<PathBuf, CachedJsonlFileUsage>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
+fn read_jsonl_tail(file: &std::fs::File, end: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
 
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+    let len = end.min(JSONL_TAIL_BYTES);
+    let mut tail = vec![0_u8; len as usize];
+    file.read_exact_at(&mut tail, end - len).ok()?;
+    Some(tail)
 }
 
-/// Usage lines in the last 8 MiB of `path`.
-fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<CachedJsonlFileUsage> {
+/// Usage lines in the last 8 MiB of `path`. When `prior` shows the file only
+/// grew, just the appended bytes are read. This assumes that agents only append:
+/// a longer in-place rewrite that keeps the tail bytes is not detected.
+fn parse_jsonl_file_usage(
+    path: &Path,
+    listed: LogStamp,
+    prior: Option<CachedJsonlFileUsage>,
+) -> Option<CachedJsonlFileUsage> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
-    use std::os::unix::fs::MetadataExt;
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    let len = meta.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(JSONL_WINDOW_BYTES)))
-        .ok()?;
-    let mut lines: Vec<CachedUsageLine> = Vec::new();
-    let mut line_by_key: HashMap<u64, usize> = HashMap::new();
-    let mut reader = BufReader::new(file);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return prior;
+    };
+    // The listed mtime is kept, so a write since the listing forces a new read.
+    let stamp = LogStamp {
+        mtime_ns: listed.mtime_ns,
+        ..LogStamp::of(&file.metadata().ok()?)
+    };
+    let window_start = stamp.len.saturating_sub(JSONL_WINDOW_BYTES);
+    let resumed = prior.filter(|p| {
+        (p.stamp.dev, p.stamp.ino) == (stamp.dev, stamp.ino)
+            && stamp.len > p.stamp.len
+            && p.parsed_to >= window_start
+            && read_jsonl_tail(&file, p.parsed_to).as_ref() == Some(&p.tail)
+    });
+    let (mut offset, mut lines) = match resumed {
+        Some(mut p) => {
+            // An unterminated last line is read again from its start.
+            p.lines
+                .retain(|l| l.offset >= window_start && l.offset < p.parsed_to);
+            (p.parsed_to, p.lines)
+        }
+        None => (window_start, Vec::new()),
+    };
+    let mut line_by_key: HashMap<u64, usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| Some((l.message_key?, i)))
+        .collect();
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut parsed_to = offset;
+    let mut reader = BufReader::new(&file);
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        let Ok(1..) = reader.read_until(b'\n', &mut raw) else {
+        let Ok(read @ 1..) = reader.read_until(b'\n', &mut raw) else {
             break;
         };
+        let line_start = offset;
+        offset += read as u64;
+        if raw.ends_with(b"\n") {
+            parsed_to = offset;
+        }
         let Ok(line) = std::str::from_utf8(&raw) else {
             continue;
         };
@@ -2453,6 +2523,8 @@ fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<CachedJsonlFileU
                 / 1_000_000.0
         });
         let entry = CachedUsageLine {
+            offset: line_start,
+            message_key: parsed.message_key,
             ts_ms: parsed.ts_ms,
             inp: parsed.inp,
             out: parsed.out,
@@ -2461,20 +2533,21 @@ fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<CachedJsonlFileU
             line_cost,
             model: parsed.model,
         };
-        match parsed.message_key.and_then(|key| line_by_key.get(&key)) {
+        match entry.message_key.and_then(|key| line_by_key.get(&key)) {
             Some(&i) => lines[i] = entry,
             None => {
-                if let Some(key) = parsed.message_key {
+                if let Some(key) = entry.message_key {
                     line_by_key.insert(key, lines.len());
                 }
                 lines.push(entry);
             }
         }
     }
+    let tail = read_jsonl_tail(&file, parsed_to)?;
     Some(CachedJsonlFileUsage {
-        mtime_ms,
-        len,
-        file_id: (meta.dev(), meta.ino()),
+        stamp,
+        parsed_to,
+        tail,
         lines,
     })
 }
@@ -2513,7 +2586,7 @@ fn extract_project_label(path: &Path) -> String {
 
 fn aggregate_ai_token_usage_with_lens(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>,
-    files: &[(u64, u64, PathBuf)],
+    files: &[UsageLog],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
     let cutoff_7d = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
@@ -2521,7 +2594,10 @@ fn aggregate_ai_token_usage_with_lens(
     let cutoff_5h = now_ms.saturating_sub(5 * 3_600 * 1_000);
     let cutoff_1h = now_ms.saturating_sub(3_600 * 1_000);
 
-    let active_sessions_24h = files.iter().filter(|(mt, _, _)| *mt >= cutoff_24h).count() as u32;
+    let active_sessions_24h = files
+        .iter()
+        .filter(|f| f.stamp.mtime_ms() >= cutoff_24h)
+        .count() as u32;
     let mut summary = AiTokenUsageSummary {
         active_sessions_24h,
         ..Default::default()
@@ -2535,28 +2611,30 @@ fn aggregate_ai_token_usage_with_lens(
     let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
     let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
 
-    let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, _, p)| p).collect();
-    let misses: Vec<(u64, &PathBuf)> = if let Ok(mut guard) = cache.lock() {
+    let active_paths: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
+    let misses: Vec<(&UsageLog, Option<CachedJsonlFileUsage>)> = if let Ok(mut guard) = cache.lock()
+    {
         guard.retain(|path, _| active_paths.contains(path));
         files
             .iter()
-            .filter(|(mtime_ms, len_now, path)| {
-                !guard.get(path).is_some_and(|entry| {
-                    entry.mtime_ms == *mtime_ms
-                        && entry.len == *len_now
-                        && file_id(path) == Some(entry.file_id)
-                })
+            .filter_map(|f| {
+                let hit = guard
+                    .get(&f.path)
+                    .is_some_and(|entry| entry.stamp == f.stamp);
+                (!hit).then(|| (f, guard.remove(&f.path)))
             })
-            .map(|(mt, _, p)| (*mt, p))
             .collect()
     } else {
-        files.iter().map(|(mt, _, p)| (*mt, p)).collect()
+        files.iter().map(|f| (f, None)).collect()
     };
 
     let parsed_misses: Vec<(PathBuf, CachedJsonlFileUsage)> = misses
         .into_iter()
-        .filter_map(|(mtime_ms, path)| {
-            Some((path.clone(), parse_jsonl_file_usage(path, mtime_ms)?))
+        .filter_map(|(f, prior)| {
+            Some((
+                f.path.clone(),
+                parse_jsonl_file_usage(&f.path, f.stamp, prior)?,
+            ))
         })
         .collect();
 
@@ -2565,14 +2643,14 @@ fn aggregate_ai_token_usage_with_lens(
             guard.insert(path, entry);
         }
 
-        for (_, _, path) in files {
+        for UsageLog { path, .. } in files {
             let Some(cached_file) = guard.get(path) else {
                 continue;
             };
             let project_label = extract_project_label(path);
 
             for entry in &cached_file.lines {
-                let ts_ms = entry.ts_ms.unwrap_or(cached_file.mtime_ms);
+                let ts_ms = entry.ts_ms.unwrap_or(cached_file.stamp.mtime_ms());
                 if ts_ms < cutoff_7d {
                     continue;
                 }
@@ -2679,11 +2757,17 @@ fn aggregate_ai_token_usage(
     files: &[(u64, PathBuf)],
     now_ms: u64,
 ) -> AiTokenUsageSummary {
-    let with_lens: Vec<(u64, u64, PathBuf)> = files
+    let with_lens: Vec<UsageLog> = files
         .iter()
         .filter_map(|(mt, path)| {
-            let len = std::fs::metadata(path).ok()?.len();
-            Some((*mt, len, path.clone()))
+            let stamp = LogStamp {
+                mtime_ns: mt * 1_000_000,
+                ..LogStamp::of(&std::fs::metadata(path).ok()?)
+            };
+            Some(UsageLog {
+                stamp,
+                path: path.clone(),
+            })
         })
         .collect();
     aggregate_ai_token_usage_with_lens(cache, &with_lens, now_ms)
@@ -2705,7 +2789,7 @@ fn collect_ai_token_usage_uncached() -> AiTokenUsageSummary {
         cutoff_7d,
         &mut files,
     );
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.stamp.mtime_ns));
     files.truncate(96);
 
     aggregate_ai_token_usage_with_lens(ai_file_usage_cache(), &files, now_ms)
@@ -2959,7 +3043,13 @@ mod tests {
         assert_eq!(cache.lock().unwrap().len(), 1);
 
         // Cache hit reuses parsed usage even if contents are replaced with same byte len.
-        let cached_len = cache.lock().unwrap().get(&transcript_path).unwrap().len;
+        let cached_len = cache
+            .lock()
+            .unwrap()
+            .get(&transcript_path)
+            .unwrap()
+            .stamp
+            .len;
         let same_len_garbage = "x".repeat(cached_len as usize);
         std::fs::write(&transcript_path, same_len_garbage).unwrap();
         let mtime_unchanged = vec![(found[0].0, transcript_path.clone())];
@@ -3051,7 +3141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_or_rewritten_log_is_read_again() {
+    fn a_replaced_log_with_the_same_length_is_read_again() {
         let usage = |tokens: u64| {
             format!(
                 r#"{{"timestamp":"2026-11-27T08:00:00Z","usage":{{"input_tokens":{tokens},"output_tokens":2}}}}"#
@@ -3061,24 +3151,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let cache = Mutex::new(HashMap::new());
-        let input_tokens = |mtime_ms: u64| {
-            aggregate_ai_token_usage(&cache, &[(mtime_ms, path.clone())], now_ms).input_tokens_24h
+        let input_tokens = |mtime_ns: u64| {
+            let stamp = LogStamp {
+                mtime_ns,
+                ..LogStamp::of(&std::fs::metadata(&path).unwrap())
+            };
+            let files = [UsageLog {
+                stamp,
+                path: path.clone(),
+            }];
+            aggregate_ai_token_usage_with_lens(&cache, &files, now_ms).input_tokens_24h
         };
         std::fs::write(&path, usage(10)).unwrap();
-        assert_eq!(input_tokens(1), 10);
+        assert_eq!(input_tokens(1_000_000), 10);
 
         // Another file with the same length and mtime takes the path.
         let next = dir.path().join("next");
         std::fs::write(&next, usage(20)).unwrap();
         std::fs::rename(&next, &path).unwrap();
-        assert_eq!(input_tokens(1), 20);
+        assert_eq!(input_tokens(1_000_000), 20);
 
-        // The same file is rewritten longer, and most of the old bytes stay.
-        let filler = "{}\n".repeat(100);
-        std::fs::write(&path, format!("{}\n{filler}", usage(10))).unwrap();
-        assert_eq!(input_tokens(2), 10);
-        std::fs::write(&path, format!("{}\n{filler}{}\n", usage(20), usage(30))).unwrap();
-        assert_eq!(input_tokens(3), 50);
+        // The same file changes again within one millisecond.
+        std::fs::write(&path, usage(30)).unwrap();
+        assert_eq!(input_tokens(1_000_001), 30);
     }
 
     #[test]
