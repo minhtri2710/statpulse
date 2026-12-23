@@ -53,6 +53,12 @@ pub fn text_style(size: f32, weight: f32, palette: &LookPalette) -> TextStyle {
     style
 }
 
+/// Puts a list row under a key naming its item. Rune identifies an element by its key path, so
+/// without this a press or focus held across a refresh moves to whatever takes the row's place.
+pub fn identified(item: String, row: El) -> El {
+    col().key(item).w_full().child(row)
+}
+
 pub fn card(key: impl Into<String>, palette: &LookPalette) -> El {
     col()
         .key(key.into())
@@ -344,5 +350,97 @@ mod tests {
         );
         assert_eq!(gapped.ops.len(), 6, "two independently drawn runs");
         assert!(build_sparkline_shape(&[f32::NAN; 3], Color::WHITE, 100.0, 18.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod row_identity_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env, Runtime};
+
+    const SIZE: (f32, f32) = (460.0, 4000.0);
+
+    fn runtime(tab: AppTab) -> Runtime<AppState> {
+        fn base() -> AppState {
+            AppState::new(None, headless_fixture(), true)
+        }
+        let init = move || {
+            let mut state = base();
+            state.active_tab = tab;
+            state.show_launch_agents = true;
+            state.live.preferences.workspace_roots = vec!["/a".into(), "/b".into()];
+            state
+        };
+        let app = App::new(AppSpec::new("StatPulse", SIZE, base, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn a_press_held_while_the_list_shifts_does_not_act_on_the_next_item() {
+        let mut rt = runtime(AppTab::Settings);
+        let (x, y) = rt.find("set-root-0-rm").expect("remove button");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        rt.update(|s, _| {
+            s.live.preferences.workspace_roots.remove(0);
+        });
+        rt.frame(0.04);
+        rt.pointer_up(x, y);
+        rt.frame(0.06);
+        assert_eq!(rt.state.live.preferences.workspace_roots, ["/b"]);
+    }
+
+    #[test]
+    fn rows_with_actions_are_identified_by_their_item() {
+        let data = headless_fixture();
+        let extras = data.extras.as_ref().unwrap();
+        let mut expected = vec![(AppTab::Settings, "set-root-row-/a".to_string())];
+        expected.extend(
+            extras
+                .caches
+                .iter()
+                .map(|c| (AppTab::System, format!("sys-cache-row-{}", c.id))),
+        );
+        expected.extend(
+            extras
+                .containers
+                .iter()
+                .map(|c| (AppTab::System, format!("sys-cont-row-{}", c.id))),
+        );
+        expected.extend(
+            extras
+                .launch_agents
+                .iter()
+                .map(|a| (AppTab::System, format!("sys-la-row-{}", a.plist_path))),
+        );
+        expected.extend(
+            data.policy_settings
+                .rules
+                .iter()
+                .map(|r| (AppTab::Fans, format!("fans-rule-row-{}", r.id))),
+        );
+        expected.extend(extras.ollama_models.iter().map(|m| {
+            (
+                AppTab::Agents,
+                format!("agents-llm-row-{}-{}", m.runtime, m.id),
+            )
+        }));
+        expected.extend(
+            extras
+                .worktrees
+                .iter()
+                .map(|w| (AppTab::Agents, format!("agents-wt-row-{}", w.path))),
+        );
+        assert!(expected.len() >= 7, "fixture must cover the lists");
+
+        for (tab, key) in expected {
+            let rt = runtime(tab);
+            assert!(rt.find(&key).is_some(), "{tab:?} has no row keyed {key}");
+        }
     }
 }

@@ -2,7 +2,7 @@ use super::source_status::Status;
 use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::LookPalette;
-use crate::views::{action_chip, card, page, section_head, text_style};
+use crate::views::{action_chip, card, identified, page, section_head, text_style};
 use rune::{Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
@@ -721,7 +721,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         let mut toggled = rule.clone();
         toggled.active = !toggled.active;
         let edit_rule = rule.clone();
-        rules_card = rules_card.child(
+        rules_card = rules_card.child(identified(
+            format!("fans-rule-row-{}", rule.id),
             row()
                 .key(format!("fans-rule-{i}"))
                 .w_full()
@@ -796,7 +797,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             move |s| s.delete_thermal_rule(rule_id.clone()),
                         )),
                 ),
-        );
+        ));
     }
 
     // 5. Core/sensor temperatures

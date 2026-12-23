@@ -2,8 +2,8 @@ use crate::runtime::LiveData;
 use crate::shell::AppState;
 use crate::theme::{LookPalette, hex};
 use crate::views::{
-    SPACE_SM, action_chip, card, format_memory_mb, kv_row, page, progress_bar, responsive_grid,
-    section_head, text_style,
+    SPACE_SM, action_chip, card, format_memory_mb, identified, kv_row, page, progress_bar,
+    responsive_grid, section_head, text_style,
 };
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit};
@@ -299,7 +299,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     for (i, cache) in extras.caches.iter().enumerate() {
         let id = cache.id.clone();
         let path = cache.path.clone();
-        caches_card = caches_card.child(
+        caches_card = caches_card.child(identified(
+            format!("sys-cache-row-{}", cache.id),
             row()
                 .key(format!("sys-cache-{i}"))
                 .help(cache.path.clone())
@@ -352,7 +353,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             move |s| s.clean_cache(id.clone()),
                         )),
                 ),
-        );
+        ));
     }
 
     // 4. Quick Switches & Maintenance
@@ -446,7 +447,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let cid_restart = c.id.clone();
             let cid_logs = c.id.clone();
             let cname_logs = c.name.clone();
-            containers_card = containers_card.child(
+            containers_card = containers_card.child(identified(
+                format!("sys-cont-row-{}", c.id),
                 row()
                     .key(format!("sys-cont-{i}"))
                     .w_full()
@@ -508,7 +510,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 move |s| s.control_container(cid.clone(), "stop"),
                             )),
                     ),
-            );
+            ));
         }
     }
 
@@ -599,7 +601,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         for (i, ag) in extras.launch_agents.iter().take(12).enumerate() {
             let plist = ag.plist_path.clone();
             let enable_next = !ag.enabled;
-            agents_card = agents_card.child(
+            agents_card = agents_card.child(identified(
+                format!("sys-la-row-{}", ag.plist_path),
                 row()
                     .key(format!("sys-la-{i}"))
                     .w_full()
@@ -639,7 +642,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         palette,
                         move |s| s.toggle_launch_agent(plist.clone(), enable_next),
                     )),
-            );
+            ));
         }
     }
 
