@@ -2092,6 +2092,9 @@ pub fn model_token_rates_per_million(model: Option<&str>) -> (f64, f64, f64) {
 }
 
 struct ParsedJsonlLine {
+    /// Hash of the message and request ids. Claude Code writes one line per
+    /// content block and repeats the message's usage on each of them.
+    message_key: Option<u64>,
     ts_ms: Option<u64>,
     inp: u64,
     out: u64,
@@ -2168,11 +2171,18 @@ fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let message_key = msg.and_then(|m| m["id"].as_str()).map(|id| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (id, val["requestId"].as_str()).hash(&mut hasher);
+        hasher.finish()
+    });
     let reported_cost = has_explicit_usage
         .then(|| usage.get("cost").and_then(|c| c["total"].as_f64()))
         .flatten()
         .filter(|c| c.is_finite() && *c > 0.0);
     Some(ParsedJsonlLine {
+        message_key,
         ts_ms,
         inp,
         out,
@@ -2294,9 +2304,11 @@ fn collect_antigravity_transcripts(
     out.extend(with_len.into_iter().map(|(mt, _, p)| (mt, p)));
 }
 
-#[derive(Clone)]
 struct CachedUsageLine {
-    ts_ms: u64,
+    offset: u64,
+    message_key: Option<u64>,
+    /// `None` when the line has no timestamp; the file's mtime stands in.
+    ts_ms: Option<u64>,
     inp: u64,
     out: u64,
     cache_read: u64,
@@ -2305,36 +2317,95 @@ struct CachedUsageLine {
     model: Option<String>,
 }
 
-#[derive(Clone)]
 struct CachedJsonlFileUsage {
     mtime_ms: u64,
     len: u64,
+    ino: u64,
+    /// End of the last complete line read; an append resumes here.
+    parsed_to: u64,
+    /// The bytes just before `parsed_to`, to tell an append from a rewrite.
+    tail: Vec<u8>,
     lines: Vec<CachedUsageLine>,
 }
+
+const JSONL_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const JSONL_TAIL_BYTES: u64 = 256;
 
 fn ai_file_usage_cache() -> &'static Mutex<HashMap<PathBuf, CachedJsonlFileUsage>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<(u64, Vec<CachedUsageLine>)> {
-    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+fn read_jsonl_tail(file: &std::fs::File, end: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > 8 * 1024 * 1024 {
-        let _ = file.seek(SeekFrom::End(-(8 * 1024 * 1024)));
-    }
-    let reader = BufReader::new(file);
-    let mut lines = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
+    let len = end.min(JSONL_TAIL_BYTES);
+    let mut tail = vec![0_u8; len as usize];
+    file.read_exact_at(&mut tail, end - len).ok()?;
+    Some(tail)
+}
+
+/// Usage lines in the last 8 MiB of `path`. When `prior` shows the file only
+/// grew, just the appended bytes are read.
+fn parse_jsonl_file_usage(
+    path: &Path,
+    mtime_ms: u64,
+    prior: Option<CachedJsonlFileUsage>,
+) -> Option<CachedJsonlFileUsage> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return prior;
+    };
+    let (len, ino) = file
+        .metadata()
+        .map(|m| (m.len(), m.ino()))
+        .unwrap_or((0, 0));
+    let window_start = len.saturating_sub(JSONL_WINDOW_BYTES);
+    let resumed = prior.filter(|p| {
+        p.ino == ino
+            && len > p.len
+            && p.parsed_to >= window_start
+            && read_jsonl_tail(&file, p.parsed_to).as_ref() == Some(&p.tail)
+    });
+    let (mut offset, mut lines) = match resumed {
+        Some(mut p) => {
+            // An unterminated last line is read again from its start.
+            p.lines
+                .retain(|l| l.offset >= window_start && l.offset < p.parsed_to);
+            (p.parsed_to, p.lines)
+        }
+        None => (window_start, Vec::new()),
+    };
+    let mut line_by_key: HashMap<u64, usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| Some((l.message_key?, i)))
+        .collect();
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut parsed_to = offset;
+    let mut reader = BufReader::new(&file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let Ok(read @ 1..) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        let line_start = offset;
+        offset += read as u64;
+        if raw.ends_with(b"\n") {
+            parsed_to = offset;
+        }
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
         if !line.contains("usage") && !line.contains("input_tokens") {
             continue;
         }
-        let Some(parsed) = parse_agent_jsonl_usage_full(&line) else {
+        let Some(parsed) = parse_agent_jsonl_usage_full(line) else {
             continue;
         };
-        let ts_ms = parsed.ts_ms.unwrap_or(mtime_ms);
         let line_cost = parsed.reported_cost.unwrap_or_else(|| {
             let (in_rate, out_rate, cache_rate) =
                 model_token_rates_per_million(parsed.model.as_deref());
@@ -2345,17 +2416,36 @@ fn parse_jsonl_file_usage(path: &Path, mtime_ms: u64) -> Option<(u64, Vec<Cached
                 + parsed.cache_write as f64 * write_rate)
                 / 1_000_000.0
         });
-        lines.push(CachedUsageLine {
-            ts_ms,
+        let entry = CachedUsageLine {
+            offset: line_start,
+            message_key: parsed.message_key,
+            ts_ms: parsed.ts_ms,
             inp: parsed.inp,
             out: parsed.out,
             cache_read: parsed.cache_read,
             cache_write: parsed.cache_write,
             line_cost,
             model: parsed.model,
-        });
+        };
+        match entry.message_key.and_then(|key| line_by_key.get(&key)) {
+            Some(&i) => lines[i] = entry,
+            None => {
+                if let Some(key) = entry.message_key {
+                    line_by_key.insert(key, lines.len());
+                }
+                lines.push(entry);
+            }
+        }
     }
-    Some((len, lines))
+    let tail = read_jsonl_tail(&file, parsed_to)?;
+    Some(CachedJsonlFileUsage {
+        mtime_ms,
+        len,
+        ino,
+        parsed_to,
+        tail,
+        lines,
+    })
 }
 
 fn extract_project_label(path: &Path) -> String {
@@ -2415,33 +2505,26 @@ fn aggregate_ai_token_usage_with_lens(
     let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
 
     let active_paths: HashSet<&PathBuf> = files.iter().map(|(_, _, p)| p).collect();
-    let misses: Vec<(u64, &PathBuf)> = if let Ok(mut guard) = cache.lock() {
-        guard.retain(|path, _| active_paths.contains(path));
-        files
-            .iter()
-            .filter(|(mtime_ms, len_now, path)| {
-                !guard
-                    .get(path)
-                    .is_some_and(|entry| entry.mtime_ms == *mtime_ms && entry.len == *len_now)
-            })
-            .map(|(mtime_ms, _, path)| (*mtime_ms, path))
-            .collect()
-    } else {
-        files.iter().map(|(mt, _, p)| (*mt, p)).collect()
-    };
+    let misses: Vec<(u64, &PathBuf, Option<CachedJsonlFileUsage>)> =
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|path, _| active_paths.contains(path));
+            files
+                .iter()
+                .filter_map(|(mtime_ms, len_now, path)| {
+                    let hit = guard
+                        .get(path)
+                        .is_some_and(|entry| entry.mtime_ms == *mtime_ms && entry.len == *len_now);
+                    (!hit).then(|| (*mtime_ms, path, guard.remove(path)))
+                })
+                .collect()
+        } else {
+            files.iter().map(|(mt, _, p)| (*mt, p, None)).collect()
+        };
 
     let parsed_misses: Vec<(PathBuf, CachedJsonlFileUsage)> = misses
         .into_iter()
-        .filter_map(|(mtime_ms, path)| {
-            let (actual_len, lines) = parse_jsonl_file_usage(path, mtime_ms)?;
-            Some((
-                path.clone(),
-                CachedJsonlFileUsage {
-                    mtime_ms,
-                    len: actual_len,
-                    lines,
-                },
-            ))
+        .filter_map(|(mtime_ms, path, prior)| {
+            Some((path.clone(), parse_jsonl_file_usage(path, mtime_ms, prior)?))
         })
         .collect();
 
@@ -2457,7 +2540,8 @@ fn aggregate_ai_token_usage_with_lens(
             let project_label = extract_project_label(path);
 
             for entry in &cached_file.lines {
-                if entry.ts_ms < cutoff_7d {
+                let ts_ms = entry.ts_ms.unwrap_or(cached_file.mtime_ms);
+                if ts_ms < cutoff_7d {
                     continue;
                 }
                 let total = entry
@@ -2468,7 +2552,7 @@ fn aggregate_ai_token_usage_with_lens(
                 summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
                 cost_7d += entry.line_cost;
 
-                if entry.ts_ms >= cutoff_24h {
+                if ts_ms >= cutoff_24h {
                     summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
                     summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
                     summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
@@ -2495,17 +2579,16 @@ fn aggregate_ai_token_usage_with_lens(
                         project_map.insert(project_label.clone(), (total, entry.line_cost));
                     }
                 }
-                if entry.ts_ms >= cutoff_5h {
+                if ts_ms >= cutoff_5h {
                     summary.window_5h_tokens = summary.window_5h_tokens.saturating_add(total);
-                    earliest_5h_ts =
-                        Some(earliest_5h_ts.map_or(entry.ts_ms, |e| e.min(entry.ts_ms)));
+                    earliest_5h_ts = Some(earliest_5h_ts.map_or(ts_ms, |e| e.min(ts_ms)));
                 }
-                if entry.ts_ms >= cutoff_1h {
+                if ts_ms >= cutoff_1h {
                     summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
                     cost_1h += entry.line_cost;
                 }
-                if entry.ts_ms >= latest_model_ts && entry.model.is_some() {
-                    latest_model_ts = entry.ts_ms;
+                if ts_ms >= latest_model_ts && entry.model.is_some() {
+                    latest_model_ts = ts_ms;
                     latest_model = entry.model.clone();
                 }
             }
@@ -2528,7 +2611,13 @@ fn aggregate_ai_token_usage_with_lens(
             cost_usd_24h: round2(cost),
         })
         .collect();
-    by_model.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    // Map order is random; ties need a fixed order or rows swap on refresh.
+    by_model.sort_by(|a, b| {
+        b.cost_usd_24h
+            .total_cmp(&a.cost_usd_24h)
+            .then(b.tokens_24h.cmp(&a.tokens_24h))
+            .then_with(|| a.model.cmp(&b.model))
+    });
     by_model.truncate(5);
     summary.by_model = by_model;
 
@@ -2540,7 +2629,12 @@ fn aggregate_ai_token_usage_with_lens(
             cost_usd_24h: round2(cost),
         })
         .collect();
-    by_project.sort_by(|a, b| b.cost_usd_24h.total_cmp(&a.cost_usd_24h));
+    by_project.sort_by(|a, b| {
+        b.cost_usd_24h
+            .total_cmp(&a.cost_usd_24h)
+            .then(b.tokens_24h.cmp(&a.tokens_24h))
+            .then_with(|| a.project.cmp(&b.project))
+    });
     by_project.truncate(5);
     summary.by_project = by_project;
 
@@ -2774,6 +2868,96 @@ mod tests {
         let empty = aggregate_ai_token_usage(&cache, &[], now_ms);
         assert_eq!(empty.active_sessions_24h, 0);
         assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_lines_of_one_message_count_once() {
+        let line = |id: &str, out: u64| {
+            format!(
+                r#"{{"timestamp":"2026-11-27T08:00:00Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-opus-5","usage":{{"input_tokens":10,"output_tokens":{out},"cache_read_input_tokens":1000}}}}}}"#
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let cache = Mutex::new(HashMap::new());
+        std::fs::write(&path, format!("{}\n{}\n", line("a", 1), line("a", 40))).unwrap();
+        let first = aggregate_ai_token_usage(&cache, &[(1, path.clone())], now_ms);
+        assert_eq!((first.input_tokens_24h, first.output_tokens_24h), (10, 40));
+
+        let more = format!("{}\n{}\n", line("a", 50), line("b", 5));
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            more.as_bytes(),
+        )
+        .unwrap();
+        let second = aggregate_ai_token_usage(&cache, &[(2, path)], now_ms);
+        assert_eq!(
+            (second.input_tokens_24h, second.output_tokens_24h),
+            (20, 55)
+        );
+    }
+
+    #[test]
+    fn reading_an_appended_log_matches_a_full_read() {
+        let mut log = String::new();
+        for i in 0..40 {
+            let ts = match i % 3 {
+                0 => String::new(),
+                _ => format!(r#""timestamp":"2026-11-27T08:{i:02}:00Z","#),
+            };
+            log.push_str(&format!(
+                "{{{ts}\"message\":{{\"id\":\"m{}\",\"model\":\"claude-ế{}\",\"usage\":{{\"input_tokens\":{i},\"output_tokens\":3}}}}}}\n",
+                i / 2,
+                i % 4,
+            ));
+        }
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T09:00:00Z").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let cache = Mutex::new(HashMap::new());
+        let raw = log.as_bytes();
+        // 97 does not divide the line length, so appends end inside lines.
+        for (step, end) in (0..raw.len()).step_by(97).chain([raw.len()]).enumerate() {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let have = file.metadata().unwrap().len() as usize;
+            std::io::Write::write_all(&mut file, &raw[have..end]).unwrap();
+            let files = [(now_ms - 1_000 + step as u64, path.clone())];
+            assert_eq!(
+                aggregate_ai_token_usage(&cache, &files, now_ms),
+                aggregate_ai_token_usage(&Mutex::new(HashMap::new()), &files, now_ms),
+            );
+        }
+        // A longer rewrite is not an append.
+        std::fs::write(&path, format!("{{}}\n{log}{}", log.replace("m1", "n1"))).unwrap();
+        let files = [(now_ms, path)];
+        assert_eq!(
+            aggregate_ai_token_usage(&cache, &files, now_ms),
+            aggregate_ai_token_usage(&Mutex::new(HashMap::new()), &files, now_ms),
+        );
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_does_not_drop_the_rest_of_the_file() {
+        let usage =
+            r#"{"timestamp":"2026-11-27T08:00:00Z","usage":{"input_tokens":10,"output_tokens":2}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        // The 8 MiB window of a large log can start in the middle of a character.
+        let mut raw = vec![0xA9];
+        raw.extend_from_slice(format!(" usage\n{usage}\n").as_bytes());
+        std::fs::write(&path, raw).unwrap();
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let summary = aggregate_ai_token_usage(&cache, &[(1, path)], now_ms);
+        assert_eq!(summary.input_tokens_24h, 10);
     }
 
     #[test]
