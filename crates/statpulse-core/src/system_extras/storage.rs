@@ -5,7 +5,7 @@ use crate::proc_info::{find_cli_binary, round1};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DiskMetrics {
@@ -228,26 +228,17 @@ fn scan_rebuildable_caches_uncached() -> Vec<RebuildableCacheItem> {
         return Vec::new();
     };
     let roots = current_workspace_roots();
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut results = Vec::new();
     for (id, label, rel, min_kib) in discover_cache_targets(&home, &roots) {
         let Ok(Some(pin)) = cache_cleanup::inspect_in_roots(&home, &rel, min_kib, &roots) else {
             continue;
-        };
-        let age_days = if pin.mtime_unix_secs > 0 && now_secs > pin.mtime_unix_secs {
-            ((now_secs - pin.mtime_unix_secs) / 86_400) as u32
-        } else {
-            0
         };
         results.push(RebuildableCacheItem {
             id: format!("{id}@{}:{}", pin.dev, pin.ino),
             label,
             path: home.join(&rel).to_string_lossy().into_owned(),
             size_mb: round1(pin.kib as f64 / 1024.0),
-            age_days,
+            age_days: cache_cleanup::age_days(pin.mtime_unix_secs),
         });
     }
     results.sort_by(|a, b| b.size_mb.total_cmp(&a.size_mb));
@@ -282,7 +273,7 @@ pub fn clean_rebuildable_cache(cache_id: &str) -> Result<Vec<RebuildableCacheIte
         .find(|(id, _, _, _)| id == logical_id)
         .ok_or_else(|| format!("Unknown cache target: {cache_id}"))?;
 
-    cache_cleanup::clean_in_roots(&home, &target_rel, expected_dev, expected_ino, &roots)
+    cache_cleanup::clean_in_roots(&home, &target_rel, expected_dev, expected_ino, 0, &roots)
         .map_err(|e| e.to_string())?;
 
     let fresh = scan_rebuildable_caches_uncached();
@@ -305,7 +296,15 @@ pub fn clean_stale_rebuildable_caches(
             continue;
         };
         if let Some((_, _, rel, _)) = targets.iter().find(|(id, _, _, _)| id == logical_id) {
-            if cache_cleanup::clean_in_roots(&home, rel, expected_dev, expected_ino, &roots).is_ok()
+            if cache_cleanup::clean_in_roots(
+                &home,
+                rel,
+                expected_dev,
+                expected_ino,
+                min_age_days,
+                &roots,
+            )
+            .is_ok()
             {
                 cleaned += 1;
             }

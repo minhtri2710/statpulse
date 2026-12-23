@@ -591,14 +591,26 @@ fn remove_contents(dir: &OwnedFd, device: Dev) -> io::Result<()> {
     Ok(())
 }
 
-/// Re-pin `rel` under `home`, verify the leaf is still the scanned inode, and
-/// delete its contents. Shared leaves stay in place; project leaves are
+/// Whole days between `mtime_unix_secs` and now; 0 when the time is unknown.
+pub fn age_days(mtime_unix_secs: u64) -> u32 {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if mtime_unix_secs == 0 {
+        return 0;
+    }
+    (now_secs.saturating_sub(mtime_unix_secs) / 86_400) as u32
+}
+
+/// Re-pin `rel` under `home`, verify the leaf is still the scanned inode and
+/// its newest entry is at least `min_age_days` old, and delete its contents. Shared leaves stay in place; project leaves are
 /// removed through the same pinned-entry check.
 pub fn clean_in_roots(
     home: &Path,
     rel: &Path,
     expected_dev: u64,
     expected_ino: u64,
+    min_age_days: u32,
     roots: &[String],
 ) -> io::Result<()> {
     let pin = open_target(home, rel, roots)?;
@@ -608,6 +620,22 @@ pub fn clean_in_roots(
             io::ErrorKind::PermissionDenied,
             "cache leaf was replaced since it was scanned",
         ));
+    }
+    if min_age_days > 0 {
+        // A build can have started since the scan.
+        let mut newest_mtime = 0;
+        allocated_blocks(
+            &pin.leaf,
+            pin.device,
+            &mut HashSet::new(),
+            &mut newest_mtime,
+        )?;
+        if age_days(newest_mtime.max(0) as u64) < min_age_days {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cache was used since it was scanned",
+            ));
+        }
     }
     remove_contents(&pin.leaf, pin.device)?;
     if pin.project {
@@ -631,6 +659,7 @@ pub fn clean(home: &Path, rel: &Path, expected_dev: u64, expected_ino: u64) -> i
         rel,
         expected_dev,
         expected_ino,
+        0,
         &[PROJECT_PARENT.to_string()],
     )
 }
@@ -704,6 +733,34 @@ mod tests {
             .unwrap()
             .as_secs();
         assert!(now - pin.mtime_unix_secs < 3_600);
+    }
+
+    #[test]
+    fn a_cache_used_after_the_scan_is_not_cleaned_as_stale() {
+        let (tmp, rel) = project_home();
+        let leaf = tmp.path().join(&rel);
+        let make_old = || {
+            let status = Command::new("/usr/bin/find")
+                .arg(&leaf)
+                .args(["-exec", "/usr/bin/touch", "-t", "202001010000", "{}", "+"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let roots = [PROJECT_PARENT.to_string()];
+        make_old();
+        let pin = inspect(tmp.path(), &rel, 0).unwrap().unwrap();
+        assert!(age_days(pin.mtime_unix_secs) >= 14);
+
+        let artifact = leaf.join("build/new.bin");
+        make_file(&artifact, 1);
+        assert!(clean_in_roots(tmp.path(), &rel, pin.dev, pin.ino, 14, &roots).is_err());
+        assert!(artifact.exists());
+        assert!(leaf.join("build/out.bin").exists());
+
+        make_old();
+        clean_in_roots(tmp.path(), &rel, pin.dev, pin.ino, 14, &roots).unwrap();
+        assert!(!leaf.exists());
     }
 
     #[test]
