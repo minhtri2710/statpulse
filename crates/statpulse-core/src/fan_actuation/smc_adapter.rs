@@ -1,7 +1,8 @@
 use super::protocol::{FanEnvelope, FanHardware};
 use crate::smc::{
     getFanCount, getFanMaxSpeed, getFanMinSpeed, probeChargeControl, readBatteryChargingEnabled,
-    setAllFansAuto, setBatteryChargingEnabled, setFanAuto, setFanSpeed, with_smc_connection,
+    restoreBatteryCharging, setAllFansAuto, setBatteryChargingEnabled, setFanAuto, setFanSpeed,
+    with_smc_connection,
 };
 use std::process::Command;
 
@@ -67,15 +68,7 @@ impl FanHardware for SmcFanHardware {
     fn restore_all(&mut self) -> Result<(), String> {
         with_smc_connection(|connection| {
             let result = unsafe { setAllFansAuto(connection) };
-            let charge_restore = unsafe {
-                if probeChargeControl(connection) != 0
-                    && readBatteryChargingEnabled(connection) == 0
-                {
-                    setBatteryChargingEnabled(1, connection)
-                } else {
-                    0
-                }
-            };
+            let charge_restore = unsafe { restoreBatteryCharging(connection) };
             if result != 0 {
                 Err(format!("SMC could not restore all fans: {result:#x}"))
             } else if charge_restore != 0 {

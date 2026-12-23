@@ -101,6 +101,7 @@ kern_return_t setAllFansAuto(io_connect_t conn);
 int probeChargeControl(io_connect_t conn);
 int readBatteryChargingEnabled(io_connect_t conn);
 kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn);
+kern_return_t restoreBatteryCharging(io_connect_t conn);
 int fetch_battery_info(BatteryInfoC *info);
 
 #endif

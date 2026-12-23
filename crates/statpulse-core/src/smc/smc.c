@@ -799,9 +799,8 @@ int readBatteryChargingEnabled(io_connect_t conn)
     return -1;
 }
 
-kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
+static kern_return_t writeBatteryCharging(int enabled, int backend, io_connect_t conn)
 {
-    int backend = probeChargeControl(conn);
     if (backend == 1)
     {
         SMCVal_t val;
@@ -839,6 +838,50 @@ kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
         return (confirmed == (enabled ? 1 : 0)) ? kIOReturnSuccess : kIOReturnError;
     }
     return kIOReturnUnsupported;
+}
+
+// Backend this process may have inhibited charging through, until charging is
+// confirmed enabled again. A failed read of that key must not fall through to
+// the other backend and report its state instead.
+static int g_inhibit_backend = 0;
+
+kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
+{
+    int backend = probeChargeControl(conn);
+    if (g_inhibit_backend != 0 && backend != g_inhibit_backend)
+        return kIOReturnError;
+    if (!enabled && backend != 0)
+    {
+        g_inhibit_backend = backend;
+        // The hold is re-asserted every telemetry tick; a readback confirms it
+        // without another firmware write.
+        if (readBatteryChargingEnabled(conn) == 0)
+            return kIOReturnSuccess;
+    }
+
+    kern_return_t result = writeBatteryCharging(enabled, backend, conn);
+    if (enabled ? result == kIOReturnSuccess
+                : result != kIOReturnSuccess && readBatteryChargingEnabled(conn) == 1)
+        g_inhibit_backend = 0;
+    return result;
+}
+
+// Undo a charging inhibit. Success means charging reads back as enabled, or
+// this machine has no charge control; once this process has inhibited charging,
+// an unreadable key is a failure, never "nothing to restore".
+kern_return_t restoreBatteryCharging(io_connect_t conn)
+{
+    int backend = probeChargeControl(conn);
+    if (g_inhibit_backend != 0 && backend != g_inhibit_backend)
+        return kIOReturnError;
+    if (backend == 0)
+        return kIOReturnSuccess;
+    if (readBatteryChargingEnabled(conn) == 1)
+    {
+        g_inhibit_backend = 0;
+        return kIOReturnSuccess;
+    }
+    return setBatteryChargingEnabled(1, conn);
 }
 
 static CFNumberRef battery_number(CFDictionaryRef properties, CFStringRef key)

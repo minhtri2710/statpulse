@@ -46,6 +46,8 @@ static int ch0b_present = 0;
 static int ch0c_present = 0;
 static int ch0b_reject_write = 0;
 static UInt8 ch0b_value = 0;
+static int chte_reads_until_fail = -1;
+static int chte_writes = 0;
 static UInt8 ch0c_value = 0;
 
 static int mode_writes = 0;
@@ -81,6 +83,8 @@ static void reset_model(void)
     chte_size = 4;
     chte_reject_write = 0;
     memset(chte_bytes, 0, sizeof(chte_bytes));
+    chte_reads_until_fail = -1;
+    chte_writes = 0;
     ch0b_present = 0;
     ch0c_present = 0;
     ch0b_reject_write = 0;
@@ -230,6 +234,10 @@ kern_return_t statpulse_fixture_smc(io_connect_t connection,
                 out->result = (char)0x84;
                 return kIOReturnSuccess;
             }
+            if (chte_reads_until_fail == 0)
+                return kIOReturnError;
+            if (chte_reads_until_fail > 0)
+                chte_reads_until_fail--;
             memcpy(out->bytes, chte_bytes, 4);
             return kIOReturnSuccess;
         }
@@ -296,6 +304,7 @@ kern_return_t statpulse_fixture_smc(io_connect_t connection,
         }
         if (in->key == fourcc("CHTE"))
         {
+            chte_writes++;
             if (chte_reject_write)
             {
                 out->result = (char)0x82;
@@ -516,6 +525,43 @@ int main(void)
               && readBatteryChargingEnabled(0) == 1
               && ch0b_value == 0x00
               && ch0c_value == 0x00);
+
+    /* A held inhibit is confirmed by reading it back, not rewritten. */
+    reset_model();
+    chte_present = 1;
+    check("first inhibit writes once",
+          setBatteryChargingEnabled(0, 0) == kIOReturnSuccess && chte_writes == 1);
+    read_bytes_calls = 0;
+    check("re-asserted inhibit is confirmed without a write",
+          setBatteryChargingEnabled(0, 0) == kIOReturnSuccess && chte_writes == 1);
+    printf("re-assert reads: %d\n", read_bytes_calls);
+    chte_bytes[0] = 0;
+    check("inhibit lost behind our back is written again",
+          setBatteryChargingEnabled(0, 0) == kIOReturnSuccess && chte_writes == 2
+              && chte_bytes[0] == 1);
+
+    /* An unreadable key must not confirm the restore of our own inhibit, even
+     * when the other backend's key is readable and says "enabled". */
+    ch0b_present = 1;
+    chte_reads_until_fail = 0;
+    check("unreadable inhibit cannot confirm a charging restore",
+          restoreBatteryCharging(0) != kIOReturnSuccess && chte_bytes[0] == 1);
+    chte_reads_until_fail = -1;
+    check("charging restore succeeds once readable",
+          restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
+    chte_writes = 0;
+    check("enabled charging needs no restore write",
+          restoreBatteryCharging(0) == kIOReturnSuccess && chte_writes == 0);
+
+    /* A previous process's inhibit is restored too. */
+    chte_bytes[0] = 1;
+    check("inherited inhibit is restored",
+          restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
+
+    /* No charge-control keys: nothing to restore. */
+    reset_model();
+    check("unsupported charge control needs no restore",
+          restoreBatteryCharging(0) == kIOReturnSuccess);
 
     if (failures)
     {
