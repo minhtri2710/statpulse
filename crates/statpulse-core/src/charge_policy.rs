@@ -120,11 +120,32 @@ pub fn enforce_charge_policy(
     battery: &BatteryReading,
     runtime: &mut ChargePolicyRuntime,
 ) {
+    enforce_with(
+        prefs,
+        battery,
+        runtime,
+        crate::power_management::is_sleeping(),
+        client::set_charging_enabled,
+    );
+}
+
+fn enforce_with(
+    prefs: &ChargeLimitPreferences,
+    battery: &BatteryReading,
+    runtime: &mut ChargePolicyRuntime,
+    is_sleeping: bool,
+    mut set_charging_enabled: impl FnMut(bool) -> Result<(), String>,
+) {
+    // A tick already running when sleep begins must not inhibit charging again
+    // after the sleep restore: nothing would release it until wake.
+    if is_sleeping {
+        return;
+    }
     let (desired, _) = evaluate_charge_policy(prefs, runtime, battery);
     let applied = if desired {
-        runtime.last_applied_enabled == Some(false) && client::set_charging_enabled(true).is_ok()
+        runtime.last_applied_enabled == Some(false) && set_charging_enabled(true).is_ok()
     } else {
-        client::set_charging_enabled(false).is_ok()
+        set_charging_enabled(false).is_ok()
     };
     if applied {
         runtime.last_applied_enabled = Some(desired);
@@ -174,6 +195,25 @@ mod tests {
             evaluate_charge_policy(&prefs, &mut rt, &bat(75, 30.0, false)),
             (true, None)
         );
+    }
+
+    #[test]
+    fn hold_is_reasserted_every_tick_but_never_while_going_to_sleep() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: false,
+            ..Default::default()
+        };
+        let mut rt = ChargePolicyRuntime::default();
+        let mut writes = Vec::new();
+        for is_sleeping in [false, false, true, false] {
+            enforce_with(&prefs, &bat(85, 30.0, false), &mut rt, is_sleeping, |on| {
+                writes.push((is_sleeping, on));
+                Ok(())
+            });
+        }
+        assert_eq!(writes, vec![(false, false); 3]);
     }
 
     #[test]
