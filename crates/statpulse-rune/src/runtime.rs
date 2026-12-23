@@ -17,7 +17,9 @@ use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences,
     DynamicIslandDisplayMode, KeepAwakeRules, LayoutDensity, QuickSwitchId,
 };
-use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
+use statpulse_core::application_preferences::preferences::{
+    self, ApplicationPreferencesModule, PreferencesStore,
+};
 use statpulse_core::awake::{AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
 use statpulse_core::charge_policy::{self, ChargePolicyRuntime};
 use statpulse_core::clock;
@@ -47,12 +49,14 @@ use statpulse_core::thermal_policy::adapters::ProductionFanActuation;
 use statpulse_core::thermal_policy::contract::{
     ThermalPolicyMode, ThermalPolicySettings, ThermalRule, ThermalTarget,
 };
+use statpulse_core::thermal_policy::settings;
 use statpulse_core::thermal_policy::state::{
-    DirectFanActuationRequest, ThermalPolicyChange, ThermalPolicyState,
+    DirectFanActuationRequest, SettingsStore, ThermalPolicyChange, ThermalPolicyState,
 };
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
@@ -1119,6 +1123,27 @@ fn update_awake_rules(
     awake.lock().unwrap().status()
 }
 
+/// Identifies one version of a profile file; every save replaces the file.
+type FileVersion = (u64, SystemTime);
+
+/// Returns what load reads if the file changed since seen and holds something other than
+/// current: another process, such as the CLI or MCP server, saved it.
+fn externally_changed<T: PartialEq>(
+    path: &std::path::Path,
+    seen: &mut Option<FileVersion>,
+    current: &T,
+    load: impl FnOnce() -> Result<Option<T>, String>,
+) -> Option<T> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let version = (meta.ino(), meta.modified().ok()?);
+    if *seen == Some(version) {
+        return None;
+    }
+    let loaded = load().ok()?;
+    *seen = Some(version);
+    loaded.filter(|next| next != current)
+}
+
 struct RuntimeHistory {
     path: std::path::PathBuf,
     state: Mutex<(HistoryWrites, TelemetryHistoryStore)>,
@@ -1246,6 +1271,8 @@ pub struct StatPulseRuntime {
     window_update: PendingUpdate,
     island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
+    preferences_seen: Mutex<Option<FileVersion>>,
+    policy_seen: Mutex<Option<FileVersion>>,
 }
 
 fn extras_sections_for(tab: AppTab, prefs: &ApplicationPreferences) -> ExtrasSections {
@@ -1404,6 +1431,8 @@ impl StatPulseRuntime {
             window_update: PendingUpdate::default(),
             island_update: PendingUpdate::default(),
             app_data_dir,
+            preferences_seen: Mutex::new(None),
+            policy_seen: Mutex::new(None),
         }))
     }
 
@@ -1797,6 +1826,12 @@ impl StatPulseRuntime {
     }
 
     fn sample_tick(&self, tick: u64, push_ui: bool) {
+        if tick.is_multiple_of(4) {
+            if let Ok(_pub_guard) = self.publication.try_lock() {
+                self.adopt_external_preferences();
+            }
+            self.adopt_external_policy(&mut self.policy.lock().unwrap());
+        }
         let sample = self.sample_order.start();
         let win_visible = self.window_visible.load(Ordering::Relaxed)
             || self.island_expanded.load(Ordering::Relaxed);
@@ -2087,10 +2122,85 @@ impl StatPulseRuntime {
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
+        // Saving writes every preference, so take in changes made elsewhere first.
+        let adopted_window = self.adopt_external_preferences();
         let (previous, next) = {
             let mut preferences = self.preferences.lock().unwrap();
             (preferences.current(), preferences.update(change)?)
         };
+        let show_window = self.publish_preferences(previous, next);
+        drop(_pub_guard);
+        if show_window || adopted_window {
+            self.refresh_now();
+        }
+        Ok(())
+    }
+
+    /// Call with the publication lock held. Returns whether it opened the window.
+    fn adopt_external_preferences(&self) -> bool {
+        let adopted = {
+            let mut module = self.preferences.lock().unwrap();
+            let current = module.current();
+            externally_changed(
+                &self.app_data_dir.join(profile_files::PREFERENCES_FILE),
+                &mut self.preferences_seen.lock().unwrap(),
+                &current,
+                || {
+                    let files = ProfileFiles::new(self.app_data_dir.clone());
+                    let Some(mut next) = PreferencesStore::load(&files)? else {
+                        return Ok(None);
+                    };
+                    preferences::validate(&next)?;
+                    // The login item lives in macOS; the file's copy can be out of date.
+                    next.launch_at_login = current.launch_at_login;
+                    Ok(Some(next))
+                },
+            )
+            .map(|next| {
+                module.accept_import(next.clone());
+                (current, next)
+            })
+        };
+        adopted.is_some_and(|(previous, next)| self.publish_preferences(previous, next))
+    }
+
+    fn adopt_external_policy(&self, policy: &mut PolicyModule) {
+        let current = policy.current();
+        let next = externally_changed(
+            &self.app_data_dir.join(profile_files::POLICY_FILE),
+            &mut self.policy_seen.lock().unwrap(),
+            &current,
+            || {
+                let files = ProfileFiles::new(self.app_data_dir.clone());
+                let next = SettingsStore::load(&files)?;
+                if let Some(next) = &next {
+                    settings::validate(next)?;
+                }
+                Ok(next)
+            },
+        );
+        if let Some(next) = next {
+            let to_system_auto =
+                next.mode == ThermalPolicyMode::SystemAuto && current.mode != next.mode;
+            policy.accept_import(next);
+            if to_system_auto {
+                let _ = policy.force_restore_system_auto();
+            }
+        }
+    }
+
+    fn update_policy(&self, change: ThermalPolicyChange) -> Result<ThermalPolicySettings, String> {
+        let mut policy = self.policy.lock().unwrap();
+        self.adopt_external_policy(&mut policy);
+        policy.update(change)
+    }
+
+    /// Returns whether it opened the window.
+    fn publish_preferences(
+        &self,
+        previous: ApplicationPreferences,
+        next: ApplicationPreferences,
+    ) -> bool {
         let previous_layout = previous.layout_density;
         let next_layout = next.layout_density;
         if shortcuts::changed(&previous, &next) {
@@ -2137,19 +2247,11 @@ impl StatPulseRuntime {
         }
         self.sync_tray_click_policy(previous_layout, next_layout);
         self.push_live_to_ui();
-        drop(_pub_guard);
-        if show_window {
-            self.refresh_now();
-        }
-        Ok(())
+        show_window
     }
 
     pub fn select_thermal_mode(&self, mode: ThermalPolicyMode) -> Result<(), String> {
-        let updated = self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::SelectMode(mode))?;
+        let updated = self.update_policy(ThermalPolicyChange::SelectMode(mode))?;
         {
             let mut live = self.live.lock().unwrap();
             live.policy_settings = updated;
@@ -2431,12 +2533,7 @@ impl StatPulseRuntime {
     }
 
     pub fn upsert_thermal_rule(&self, rule: ThermalRule) {
-        match self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::UpsertRule(rule))
-        {
+        match self.update_policy(ThermalPolicyChange::UpsertRule(rule)) {
             Ok(updated) => {
                 let mut live = self.live.lock().unwrap();
                 live.policy_settings = updated;
@@ -2450,12 +2547,7 @@ impl StatPulseRuntime {
     }
 
     pub fn delete_thermal_rule(&self, rule_id: String) {
-        match self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::DeleteRule(rule_id))
-        {
+        match self.update_policy(ThermalPolicyChange::DeleteRule(rule_id)) {
             Ok(updated) => {
                 let mut live = self.live.lock().unwrap();
                 live.policy_settings = updated;
@@ -3689,6 +3781,55 @@ mod tests {
         assert_eq!(live.history_samples.len(), shown);
         apply_history_payload(&mut live, "1h", history.get_payload("1h"));
         assert!(live.history_samples.is_empty());
+    }
+
+    #[test]
+    fn a_charge_limit_saved_by_another_process_is_adopted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(profile_files::PREFERENCES_FILE);
+        let mut files = ProfileFiles::new(dir.path().to_path_buf());
+        let mut current = ApplicationPreferences::default();
+        PreferencesStore::save(&mut files, &current).unwrap();
+        let mut seen = None;
+        let mut check = |current: &ApplicationPreferences| {
+            let mut reads = 0;
+            let next = externally_changed(&path, &mut seen, current, || {
+                reads += 1;
+                PreferencesStore::load(&ProfileFiles::new(dir.path().to_path_buf()))
+            });
+            (next, reads)
+        };
+        assert_eq!(check(&current), (None, 1));
+        assert_eq!(check(&current), (None, 0));
+
+        let mut external = current.clone();
+        external.charge_limit.enabled = !external.charge_limit.enabled;
+        PreferencesStore::save(&mut files, &external).unwrap();
+        assert_eq!(check(&current), (Some(external.clone()), 1));
+        current = external;
+        assert_eq!(check(&current), (None, 0));
+
+        // The app's own save is not a change to adopt.
+        current.charge_limit.limit_percent = 70;
+        PreferencesStore::save(&mut files, &current).unwrap();
+        assert_eq!(check(&current), (None, 1));
+        assert_eq!(check(&current), (None, 0));
+    }
+
+    #[test]
+    fn an_unreadable_profile_file_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mut seen = None;
+        assert_eq!(
+            externally_changed(&path, &mut seen, &1, || Err("import in progress".into())),
+            None
+        );
+        assert_eq!(
+            externally_changed(&path, &mut seen, &1, || Ok(Some(2))),
+            Some(2)
+        );
     }
 
     #[test]
