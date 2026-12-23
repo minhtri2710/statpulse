@@ -19,6 +19,7 @@ pub struct ChargePolicyRuntime {
     pub holding: bool,
     pub heat_inhibited: bool,
     pub top_up_active: bool,
+    pub top_up_charging_seen: bool,
     pub last_applied_enabled: Option<bool>,
     pub last_reason: Option<String>,
 }
@@ -43,10 +44,14 @@ pub fn evaluate_charge_policy(
 
     // 2. One-shot Top Up to 100%: clears automatically once charged or unplugged.
     if runtime.top_up_active {
+        // macOS reports charging only some time after the hold is released, so
+        // "not charging" means unplugged only once charging has been seen.
+        runtime.top_up_charging_seen |= battery.is_charging == Some(true);
         if pct.is_some_and(|p| p >= 99)
-            || (battery.is_charging == Some(false) && runtime.last_applied_enabled != Some(false))
+            || (battery.is_charging == Some(false) && runtime.top_up_charging_seen)
         {
             runtime.top_up_active = false;
+            runtime.top_up_charging_seen = false;
         } else {
             let reason = Some("Top Up to 100%".to_string());
             runtime.holding = false;
@@ -195,6 +200,35 @@ mod tests {
             evaluate_charge_policy(&prefs, &mut rt, &bat(75, 30.0, false)),
             (true, None)
         );
+    }
+
+    #[test]
+    fn top_up_survives_the_delay_before_charging_is_reported() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: false,
+            ..Default::default()
+        };
+        let mut rt = ChargePolicyRuntime::default();
+        let mut writes = Vec::new();
+        let mut tick = |rt: &mut ChargePolicyRuntime, charging| {
+            enforce_with(&prefs, &bat(80, 30.0, charging), rt, false, |on| {
+                writes.push(on);
+                Ok(())
+            });
+        };
+        tick(&mut rt, false);
+        rt.top_up_active = true;
+        // macOS still reports "not charging" on the first tick after release.
+        tick(&mut rt, false);
+        tick(&mut rt, false);
+        assert!(rt.top_up_active);
+        tick(&mut rt, true);
+        // Unplugged after charging began: the top up is over.
+        tick(&mut rt, false);
+        assert!(!rt.top_up_active);
+        assert_eq!(writes, vec![false, true, false]);
     }
 
     #[test]
