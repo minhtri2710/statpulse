@@ -4,7 +4,48 @@ use crate::smc::{
     restoreBatteryCharging, setAllFansAuto, setBatteryChargingEnabled, setFanAuto, setFanSpeed,
     with_smc_connection,
 };
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+// The daemon serves one command at a time, so a tool that never exits would
+// also stop lease expiry. Stay below the client's 12 s socket timeout.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a system tool until `deadline`, returning its stderr if it failed.
+fn run_tool(program: &str, args: &[&str], deadline: Instant) -> Result<Result<(), String>, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to run {program}: {error}"))?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            if status.success() {
+                return Ok(Ok(()));
+            }
+            let mut message = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut message);
+            }
+            let message = message.trim();
+            return Ok(Err(if message.is_empty() {
+                format!("{program} failed")
+            } else {
+                message.to_string()
+            }));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            // Reap elsewhere: a child stuck in the kernel may not die at once.
+            std::thread::spawn(move || child.wait());
+            return Err(format!("{program} timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 pub struct SmcFanHardware;
 
@@ -130,36 +171,48 @@ impl FanHardware for SmcFanHardware {
             }
             _ => return Err("power mode must be 'low', 'auto', or 'high'".into()),
         }
+        let deadline = Instant::now() + TOOL_TIMEOUT;
         for (key, val) in pairs {
-            let out = Command::new("/usr/bin/pmset")
-                .args(["-a", key, val])
-                .output()
-                .map_err(|e| format!("failed to run pmset: {e}"))?;
-            if !out.status.success() && key == "lowpowermode" {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(if err.is_empty() {
-                    format!("pmset -a {key} {val} failed")
-                } else {
-                    err
-                });
+            let outcome = run_tool("/usr/bin/pmset", &["-a", key, val], deadline)?;
+            if key == "lowpowermode" {
+                outcome?;
             }
         }
         Ok(())
     }
 
     fn purge_ram(&mut self) -> Result<(), String> {
-        let out = Command::new("/usr/sbin/purge")
-            .output()
-            .map_err(|e| format!("failed to invoke purge: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if err.is_empty() {
-                "purge exited with error".into()
-            } else {
-                err
-            })
-        }
+        run_tool("/usr/sbin/purge", &[], Instant::now() + TOOL_TIMEOUT)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_tool;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hung_tool_is_abandoned_at_the_deadline() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        assert!(run_tool("/bin/sleep", &["30"], deadline)
+            .unwrap_err()
+            .contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn tool_exit_status_and_stderr_are_reported() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(run_tool("/usr/bin/true", &[], deadline), Ok(Ok(())));
+        assert_eq!(
+            run_tool("/bin/sh", &["-c", "echo denied >&2; exit 3"], deadline),
+            Ok(Err("denied".into()))
+        );
+        assert_eq!(
+            run_tool("/usr/bin/false", &[], deadline),
+            Ok(Err("/usr/bin/false failed".into()))
+        );
+        assert!(run_tool("/nonexistent-tool", &[], deadline).is_err());
     }
 }
