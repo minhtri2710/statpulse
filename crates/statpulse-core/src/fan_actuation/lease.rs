@@ -459,6 +459,10 @@ mod tests {
         // The inhibit is refused, or lands without being confirmed.
         reject_inhibit: bool,
         unconfirmed_inhibit: bool,
+        // Charge control reads as unsupported, always or once inhibited.
+        unsupported: bool,
+        lost_after_inhibit: bool,
+        inhibit_attempts: usize,
     }
     impl FanHardware for ChargeFixture {
         fn envelopes(&self) -> Result<Vec<FanEnvelope>, String> {
@@ -476,6 +480,7 @@ mod tests {
             Ok(())
         }
         fn set_charging_enabled(&mut self, enabled: bool) -> Result<(), String> {
+            self.inhibit_attempts += usize::from(!enabled);
             if !enabled && self.reject_inhibit {
                 return Err("inhibit rejected".into());
             }
@@ -486,8 +491,44 @@ mod tests {
             Ok(())
         }
         fn charge_control_status(&self) -> Result<(bool, Option<bool>, String), String> {
+            if self.unsupported || (self.lost_after_inhibit && !self.charging_enabled) {
+                return Ok((false, None, "unsupported".into()));
+            }
             Ok((true, Some(self.charging_enabled), "fixture".into()))
         }
+    }
+
+    #[test]
+    fn inhibit_that_becomes_unreadable_arms_recovery() {
+        let started = Instant::now();
+        let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+        let mut hw = ChargeFixture {
+            charging_enabled: true,
+            unconfirmed_inhibit: true,
+            lost_after_inhibit: true,
+            ..Default::default()
+        };
+        let inhibit = FanCommand::SetChargingEnabled { enabled: false };
+        let response = lease.execute(inhibit, &mut hw, || started);
+        assert!(matches!(response, FanResponse::Error { .. }));
+        assert!(!hw.charging_enabled);
+        assert!(lease.should_restore(started + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn unsupported_charge_control_is_refused_without_a_write() {
+        let started = Instant::now();
+        let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+        let mut hw = ChargeFixture {
+            charging_enabled: true,
+            unsupported: true,
+            ..Default::default()
+        };
+        let inhibit = FanCommand::SetChargingEnabled { enabled: false };
+        let response = lease.execute(inhibit, &mut hw, || started);
+        assert!(matches!(response, FanResponse::Error { .. }));
+        assert_eq!(hw.inhibit_attempts, 0);
+        assert!(!lease.should_restore(started + Duration::from_secs(5)));
     }
 
     #[test]

@@ -147,23 +147,27 @@ pub fn handle_command(
                 },
             )
             .map_err(CommandError::Rejected),
-        FanCommand::SetChargingEnabled { enabled } => hardware
-            .set_charging_enabled(*enabled)
+        FanCommand::SetChargingEnabled { enabled: true } => hardware
+            .set_charging_enabled(true)
             .map(|()| FanResponse::Ok)
-            .map_err(|e| {
-                // A failed inhibit is harmless only if charging is known to be
-                // on or uncontrollable; otherwise it may be in force already.
-                let still_charging = !*enabled
-                    && matches!(
-                        hardware.charge_control_status(),
-                        Ok((false, ..) | (_, Some(true), _))
-                    );
-                if still_charging {
-                    CommandError::Rejected(e)
-                } else {
-                    CommandError::Unconfirmed(e)
-                }
-            }),
+            .map_err(CommandError::Unconfirmed),
+        FanCommand::SetChargingEnabled { enabled: false } => {
+            // Decide support before writing: afterwards, "unsupported" could
+            // also mean that an inhibit landed and its key became unreadable.
+            if let Ok((false, ..)) = hardware.charge_control_status() {
+                return Err(CommandError::Rejected(
+                    "battery charge control is unsupported on this hardware".into(),
+                ));
+            }
+            hardware
+                .set_charging_enabled(false)
+                .map(|()| FanResponse::Ok)
+                .map_err(|e| match hardware.charge_control_status() {
+                    // Charging is known to be on, so the inhibit did not land.
+                    Ok((_, Some(true), _)) => CommandError::Rejected(e),
+                    _ => CommandError::Unconfirmed(e),
+                })
+        }
         FanCommand::SetPowerMode { mode } => {
             if !matches!(mode.as_str(), "low" | "auto" | "high") {
                 return Err(CommandError::Rejected(
