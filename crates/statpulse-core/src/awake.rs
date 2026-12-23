@@ -196,13 +196,15 @@ fn ceil_duration_secs(d: Duration) -> u64 {
     d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPSGetTimeRemainingEstimate() -> f64;
+}
+
 pub fn is_ac_power_connected() -> bool {
-    Command::new("/usr/bin/pmset")
-        .args(["-g", "batt"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("'AC Power'"))
-        .unwrap_or(false)
+    // kIOPSTimeRemainingUnlimited: the machine is on an unlimited power source.
+    const UNLIMITED: f64 = -2.0;
+    unsafe { IOPSGetTimeRemainingEstimate() == UNLIMITED }
 }
 
 impl KeepAwakeManager {
@@ -401,6 +403,18 @@ pub fn apply_rule_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_ac_power_reading_agrees_with_pmset() {
+        let output = Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            is_ac_power_connected(),
+            String::from_utf8_lossy(&output.stdout).contains("'AC Power'")
+        );
+    }
 
     #[test]
     fn parses_pmset_sleep_preventing_assertions() {
