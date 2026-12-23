@@ -581,21 +581,46 @@ impl ProcessTarget {
         std::time::UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros) < time
     }
 
-    pub fn terminate(self) -> Result<(), String> {
-        let result = verify_user_owned_target_pid(self.pid);
+    /// Runs `check` on the PID and confirms that it still names this process.
+    fn verify_with(self, check: impl FnOnce(u32) -> Result<(), String>) -> Result<(), String> {
+        let result = check(self.pid);
         if Self::read(self.pid) != Some(self) {
             return Err(format!(
                 "Process {} changed or exited. Refresh before trying again.",
                 self.pid
             ));
         }
-        result?;
+        result
+    }
+
+    pub fn terminate(self) -> Result<(), String> {
+        self.verify_with(verify_user_owned_target_pid)?;
         send_termination_signal(self.pid)
     }
 }
 
+fn verify_signal_target(pid: u32) -> Result<(), String> {
+    match ProcessTarget::capture(pid) {
+        Ok(target) => target.verify_with(verify_user_owned_target_pid),
+        // The ownership check gives the clearer reason when it fails too.
+        Err(e) => verify_user_owned_target_pid(pid).and(Err(e)),
+    }
+}
+
+/// Terminates a PID taken from a listing that began at `listed_at`. A process
+/// that started later only reuses the listed PID.
+fn terminate_listed_process(pid: u32, listed_at: std::time::SystemTime) -> Result<(), String> {
+    let target = ProcessTarget::capture(pid)?;
+    if !target.started_before(listed_at) {
+        return Err(format!(
+            "Process {pid} changed or exited. Refresh before trying again."
+        ));
+    }
+    target.terminate()
+}
+
 pub fn terminate_user_process(pid: u32) -> Result<(), String> {
-    verify_user_owned_target_pid(pid)?;
+    verify_signal_target(pid)?;
     send_termination_signal(pid)
 }
 
@@ -613,7 +638,7 @@ fn send_termination_signal(pid: u32) -> Result<(), String> {
 }
 
 pub fn set_process_paused(pid: u32, paused: bool) -> Result<(), String> {
-    verify_user_owned_target_pid(pid)?;
+    verify_signal_target(pid)?;
     let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
     let sig_name = if paused { "SIGSTOP" } else { "SIGCONT" };
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
@@ -634,10 +659,7 @@ pub fn cleanup_orphaned_dev_servers() -> Result<u32, String> {
     let orphans = detect_orphaned_dev_servers(&ps_raw, &[]);
     let mut terminated = 0_u32;
     for item in orphans {
-        // A process that started after the listing only reuses the listed PID.
-        let stopped = ProcessTarget::capture(item.pid)
-            .is_ok_and(|t| t.started_before(listed_at) && t.terminate().is_ok());
-        if stopped {
+        if terminate_listed_process(item.pid, listed_at).is_ok() {
             terminated += 1;
         }
     }
@@ -975,6 +997,7 @@ pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaM
     if let Some(port) = id.split('-').find_map(|seg| seg.parse::<u16>().ok()) {
         // The cached list can be old: its PID may belong to another process now.
         ports::invalidate_ports_cache();
+        let listed_at = std::time::SystemTime::now();
         let open_ports = ports::list_listening_ports_fast()?;
         if let Some(p) = find_llm_server(&open_ports, port, runtime) {
             if runtime.contains("LM Studio") {
@@ -985,7 +1008,7 @@ pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaM
                     return Err("Use LM Studio UI or `lms` CLI to unload models.".into());
                 }
             } else {
-                terminate_user_process(p.pid)?;
+                terminate_listed_process(p.pid, listed_at)?;
             }
             let fresh = collect_ollama_models_uncached();
             OLLAMA_CACHE.store(fresh.clone());
@@ -2724,6 +2747,38 @@ mod tests {
         let target = target.unwrap();
         assert!(!target.started_before(before));
         assert!(target.started_before(after));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_started_after_the_listing_is_not_terminated() {
+        let listed_at = std::time::SystemTime::now();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let refused = terminate_listed_process(child.id(), listed_at);
+        let alive = child.try_wait().unwrap().is_none();
+        let stopped = terminate_listed_process(child.id(), std::time::SystemTime::now());
+        if stopped.is_err() {
+            let _ = child.kill();
+        }
+        child.wait().unwrap();
+        assert!(refused.is_err());
+        assert!(alive);
+        assert_eq!(stopped, Ok(()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_exits_during_the_ownership_check_fails_it() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let target = ProcessTarget::capture(child.id());
+        let verified = target.map(|t| {
+            t.verify_with(|_| {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                Ok(())
+            })
+        });
+        assert!(verified.unwrap().is_err());
     }
 
     #[cfg(target_os = "macos")]
