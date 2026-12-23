@@ -80,6 +80,11 @@ fn serve_connection_with_timeout(
         }
     };
 
+    // The lease may have run out while the request was being read, or the Mac
+    // may have slept. A heartbeat arriving now must not revive that hold.
+    if lease.should_restore(lease_now()) {
+        let _ = lease.execute(FanCommand::RestoreAll, hardware, lease_now);
+    }
     let response = lease.execute(command, hardware, lease_now);
     if let Err(error) = write_response(&mut stream, &response) {
         let _ = lease.execute(FanCommand::RestoreAll, hardware, lease_now);
@@ -211,7 +216,7 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{accept_once, send_command, serve_connection_with_timeout, try_accept_once};
-    use crate::fan_actuation::lease::ActuationLease;
+    use crate::fan_actuation::lease::{lease_now, ActuationLease};
     use crate::fan_actuation::protocol::{FanCommand, FanEnvelope, FanHardware, FanResponse};
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
@@ -437,6 +442,40 @@ mod tests {
             Ok(true)
         );
         assert!(hardware.restored.is_empty());
+    }
+
+    #[test]
+    fn slow_heartbeat_cannot_revive_a_lease_that_expired_while_it_was_read() {
+        let uid = unsafe { libc::geteuid() };
+        let mut hardware = FixtureHardware::default().with_fan(0, 1200, 6000);
+        let mut lease = ActuationLease::new(Duration::from_millis(100), lease_now());
+        let target = FanCommand::SetTarget {
+            fan_id: 0,
+            rpm: 3200,
+        };
+        assert_eq!(
+            lease.execute(target, &mut hardware, lease_now),
+            FanResponse::Ok
+        );
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            client.write_all(b"{\"command\":\"heartbeat\"}\n").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            client
+        });
+        serve_connection_with_timeout(
+            server,
+            uid,
+            &mut hardware,
+            &mut lease,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        writer.join().unwrap();
+        assert_eq!(hardware.restored, vec![0]);
+        assert!(lease.is_idle());
     }
 
     #[test]
