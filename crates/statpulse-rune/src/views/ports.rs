@@ -26,12 +26,12 @@ impl PortsFilter {
     }
 }
 
-pub fn filter_ports(
-    ports: &[ListeningPort],
+pub fn filter_ports<'a>(
+    ports: &'a [ListeningPort],
     query: &str,
     filter: PortsFilter,
     hide_system: bool,
-) -> Vec<ListeningPort> {
+) -> Vec<&'a ListeningPort> {
     let q = query.trim().to_ascii_lowercase();
     ports
         .iter()
@@ -62,7 +62,6 @@ pub fn filter_ports(
                     .map(|c| c.to_ascii_lowercase().contains(&q))
                     .unwrap_or(false)
         })
-        .cloned()
         .collect()
 }
 

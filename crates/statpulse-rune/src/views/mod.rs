@@ -346,3 +346,187 @@ mod tests {
         assert!(build_sparkline_shape(&[f32::NAN; 3], Color::WHITE, 100.0, 18.0).is_empty());
     }
 }
+
+#[cfg(test)]
+// Rune identifies an element by its key path: actions in a list need their item in that path, or
+// a press held across a refresh acts on whatever took the row's place.
+mod row_identity_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env, Runtime};
+
+    const SIZE: (f32, f32) = (460.0, 4000.0);
+
+    fn runtime(tab: AppTab) -> Runtime<AppState> {
+        fn base() -> AppState {
+            AppState::new(None, headless_fixture(), true)
+        }
+        let init = move || {
+            let mut state = base();
+            state.active_tab = tab;
+            state.show_launch_agents = true;
+            state.live.preferences.workspace_roots = vec!["/a".into(), "/b".into()];
+            state
+        };
+        let app = App::new(AppSpec::new("StatPulse", SIZE, base, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn a_press_held_while_the_list_shifts_does_not_act_on_the_next_item() {
+        let mut rt = runtime(AppTab::Settings);
+        let (x, y) = rt.find("set-root-0-rm").expect("remove button");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        rt.update(|s, _| {
+            s.live.preferences.workspace_roots.remove(0);
+        });
+        rt.frame(0.04);
+        rt.pointer_up(x, y);
+        rt.frame(0.06);
+        assert_eq!(rt.state.live.preferences.workspace_roots, ["/b"]);
+    }
+
+    #[test]
+    fn actions_sit_under_a_key_naming_their_item() {
+        let data = headless_fixture();
+        let extras = data.extras.as_ref().unwrap();
+        let mut expected = vec![(AppTab::Settings, "set-root-row-/a".to_string())];
+        expected.extend(
+            extras
+                .caches
+                .iter()
+                .map(|c| (AppTab::System, format!("sys-cache-row-{}", c.id))),
+        );
+        expected.extend(
+            extras
+                .containers
+                .iter()
+                .map(|c| (AppTab::System, format!("sys-cont-acts-{}", c.id))),
+        );
+        expected.extend(
+            extras
+                .launch_agents
+                .iter()
+                .map(|a| (AppTab::System, format!("sys-la-row-{}", a.plist_path))),
+        );
+        expected.extend(
+            data.policy_settings
+                .rules
+                .iter()
+                .map(|r| (AppTab::Fans, format!("fans-rule-row-{}", r.id))),
+        );
+        expected.extend(extras.ollama_models.iter().map(|m| {
+            (
+                AppTab::Agents,
+                format!("agents-llm-acts-{}-{}", m.runtime, m.id),
+            )
+        }));
+        expected.extend(
+            extras
+                .worktrees
+                .iter()
+                .map(|w| (AppTab::Agents, format!("agents-wt-row-{}", w.path))),
+        );
+        assert!(expected.len() >= 7, "fixture must cover the lists");
+
+        for (tab, key) in expected {
+            let rt = runtime(tab);
+            assert!(rt.find(&key).is_some(), "{tab:?} has nothing keyed {key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rule_editor_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env};
+
+    #[test]
+    fn deleting_the_rule_being_edited_closes_the_editor() {
+        const SIZE: (f32, f32) = (460.0, 4000.0);
+        fn init() -> AppState {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::Fans;
+            state.rule_editing_id = Some(state.live.policy_settings.rules[0].id.clone());
+            state.rule_editor_open = true;
+            state
+        }
+        let app = App::new(AppSpec::new("StatPulse", SIZE, init, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt.click("fans-rule-0-del");
+        assert!(!rt.state.rule_editor_open);
+        assert!(rt.state.rule_editing_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod value_display_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env, Runtime};
+    use statpulse_core::hardware_telemetry::contract::Availability;
+
+    const SIZE: (f32, f32) = (460.0, 4000.0);
+
+    fn runtime(init: fn() -> AppState) -> Runtime<AppState> {
+        let app = App::new(AppSpec::new("StatPulse", SIZE, init, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn unreported_values_are_not_shown_as_zero() {
+        let home = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            let snapshot = state.live.telemetry.as_mut().unwrap();
+            let Availability::Available { value } = &mut snapshot.fans else {
+                panic!("fixture has fans");
+            };
+            for fan in value {
+                fan.max_speed_rpm = None;
+            }
+            state
+        });
+        assert!(!home.a11y_json().contains("/ 0 RPM"));
+
+        let system = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::System;
+            state
+                .live
+                .extras
+                .as_mut()
+                .unwrap()
+                .ssd_health
+                .data_written_tb = None;
+            state
+        });
+        assert!(system.a11y_json().contains("-- TBW"));
+    }
+
+    #[test]
+    fn lowering_a_50_percent_charge_limit_does_not_raise_it() {
+        let mut rt = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::Settings;
+            state.live.preferences.charge_limit.limit_percent = 50;
+            state
+        });
+        let (x, y) = rt.find("set-cl-dn").expect("lower charge limit button");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        assert_eq!(rt.state.live.preferences.charge_limit.limit_percent, 50);
+    }
+}

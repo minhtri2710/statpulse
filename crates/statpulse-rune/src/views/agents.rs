@@ -331,7 +331,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
                     )
                     .child(
                         row()
-                            .key(format!("agents-llm-{i}-acts"))
+                            .key(format!("agents-llm-acts-{}-{}", m.runtime, m.id))
                             .gap(4.0)
                             .child(action_chip(
                                 format!("agents-llm-{i}-bench"),
@@ -390,7 +390,7 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             let p_finder = w.path.clone();
             wt_card = wt_card.child(
                 row()
-                    .key(format!("agents-wt-{i}"))
+                    .key(format!("agents-wt-row-{}", w.path))
                     .w_full()
                     .justify_between()
                     .center_y()

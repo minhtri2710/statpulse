@@ -6,8 +6,9 @@ use crate::views::{action_chip, card, page, section_head, text_style};
 use rune::{Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
-use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
+use statpulse_core::{clock, menu_bar};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_thermal_curve_shape(
@@ -89,6 +90,49 @@ pub fn validate_rule_bounds(
         return Err("Max fan % must be >= min fan % (0–100%)");
     }
     Ok(())
+}
+
+/// Unique without looking at the saved rules: saves run in the background, so the list on screen
+/// can still lack a rule that was just saved.
+fn new_rule_id(name: &str) -> String {
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "rule-{}-{}-{}",
+        name.to_lowercase().replace(' ', "-"),
+        clock::now_unix_ms(),
+        SAVED.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The rule the editor saves. Editing keeps the rule's id and whether it is on; a new rule
+/// gets an id of its own, so saving it cannot replace another.
+fn editor_rule(
+    rules: &[ThermalRule],
+    editing: Option<String>,
+    name: &str,
+    target: ThermalTarget,
+    (low_celsius, high_celsius): (f64, f64),
+    (min_fan_percent, max_fan_percent): (u8, u8),
+) -> ThermalRule {
+    let active = editing
+        .as_ref()
+        .and_then(|id| rules.iter().find(|r| &r.id == id))
+        .is_none_or(|r| r.active);
+    let id = editing.unwrap_or_else(|| new_rule_id(name));
+    ThermalRule {
+        id,
+        name: if name.is_empty() {
+            "Custom Rule".into()
+        } else {
+            name.into()
+        },
+        target,
+        low_celsius,
+        high_celsius,
+        min_fan_percent,
+        max_fan_percent,
+        active,
+    }
 }
 
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
@@ -689,24 +733,15 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 )
                                 .is_ok()
                                 {
-                                    let name = s.rule_name_edit.text.trim().to_string();
-                                    let id = s.rule_editing_id.take().unwrap_or_else(|| {
-                                        format!("rule-{}", name.to_lowercase().replace(' ', "-"))
-                                    });
-                                    let rule = ThermalRule {
-                                        id,
-                                        name: if name.is_empty() {
-                                            "Custom Rule".into()
-                                        } else {
-                                            name
-                                        },
-                                        target: s.rule_target.clone(),
-                                        low_celsius: s.rule_low_c,
-                                        high_celsius: s.rule_high_c,
-                                        min_fan_percent: s.rule_min_pct,
-                                        max_fan_percent: s.rule_max_pct,
-                                        active: true,
-                                    };
+                                    let editing = s.rule_editing_id.take();
+                                    let rule = editor_rule(
+                                        &s.live.policy_settings.rules,
+                                        editing,
+                                        s.rule_name_edit.text.trim(),
+                                        s.rule_target.clone(),
+                                        (s.rule_low_c, s.rule_high_c),
+                                        (s.rule_min_pct, s.rule_max_pct),
+                                    );
                                     s.upsert_thermal_rule(rule);
                                     s.rule_editor_open = false;
                                 }
@@ -723,7 +758,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         let edit_rule = rule.clone();
         rules_card = rules_card.child(
             row()
-                .key(format!("fans-rule-{i}"))
+                .key(format!("fans-rule-row-{}", rule.id))
                 .w_full()
                 .justify_between()
                 .center_y()
@@ -793,7 +828,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             false,
                             Some(palette.bad),
                             palette,
-                            move |s| s.delete_thermal_rule(rule_id.clone()),
+                            move |s| {
+                                if s.rule_editing_id.as_deref() == Some(rule_id.as_str()) {
+                                    s.rule_editing_id = None;
+                                    s.rule_editor_open = false;
+                                }
+                                s.delete_thermal_rule(rule_id.clone());
+                            },
                         )),
                 ),
         );
@@ -884,6 +925,56 @@ mod tests {
         assert!(validate_rule_bounds(50.0, 80.0, 20, 90).is_ok());
         assert!(validate_rule_bounds(80.0, 80.0, 20, 90).is_err());
         assert!(validate_rule_bounds(50.0, 80.0, 80, 40).is_err());
+    }
+
+    #[test]
+    fn saving_a_new_rule_never_replaces_an_existing_one() {
+        let bounds = ((55.0, 85.0), (25, 100));
+        let mut rules = Vec::new();
+        for name in ["", "", "Build", "build"] {
+            let rule = editor_rule(&rules, None, name, ThermalTarget::Cpu, bounds.0, bounds.1);
+            assert!(rules.iter().all(|r: &ThermalRule| r.id != rule.id));
+            rules.push(rule);
+        }
+    }
+
+    #[test]
+    fn two_new_rules_saved_before_a_refresh_get_different_ids() {
+        let save = |low| {
+            editor_rule(
+                &[],
+                None,
+                "Build",
+                ThermalTarget::Cpu,
+                (low, 85.0),
+                (25, 100),
+            )
+        };
+        assert_ne!(save(55.0).id, save(65.0).id);
+    }
+
+    #[test]
+    fn editing_a_disabled_rule_leaves_it_disabled() {
+        let bounds = ((55.0, 85.0), (25, 100));
+        let mut off = editor_rule(
+            &[],
+            None,
+            "Quiet night",
+            ThermalTarget::Cpu,
+            bounds.0,
+            bounds.1,
+        );
+        off.active = false;
+        let saved = editor_rule(
+            std::slice::from_ref(&off),
+            Some(off.id.clone()),
+            "Renamed",
+            ThermalTarget::Gpu,
+            bounds.0,
+            bounds.1,
+        );
+        assert_eq!(saved.id, off.id);
+        assert!(!saved.active);
     }
 
     #[test]

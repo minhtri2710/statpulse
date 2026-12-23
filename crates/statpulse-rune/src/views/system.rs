@@ -197,12 +197,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             "sys-ssd-smart",
             format!("SMART · {}", ssd.device_model),
             format!(
-                "{} · Wear {}% · {:.1} TBW",
+                "{} · Wear {}% · {} TBW",
                 ssd.smart_status,
                 ssd.wear_used_percent
                     .map(|w| w.to_string())
                     .unwrap_or_else(|| "--".into()),
-                ssd.data_written_tb.unwrap_or(0.0)
+                ssd.data_written_tb
+                    .map(|tb| format!("{tb:.1}"))
+                    .unwrap_or_else(|| "--".into())
             ),
             palette.good,
             palette,
@@ -301,7 +303,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         let path = cache.path.clone();
         caches_card = caches_card.child(
             row()
-                .key(format!("sys-cache-{i}"))
+                .key(format!("sys-cache-row-{}", cache.id))
                 .help(cache.path.clone())
                 .w_full()
                 .justify_between()
@@ -477,7 +479,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     )
                     .child(
                         row()
-                            .key(format!("sys-cont-{i}-acts"))
+                            .key(format!("sys-cont-acts-{}", c.id))
                             .gap(4.0)
                             .child(action_chip(
                                 format!("sys-cont-{i}-logs"),
@@ -601,7 +603,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let enable_next = !ag.enabled;
             agents_card = agents_card.child(
                 row()
-                    .key(format!("sys-la-{i}"))
+                    .key(format!("sys-la-row-{}", ag.plist_path))
                     .w_full()
                     .justify_between()
                     .center_y()

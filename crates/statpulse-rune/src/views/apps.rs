@@ -28,16 +28,15 @@ impl AppsSort {
     }
 }
 
-pub fn filter_and_sort_processes(
-    processes: &[ProcessReading],
+pub fn filter_and_sort_processes<'a>(
+    processes: &'a [ProcessReading],
     query: &str,
     sort: AppsSort,
-) -> Vec<ProcessReading> {
+) -> Vec<&'a ProcessReading> {
     let q = query.trim().to_ascii_lowercase();
-    let mut items: Vec<ProcessReading> = processes
+    let mut items: Vec<&ProcessReading> = processes
         .iter()
         .filter(|p| q.is_empty() || p.name.to_ascii_lowercase().contains(&q))
-        .cloned()
         .collect();
 
     items.sort_by(|a, b| match sort {
