@@ -770,8 +770,17 @@ kern_return_t setAllFansAuto(io_connect_t conn)
 //   1 -> CHTE (4-byte ui32 key on newer Apple Silicon)
 //   2 -> CH0B / CH0C (1-byte switch on legacy/early Apple Silicon)
 //   0 -> unsupported or zero-size placeholder
+//
+// While this process may be inhibiting charging, the backend it used stays
+// pinned until charging is confirmed enabled: a failed read of that key must
+// not fall through to the other backend and report or restore that one instead.
+static int g_inhibit_backend = 0;
+
 int probeChargeControl(io_connect_t conn)
 {
+    if (g_inhibit_backend != 0)
+        return g_inhibit_backend;
+
     SMCVal_t val;
     if (SMCReadKey("CHTE", &val, conn) == kIOReturnSuccess && val.dataSize == 4)
         return 1;
@@ -780,9 +789,10 @@ int probeChargeControl(io_connect_t conn)
     return 0;
 }
 
-int readBatteryChargingEnabled(io_connect_t conn)
+// Read the charging state through one given backend. Confirmations use this
+// with the backend they acted on: probing again could answer from the other key.
+static int readChargingVia(int backend, io_connect_t conn)
 {
-    int backend = probeChargeControl(conn);
     SMCVal_t val;
     if (backend == 1)
     {
@@ -799,6 +809,11 @@ int readBatteryChargingEnabled(io_connect_t conn)
     return -1;
 }
 
+int readBatteryChargingEnabled(io_connect_t conn)
+{
+    return readChargingVia(probeChargeControl(conn), conn);
+}
+
 static kern_return_t writeBatteryCharging(int enabled, int backend, io_connect_t conn)
 {
     if (backend == 1)
@@ -812,7 +827,7 @@ static kern_return_t writeBatteryCharging(int enabled, int backend, io_connect_t
         kern_return_t res = SMCWriteKey(val, conn);
         if (res != kIOReturnSuccess)
             return res;
-        int confirmed = readBatteryChargingEnabled(conn);
+        int confirmed = readChargingVia(backend, conn);
         return (confirmed == (enabled ? 1 : 0)) ? kIOReturnSuccess : kIOReturnError;
     }
     if (backend == 2)
@@ -834,34 +849,27 @@ static kern_return_t writeBatteryCharging(int enabled, int backend, io_connect_t
             (void)SMCWriteKey(ch0c, conn);
         }
 
-        int confirmed = readBatteryChargingEnabled(conn);
+        int confirmed = readChargingVia(backend, conn);
         return (confirmed == (enabled ? 1 : 0)) ? kIOReturnSuccess : kIOReturnError;
     }
     return kIOReturnUnsupported;
 }
 
-// Backend this process may have inhibited charging through, until charging is
-// confirmed enabled again. A failed read of that key must not fall through to
-// the other backend and report its state instead.
-static int g_inhibit_backend = 0;
-
 kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
 {
     int backend = probeChargeControl(conn);
-    if (g_inhibit_backend != 0 && backend != g_inhibit_backend)
-        return kIOReturnError;
     if (!enabled && backend != 0)
     {
         g_inhibit_backend = backend;
         // The hold is re-asserted every telemetry tick; a readback confirms it
         // without another firmware write.
-        if (readBatteryChargingEnabled(conn) == 0)
+        if (readChargingVia(backend, conn) == 0)
             return kIOReturnSuccess;
     }
 
     kern_return_t result = writeBatteryCharging(enabled, backend, conn);
     if (enabled ? result == kIOReturnSuccess
-                : result != kIOReturnSuccess && readBatteryChargingEnabled(conn) == 1)
+                : result != kIOReturnSuccess && readChargingVia(backend, conn) == 1)
         g_inhibit_backend = 0;
     return result;
 }
@@ -872,11 +880,9 @@ kern_return_t setBatteryChargingEnabled(int enabled, io_connect_t conn)
 kern_return_t restoreBatteryCharging(io_connect_t conn)
 {
     int backend = probeChargeControl(conn);
-    if (g_inhibit_backend != 0 && backend != g_inhibit_backend)
-        return kIOReturnError;
     if (backend == 0)
         return kIOReturnSuccess;
-    if (readBatteryChargingEnabled(conn) == 1)
+    if (readChargingVia(backend, conn) == 1)
     {
         g_inhibit_backend = 0;
         return kIOReturnSuccess;

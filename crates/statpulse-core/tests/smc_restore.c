@@ -558,6 +558,36 @@ int main(void)
     check("inherited inhibit is restored",
           restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
 
+    /* CHTE failing at any later read of a sequence must not let CH0B, which
+     * says "enabled", confirm on its behalf. */
+    for (int reads = 0; reads < 4; reads++)
+    {
+        reset_model();
+        chte_present = 1;
+        ch0b_present = 1;
+        check("inhibit before a flaky restore",
+              setBatteryChargingEnabled(0, 0) == kIOReturnSuccess);
+        chte_reads_until_fail = reads;
+        kern_return_t restored = restoreBatteryCharging(0);
+        check("flaky restore succeeds only if charging is on",
+              restored != kIOReturnSuccess || chte_bytes[0] == 0);
+        chte_reads_until_fail = -1;
+        check("flaky restore is recoverable",
+              restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
+
+        /* Same for an inhibit: a failed one must stay armed for recovery. */
+        chte_reads_until_fail = reads;
+        (void)setBatteryChargingEnabled(0, 0);
+        int inhibited = chte_bytes[0] == 1;
+        chte_reads_until_fail = 0;
+        check("flaky inhibit stays armed while unreadable",
+              !inhibited || restoreBatteryCharging(0) != kIOReturnSuccess);
+        chte_reads_until_fail = -1;
+        check("flaky inhibit is recoverable",
+              restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0
+                  && ch0b_value == 0);
+    }
+
     /* No charge-control keys: nothing to restore. */
     reset_model();
     check("unsupported charge control needs no restore",
