@@ -1,4 +1,5 @@
-use crate::proc_info::{cmd_stdout, round1};
+use super::cmd_stdout;
+use crate::proc_info::round1;
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};

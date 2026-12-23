@@ -1,6 +1,6 @@
-use super::{split_token, SwrCache};
+use super::{cmd_stdout, cmd_stdout_within, split_token, SwrCache};
 use crate::proc_info::{
-    canonical_process_name, cmd_stdout, find_cli_binary, http_get_localhost, round1, round2,
+    canonical_process_name, find_cli_binary, http_get_localhost, round1, round2,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -713,8 +713,12 @@ fn collect_wifi_diagnostics() -> Sampled<WifiDiagnostics> {
                 snr_db: Some(native.snr_db),
             }));
         }
-        let raw = cmd_stdout("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json"])
-            .unwrap_or_default();
+        let raw = cmd_stdout_within(
+            "/usr/sbin/system_profiler",
+            &["SPAirPortDataType", "-json"],
+            Duration::from_secs(30),
+        )
+        .unwrap_or_default();
         sampled(wifi_profiler_reading(&raw))
     })
 }

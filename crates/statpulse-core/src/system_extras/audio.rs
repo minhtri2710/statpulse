@@ -1,5 +1,5 @@
-use super::{parse_ps_rows, PsRow, SwrCache};
-use crate::proc_info::{canonical_process_name, cmd_stdout};
+use super::{cmd_stdout, cmd_stdout_within, parse_ps_rows, PsRow, SwrCache};
+use crate::proc_info::canonical_process_name;
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::sync::Mutex;
@@ -323,7 +323,9 @@ fn query_now_playing_for_apps(spotify: bool, music: bool) -> Option<NowPlayingIt
         let script = format!(
             "tell application \"{app_name}\" to if player state is playing or player state is paused then return (player state as string) & \"\\t\" & name of current track & \"\\t\" & artist of current track"
         );
-        if let Some(raw) = cmd_stdout("/usr/bin/osascript", &["-e", &script]) {
+        // Long enough for the user to answer the first Automation prompt.
+        let limit = Duration::from_secs(150);
+        if let Some(raw) = cmd_stdout_within("/usr/bin/osascript", &["-e", &script], limit) {
             if let Some(item) = parse_now_playing_line(&raw, app_name) {
                 if item.playing {
                     return Some(item);

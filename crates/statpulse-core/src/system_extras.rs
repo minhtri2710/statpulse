@@ -9,9 +9,10 @@ mod storage;
 
 use crate::application_preferences::contract::EnabledFeatures;
 use crate::ports;
-use crate::proc_info::{cmd_stdout, round1};
+use crate::proc_info::round1;
 use network::{NetworkSnapshot, TailscaleStatus};
 use serde::{Deserialize, Serialize};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -47,6 +48,75 @@ pub use storage::{
     set_workspace_roots, thin_apfs_snapshots, DiskBenchmarkResult, HomebrewOutdatedInfo,
     RebuildableCacheItem, SsdHealthMetrics,
 };
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Like `proc_info::cmd_stdout`, but a hung tool (a wedged Docker daemon, a dead
+/// network volume) is killed: a cache whose fetch never returns stays frozen.
+pub(super) fn cmd_stdout(prog: &str, args: &[&str]) -> Option<String> {
+    cmd_stdout_within(prog, args, COMMAND_TIMEOUT)
+}
+
+pub(super) fn cmd_stdout_within(prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let mut command = Command::new(prog);
+    command.args(args).stderr(Stdio::null());
+    let (status, stdout) = run_within(&mut command, limit)?;
+    if stdout.is_empty() && !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Runs `command` in its own process group and collects its stdout. After
+/// `limit` the whole group is killed and the result is `None`.
+fn run_within(command: &mut Command, limit: Duration) -> Option<(ExitStatus, Vec<u8>)> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?;
+    let mut stdout = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    let mut open = true;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.wait();
+            return None;
+        }
+        if !open {
+            // The tool closed stdout; it normally exits at once.
+            match child.try_wait() {
+                Ok(Some(status)) => return Some((status, stdout)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return None,
+            }
+            continue;
+        }
+        let mut fd = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int + 1) } <= 0 {
+            continue;
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => open = false,
+            Ok(n) => stdout.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => open = false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MemoryMetrics {
@@ -1578,6 +1648,31 @@ Pages occupied by compressor:                 131072.
             default_extras_snapshot(0)
         });
         assert!(cache.peek_latest().is_none());
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived");
+        let script = format!(
+            "(sleep 1; touch '{}') & echo partial; sleep 30",
+            marker.display()
+        );
+        let start = Instant::now();
+        let out = cmd_stdout_within("/bin/sh", &["-c", &script], Duration::from_millis(300));
+        assert_eq!(out, None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert!(!marker.exists(), "a child of the hung command kept running");
+    }
+
+    #[test]
+    fn a_finished_command_keeps_its_whole_output() {
+        let script = "i=0; while [ $i -lt 20000 ]; do echo 0123456789; i=$((i+1)); done; exit 3";
+        let out = cmd_stdout("/bin/sh", &["-c", script]).unwrap();
+        assert_eq!(out.len(), 20_000 * 11);
+        assert_eq!(cmd_stdout("/usr/bin/false", &[]), None);
+        assert_eq!(cmd_stdout("/usr/bin/true", &[]).as_deref(), Some(""));
     }
 
     #[test]

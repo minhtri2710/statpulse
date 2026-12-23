@@ -1,7 +1,7 @@
 use super::cache_cleanup;
-use super::SwrCache;
+use super::{cmd_stdout, cmd_stdout_within, SwrCache};
 use crate::application_preferences::contract::default_workspace_roots;
-use crate::proc_info::{cmd_stdout, find_cli_binary, round1};
+use crate::proc_info::{find_cli_binary, round1};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -364,8 +364,12 @@ pub fn parse_ssd_smart_json(nvme_json: &str, smartctl_raw: &str) -> SsdHealthMet
 
 pub(super) fn collect_ssd_health() -> SsdHealthMetrics {
     SSD_HEALTH_CACHE.get_or_refresh(Duration::from_secs(180), || {
-        let nvme_json = cmd_stdout("/usr/sbin/system_profiler", &["SPNVMeDataType", "-json"])
-            .unwrap_or_default();
+        let nvme_json = cmd_stdout_within(
+            "/usr/sbin/system_profiler",
+            &["SPNVMeDataType", "-json"],
+            Duration::from_secs(30),
+        )
+        .unwrap_or_default();
         let smartctl_raw =
             find_cli_binary(&["/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"])
                 .and_then(|bin| cmd_stdout(bin, &["-A", "/dev/disk0"]))
@@ -414,7 +418,9 @@ pub(super) fn collect_homebrew_outdated() -> HomebrewOutdatedInfo {
         let Some(brew) = find_cli_binary(&["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) else {
             return HomebrewOutdatedInfo::default();
         };
-        let raw = cmd_stdout(brew, &["outdated", "--quiet"]).unwrap_or_default();
+        // brew may update its index over the network first.
+        let limit = Duration::from_secs(120);
+        let raw = cmd_stdout_within(brew, &["outdated", "--quiet"], limit).unwrap_or_default();
         let all: Vec<String> = raw
             .lines()
             .map(str::trim)

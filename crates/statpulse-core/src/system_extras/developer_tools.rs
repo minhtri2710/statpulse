@@ -1,8 +1,8 @@
-use super::{parse_ps_rows, split_token, PsRow, SwrCache};
+use super::{cmd_stdout, cmd_stdout_within, parse_ps_rows, split_token, PsRow, SwrCache};
 use crate::application_preferences::contract::QuickSwitchId;
 use crate::ports::{self, ListeningPort};
 use crate::proc_info::{
-    canonical_process_name, classify_ai_agent, cmd_stdout, find_cli_binary, http_get_localhost,
+    canonical_process_name, classify_ai_agent, find_cli_binary, http_get_localhost,
     is_dev_server_binary, round1, round2,
 };
 use serde::{Deserialize, Serialize};
@@ -1691,7 +1691,7 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
             for chunk in out.chunks_mut(chunk_size) {
                 s.spawn(move || {
                     for wt in chunk {
-                        if let Some(status_raw) = cmd_stdout(
+                        if let Some(status_raw) = cmd_stdout_within(
                             "/usr/bin/git",
                             &[
                                 "--no-optional-locks",
@@ -1700,6 +1700,7 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
                                 "status",
                                 "--porcelain",
                             ],
+                            Duration::from_secs(30),
                         ) {
                             wt.dirty = !status_raw.trim().is_empty();
                         }
