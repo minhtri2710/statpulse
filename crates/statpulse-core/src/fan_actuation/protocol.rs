@@ -151,10 +151,17 @@ pub fn handle_command(
             .set_charging_enabled(*enabled)
             .map(|()| FanResponse::Ok)
             .map_err(|e| {
-                if *enabled {
-                    CommandError::Unconfirmed(e)
-                } else {
+                // A failed inhibit is harmless only if charging is known to be
+                // on or uncontrollable; otherwise it may be in force already.
+                let still_charging = !*enabled
+                    && matches!(
+                        hardware.charge_control_status(),
+                        Ok((false, ..) | (_, Some(true), _))
+                    );
+                if still_charging {
                     CommandError::Rejected(e)
+                } else {
+                    CommandError::Unconfirmed(e)
                 }
             }),
         FanCommand::SetPowerMode { mode } => {

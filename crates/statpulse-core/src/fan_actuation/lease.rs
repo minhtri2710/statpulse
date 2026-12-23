@@ -407,9 +407,13 @@ mod tests {
         assert!(lease.should_restore(started + Duration::from_secs(11)));
     }
 
+    #[derive(Default)]
     struct ChargeFixture {
         charging_enabled: bool,
         restored: bool,
+        // The inhibit is refused, or lands without being confirmed.
+        reject_inhibit: bool,
+        unconfirmed_inhibit: bool,
     }
     impl FanHardware for ChargeFixture {
         fn envelopes(&self) -> Result<Vec<FanEnvelope>, String> {
@@ -427,8 +431,42 @@ mod tests {
             Ok(())
         }
         fn set_charging_enabled(&mut self, enabled: bool) -> Result<(), String> {
+            if !enabled && self.reject_inhibit {
+                return Err("inhibit rejected".into());
+            }
             self.charging_enabled = enabled;
+            if !enabled && self.unconfirmed_inhibit {
+                return Err("inhibit readback failed".into());
+            }
             Ok(())
+        }
+        fn charge_control_status(&self) -> Result<(bool, Option<bool>, String), String> {
+            Ok((true, Some(self.charging_enabled), "fixture".into()))
+        }
+    }
+
+    #[test]
+    fn unconfirmed_charge_inhibit_arms_recovery_but_a_rejected_one_does_not() {
+        for rejected in [false, true] {
+            let started = Instant::now();
+            let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+            let mut hw = ChargeFixture {
+                charging_enabled: true,
+                reject_inhibit: rejected,
+                unconfirmed_inhibit: !rejected,
+                ..Default::default()
+            };
+            let response = lease.execute(
+                FanCommand::SetChargingEnabled { enabled: false },
+                &mut hw,
+                || started,
+            );
+            assert!(matches!(response, FanResponse::Error { .. }));
+            // An inhibit that may be in force must not outlive its client.
+            assert_eq!(
+                lease.should_restore(started + Duration::from_secs(5)),
+                !rejected
+            );
         }
     }
 
@@ -438,7 +476,7 @@ mod tests {
         let mut lease = ActuationLease::new(Duration::from_secs(5), started);
         let mut hw = ChargeFixture {
             charging_enabled: true,
-            restored: false,
+            ..Default::default()
         };
         assert_eq!(
             lease.execute(
@@ -471,7 +509,7 @@ mod tests {
         let mut lease = ActuationLease::new(Duration::from_secs(5), started);
         let mut hw = ChargeFixture {
             charging_enabled: true,
-            restored: false,
+            ..Default::default()
         };
         let mut now = started;
         lease.execute(
