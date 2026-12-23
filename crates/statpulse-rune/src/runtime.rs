@@ -186,6 +186,33 @@ impl SampleOrder {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UiUpdate {
+    animated: bool,
+    release_heap: bool,
+}
+
+/// The one update waiting for the UI thread. It reads the live data when it runs, so pushes
+/// made before then need no update of their own.
+#[derive(Default)]
+struct PendingUpdate(Mutex<Option<UiUpdate>>);
+
+impl PendingUpdate {
+    /// Returns whether the caller must post an update that calls take.
+    fn request(&self, update: UiUpdate) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        let post = pending.is_none();
+        let merged = pending.get_or_insert_default();
+        merged.animated |= update.animated;
+        merged.release_heap |= update.release_heap;
+        post
+    }
+
+    fn take(&self) -> UiUpdate {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct NormalWindowSize(Option<(f32, f32)>);
 
@@ -1216,6 +1243,8 @@ pub struct StatPulseRuntime {
     active_tab: AtomicU8,
     refresh_gate: RefreshGate,
     sample_order: SampleOrder,
+    window_update: PendingUpdate,
+    island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
 }
 
@@ -1372,6 +1401,8 @@ impl StatPulseRuntime {
             active_tab: AtomicU8::new(AppTab::Home.to_index()),
             refresh_gate: RefreshGate::default(),
             sample_order: SampleOrder::default(),
+            window_update: PendingUpdate::default(),
+            island_update: PendingUpdate::default(),
             app_data_dir,
         }))
     }
@@ -1432,15 +1463,6 @@ impl StatPulseRuntime {
                 overlay.hide();
             }
         }
-    }
-
-    fn collapsed_island_canvas_size(&self, data: &LiveData, alert_active: bool) -> (f32, f32) {
-        island::overlay_canvas_size(
-            false,
-            true,
-            alert_active,
-            !data.agent_hooks.pending_approvals.is_empty(),
-        )
     }
 
     pub fn is_island_expanding(&self) -> bool {
@@ -1559,17 +1581,7 @@ impl StatPulseRuntime {
             }
             runtime.island_collapsing.store(false, Ordering::SeqCst);
             runtime.trim_collapsed_memory();
-            let data = runtime.snapshot_live();
-            let alert_active = runtime.island_alert.lock().unwrap().is_some();
-            let size = runtime.collapsed_island_canvas_size(&data, alert_active);
-            if let Some(overlay) = runtime.island_slot.lock().unwrap().clone() {
-                runtime.resize_island_if_needed(&overlay, size);
-                runtime.set_island_input_if_needed(
-                    &overlay,
-                    island::overlay_input_for_expanded(false),
-                );
-            }
-            runtime.sync_island_owned_with_opts(data, true, true);
+            runtime.sync_island(true, true);
         });
     }
 
@@ -1601,12 +1613,12 @@ impl StatPulseRuntime {
         *self.last_island_display.lock().unwrap() = None;
         *self.last_island_visible.lock().unwrap() = None;
         *self.last_collapsed_pill_key.lock().unwrap() = None;
+        self.island_update.take();
         self.island_expanding.store(false, Ordering::SeqCst);
         self.island_collapsing.store(false, Ordering::SeqCst);
         self.island_animating_until_ms.store(0, Ordering::Relaxed);
         self.island_transition_epoch.fetch_add(1, Ordering::SeqCst);
-        let data = self.snapshot_live();
-        self.sync_island(&data);
+        self.sync_island(false, false);
     }
 
     pub fn collapse_island(&self) {
@@ -1643,16 +1655,7 @@ impl StatPulseRuntime {
 
     pub fn clear_island_alert(&self) {
         *self.island_alert.lock().unwrap() = None;
-        let data = self.snapshot_live();
-        self.sync_island(&data);
-    }
-
-    fn sync_island(&self, data: &LiveData) {
-        self.sync_island_owned(data.clone());
-    }
-
-    fn sync_island_owned(&self, data: LiveData) {
-        self.sync_island_owned_with_opts(data, false, false);
+        self.sync_island(false, false);
     }
 
     fn current_island_alert(&self) -> Option<IslandAlert> {
@@ -1664,7 +1667,7 @@ impl StatPulseRuntime {
         guard.clone()
     }
 
-    fn sync_island_owned_with_opts(&self, data: LiveData, force: bool, release_heap: bool) {
+    fn sync_island(&self, force: bool, release_heap: bool) {
         let alert_opt = self.current_island_alert();
 
         let guard = self.island_slot.lock().unwrap();
@@ -1672,13 +1675,20 @@ impl StatPulseRuntime {
             return;
         };
 
+        let (layout, display, approval_count) = {
+            let live = self.live.lock().unwrap();
+            (
+                live.preferences.layout_density,
+                live.preferences.dynamic_island_display,
+                live.agent_hooks.pending_approvals.len(),
+            )
+        };
         let alert_id = alert_opt.as_ref().map(|a| a.id).unwrap_or(0);
-        let approval_count = data.agent_hooks.pending_approvals.len();
         let alert_or_approval_changed = self.last_island_alert_id.load(Ordering::Relaxed)
             != alert_id
             || self.last_island_approval_count.load(Ordering::Relaxed) != approval_count;
 
-        if data.preferences.layout_density == LayoutDensity::DynamicIsland {
+        if layout == LayoutDensity::DynamicIsland {
             if !force
                 && !alert_or_approval_changed
                 && clock::now_unix_ms() < self.island_animating_until_ms.load(Ordering::Relaxed)
@@ -1689,27 +1699,44 @@ impl StatPulseRuntime {
             self.last_island_alert_id.store(alert_id, Ordering::Relaxed);
             self.last_island_approval_count
                 .store(approval_count, Ordering::Relaxed);
-            self.set_island_display_if_needed(overlay, data.preferences.dynamic_island_display);
+            self.set_island_display_if_needed(overlay, display);
             let steady_collapsed = !self.island_expanded.load(Ordering::SeqCst)
                 && !self.island_collapsing.load(Ordering::SeqCst)
                 && !self.island_expanding.load(Ordering::SeqCst);
             if steady_collapsed {
-                let size = self.collapsed_island_canvas_size(&data, alert_opt.is_some());
+                let size = island::overlay_canvas_size(
+                    false,
+                    true,
+                    alert_opt.is_some(),
+                    approval_count > 0,
+                );
                 self.resize_island_if_needed(overlay, size);
                 self.set_island_input_if_needed(overlay, island::overlay_input_for_expanded(false));
-                *self.last_collapsed_pill_key.lock().unwrap() =
-                    Some(island::collapsed_pill_key(&data, alert_opt.as_ref()));
             }
-            overlay.update(move |st, tx| {
-                if !alert_or_approval_changed {
-                    tx.instant();
-                }
-                st.live = data;
-                st.island_alert = alert_opt;
-                if release_heap {
-                    statpulse_core::macos_bridge::release_heap_pressure();
-                }
-            });
+            if self.island_update.request(UiUpdate {
+                animated: alert_or_approval_changed,
+                release_heap,
+            }) {
+                overlay.update_if(|st, tx| {
+                    let Some(rt) = st.runtime.clone() else {
+                        return false;
+                    };
+                    let update = rt.island_update.take();
+                    if !update.animated {
+                        tx.instant();
+                    }
+                    st.live = rt.snapshot_live();
+                    st.island_alert = rt.current_island_alert();
+                    *rt.last_collapsed_pill_key.lock().unwrap() = Some(island::collapsed_pill_key(
+                        &st.live,
+                        st.island_alert.as_ref(),
+                    ));
+                    if update.release_heap {
+                        statpulse_core::macos_bridge::release_heap_pressure();
+                    }
+                    true
+                });
+            }
             self.set_island_visible_if_needed(overlay, true);
         } else {
             *self.last_collapsed_pill_key.lock().unwrap() = None;
@@ -3176,91 +3203,77 @@ impl StatPulseRuntime {
     }
 
     pub fn push_live_to_ui(&self) {
-        let layout_density = self.layout_density();
         let window_visible = self.window_visible.load(Ordering::Relaxed);
-        if !window_visible && layout_density == LayoutDensity::DynamicIsland {
-            let alert_opt = self.current_island_alert();
-            let steady_collapsed = !self.island_expanded.load(Ordering::SeqCst)
-                && !self.island_expanding.load(Ordering::SeqCst)
-                && !self.island_collapsing.load(Ordering::SeqCst)
-                && *self.last_island_visible.lock().unwrap() == Some(true);
+        let alert = self.current_island_alert();
+        let (tray_render, island_changed) = {
+            let live = self.live.lock().unwrap();
+            (
+                self.tray_render(&live),
+                self.island_changed(&live, alert.as_ref()),
+            )
+        };
 
-            let (tray_render, maybe_data) = {
-                let mut live = self.live.lock().unwrap();
-                live.preferences.layout_density = layout_density;
-                let tray_render = live.telemetry.as_ref().and_then(|snap| {
-                    let tray_key = statpulse_core::menu_bar::dynamic_island_tray_key(
-                        snap,
-                        &live.preferences,
-                        live.awake.keep_awake_active,
-                    );
-                    let mut last_tray = self.last_island_tray_key.lock().unwrap();
-                    if tray_key.is_some() && *last_tray == tray_key {
-                        None
-                    } else {
-                        *last_tray = tray_key;
-                        Some((
-                            statpulse_core::menu_bar::render_menu_bar(
-                                snap,
-                                &live.preferences,
-                                &live.temp_history,
-                            ),
-                            live.awake.keep_awake_active,
-                        ))
-                    }
-                });
-                if steady_collapsed {
-                    let pill_key = island::collapsed_pill_key(&live, alert_opt.as_ref());
-                    let alert_id = alert_opt.as_ref().map(|a| a.id).unwrap_or(0);
-                    let approval_count = live.agent_hooks.pending_approvals.len();
-                    let alert_or_approval_unchanged =
-                        self.last_island_alert_id.load(Ordering::Relaxed) == alert_id
-                            && self.last_island_approval_count.load(Ordering::Relaxed)
-                                == approval_count;
-                    let mut last_key = self.last_collapsed_pill_key.lock().unwrap();
-                    if *last_key == Some(pill_key) && alert_or_approval_unchanged {
-                        (tray_render, None)
-                    } else {
-                        *last_key = Some(pill_key);
-                        (tray_render, Some(live.clone()))
-                    }
-                } else {
-                    *self.last_collapsed_pill_key.lock().unwrap() = None;
-                    (tray_render, Some(live.clone()))
-                }
-            };
-
-            self.apply_tray_render(tray_render);
-            if let Some(data) = maybe_data {
-                self.sync_island_owned_with_opts(data, false, false);
-            }
-            return;
+        self.apply_tray_render(tray_render);
+        if island_changed {
+            self.sync_island(false, false);
         }
-
-        *self.last_collapsed_pill_key.lock().unwrap() = None;
-        *self.last_island_tray_key.lock().unwrap() = None;
-        let mut data = self.snapshot_live();
-        data.preferences.layout_density = layout_density;
-        if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref()
-            && let Ok(guard) = tray_arc.lock()
-            && let Some(tray_handle) = guard.as_ref()
+        if window_visible
+            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
+            && self.window_update.request(UiUpdate::default())
         {
-            tray::sync_tray_presentation(
-                tray_handle,
-                &data,
-                &self.last_tray_icon_hash,
-                &self.last_tray_title,
-            );
-        }
-        if window_visible && let Some(app_handle) = self.app_slot.lock().unwrap().as_ref() {
-            self.sync_island(&data);
-            app_handle.update(move |state, _| {
-                state.live = data;
+            app.update_if(|state, _| {
+                let Some(rt) = &state.runtime else {
+                    return false;
+                };
+                rt.window_update.take();
+                if !rt.window_visible.load(Ordering::SeqCst) {
+                    return false;
+                }
+                state.live = rt.snapshot_live();
                 state.window_visible = true;
+                true
             });
-        } else {
-            self.sync_island_owned(data);
         }
+    }
+
+    fn tray_render(
+        &self,
+        live: &LiveData,
+    ) -> Option<(statpulse_core::menu_bar::MenuBarPresentation, bool)> {
+        let snapshot = live.telemetry.as_ref()?;
+        let keep_awake_active = live.awake.keep_awake_active;
+        let key = statpulse_core::menu_bar::dynamic_island_tray_key(
+            snapshot,
+            &live.preferences,
+            keep_awake_active,
+        );
+        let mut last_key = self.last_island_tray_key.lock().unwrap();
+        if key.is_some() && *last_key == key {
+            return None;
+        }
+        *last_key = key;
+        Some((
+            statpulse_core::menu_bar::render_menu_bar(
+                snapshot,
+                &live.preferences,
+                &live.temp_history,
+            ),
+            keep_awake_active,
+        ))
+    }
+
+    fn island_changed(&self, live: &LiveData, alert: Option<&IslandAlert>) -> bool {
+        let steady_collapsed = live.preferences.layout_density == LayoutDensity::DynamicIsland
+            && !self.island_expanded.load(Ordering::SeqCst)
+            && !self.island_expanding.load(Ordering::SeqCst)
+            && !self.island_collapsing.load(Ordering::SeqCst)
+            && *self.last_island_visible.lock().unwrap() == Some(true);
+        !steady_collapsed
+            || self.last_island_alert_id.load(Ordering::Relaxed) != alert.map_or(0, |a| a.id)
+            || self.last_island_approval_count.load(Ordering::Relaxed)
+                != live.agent_hooks.pending_approvals.len()
+            || *self.last_collapsed_pill_key.lock().unwrap()
+                != Some(island::collapsed_pill_key(live, alert))
     }
 }
 
@@ -3617,6 +3630,29 @@ mod tests {
         assert!(order.publish(fast));
         assert!(!order.publish(slow));
         assert!(order.publish(order.start()));
+    }
+
+    #[test]
+    fn pushes_share_one_pending_ui_update_until_it_runs() {
+        let pending = PendingUpdate::default();
+        assert!(pending.request(UiUpdate::default()));
+        assert!(!pending.request(UiUpdate {
+            animated: true,
+            release_heap: false,
+        }));
+        assert!(!pending.request(UiUpdate {
+            animated: false,
+            release_heap: true,
+        }));
+        assert_eq!(
+            pending.take(),
+            UiUpdate {
+                animated: true,
+                release_heap: true,
+            }
+        );
+        assert!(pending.request(UiUpdate::default()));
+        assert_eq!(pending.take(), UiUpdate::default());
     }
 
     #[test]
