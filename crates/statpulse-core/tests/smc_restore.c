@@ -558,6 +558,18 @@ int main(void)
     check("inherited inhibit is restored",
           restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
 
+    /* The probe reads CHTE, then the readback fails: CH0B must not confirm. */
+    reset_model();
+    chte_present = 1;
+    ch0b_present = 1;
+    (void)setBatteryChargingEnabled(0, 0);
+    chte_reads_until_fail = 1;
+    check("readback lost after the probe cannot confirm a restore",
+          restoreBatteryCharging(0) != kIOReturnSuccess || chte_bytes[0] == 0);
+    chte_reads_until_fail = -1;
+    check("lost readback is recoverable",
+          restoreBatteryCharging(0) == kIOReturnSuccess && chte_bytes[0] == 0);
+
     /* CHTE failing at any later read of a sequence must not let CH0B, which
      * says "enabled", confirm on its behalf. */
     for (int reads = 0; reads < 4; reads++)
