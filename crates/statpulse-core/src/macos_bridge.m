@@ -488,6 +488,8 @@ int sp_list_audio_devices_native(AudioDeviceNativeC *out, int max_count) {
         free(devs);
         return 0;
     }
+    // The list can shrink between the size query and the read.
+    count = (int)(sz / sizeof(AudioDeviceID));
     AudioDeviceID def_out = default_audio_device(kAudioHardwarePropertyDefaultOutputDevice);
     AudioDeviceID def_in = default_audio_device(kAudioHardwarePropertyDefaultInputDevice);
 
@@ -974,6 +976,7 @@ int sp_list_audio_processes_native(AudioProcessNativeC *out, int max_count) {
                 free(objs);
                 return 0;
             }
+            total = (int)(sz / sizeof(AudioObjectID));
 
             pid_t self_pid = getpid();
             int written = 0;
@@ -1316,18 +1319,20 @@ typedef void (*MRGetIsPlayingFn)(dispatch_queue_t queue, void (^handler)(Boolean
 int sp_read_now_playing_mediaremote(NowPlayingNativeC *out) {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
+    // macOS 15.4+ answers unentitled apps with nil, and every such call leaks
+    // about 500 bytes inside MediaRemote.
+    if (@available(macOS 15.4, *)) return 0;
     static void *mr_handle = NULL;
     static MRGetNowPlayingInfoFn fn_info = NULL;
     static MRGetIsPlayingFn fn_playing = NULL;
-    static int mr_init = 0;
-    if (!mr_init) {
-        mr_init = 1;
+    static dispatch_once_t mr_once;
+    dispatch_once(&mr_once, ^{
         mr_handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
         if (mr_handle) {
             fn_info = (MRGetNowPlayingInfoFn)dlsym(mr_handle, "MRMediaRemoteGetNowPlayingInfo");
             fn_playing = (MRGetIsPlayingFn)dlsym(mr_handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
         }
-    }
+    });
     if (!fn_info || !fn_playing) return 0;
 
     @autoreleasepool {
@@ -1441,7 +1446,7 @@ int sp_is_any_mic_active_native(void) {
     return 0;
 }
 
-int sp_is_any_camera_active_native(void) {
+static int is_any_camera_active(void) {
     int cmio_ok = 0;
     int iokit_ok = 0;
 
@@ -1516,6 +1521,13 @@ int sp_is_any_camera_active_native(void) {
     }
 
     return (cmio_ok || iokit_ok) ? 0 : -1;
+}
+
+int sp_is_any_camera_active_native(void) {
+    // CoreMediaIO autoreleases its device objects; Rust threads have no pool.
+    @autoreleasepool {
+        return is_any_camera_active();
+    }
 }
 
 #ifndef SSTOP
@@ -1737,11 +1749,10 @@ int sp_list_bluetooth_devices_native(NativeBluetoothDeviceC *out, int max_count)
         }
     }
     static void *bt_handle = NULL;
-    static int bt_init = 0;
-    if (!bt_init) {
-        bt_init = 1;
+    static dispatch_once_t bt_once;
+    dispatch_once(&bt_once, ^{
         bt_handle = dlopen("/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", RTLD_LAZY);
-    }
+    });
     if (!bt_handle) return -1;
 
     @autoreleasepool {
