@@ -521,6 +521,7 @@ pub fn headless_fixture() -> LiveData {
         cpu_percent: 0.2,
         memory_mb: 146.0,
         port: Some(5173),
+        start_sec: 0,
     }];
     extras.containers = vec![ContainerItem {
         id: "c1a2b3".into(),
@@ -831,6 +832,7 @@ pub fn headless_fixture() -> LiveData {
                     memory_mb: 1420.0,
                     process_count: 2,
                     primary_pid: 4102,
+                    start_sec: 0,
                     is_paused: false,
                     energy_mw: Some(4200.0),
                     disk_io_bps: 0.0,
@@ -842,6 +844,7 @@ pub fn headless_fixture() -> LiveData {
                     memory_mb: 980.0,
                     process_count: 12,
                     primary_pid: 3180,
+                    start_sec: 0,
                     is_paused: true,
                     energy_mw: Some(1150.0),
                     disk_io_bps: 98_765_432.0,
@@ -853,6 +856,7 @@ pub fn headless_fixture() -> LiveData {
                     memory_mb: 412.0,
                     process_count: 1,
                     primary_pid: 184,
+                    start_sec: 0,
                     is_paused: false,
                     energy_mw: None,
                     disk_io_bps: 0.0,
@@ -864,6 +868,7 @@ pub fn headless_fixture() -> LiveData {
                     memory_mb: 224.0,
                     process_count: 1,
                     primary_pid: 2210,
+                    start_sec: 0,
                     is_paused: false,
                     energy_mw: None,
                     disk_io_bps: 0.0,
@@ -902,6 +907,7 @@ pub fn headless_fixture() -> LiveData {
             project_path: Some("/Users/beowulf/work/statpulse".into()),
             launcher: Some("npm run dev".into()),
             container_name: None,
+            start_sec: 0,
         },
         ListeningPort {
             port: 5432,
@@ -913,6 +919,7 @@ pub fn headless_fixture() -> LiveData {
             project_path: None,
             launcher: None,
             container_name: Some("postgres-dev".into()),
+            start_sec: 0,
         },
         ListeningPort {
             port: 9108,
@@ -924,6 +931,7 @@ pub fn headless_fixture() -> LiveData {
             project_path: None,
             launcher: None,
             container_name: None,
+            start_sec: 0,
         },
     ];
 
@@ -2703,8 +2711,9 @@ impl StatPulseRuntime {
         self.refresh_now();
     }
 
-    pub fn set_process_paused(&self, pid: u32, paused: bool) {
-        let msg = match system_extras::set_process_paused(pid, paused) {
+    pub fn set_process_paused(&self, target: system_extras::ProcessTarget, paused: bool) {
+        let pid = target.pid();
+        let msg = match target.set_paused(paused) {
             Ok(()) => format!("{} PID {pid}", if paused { "Paused" } else { "Resumed" }),
             Err(e) => format!("Signal failed: {e}"),
         };

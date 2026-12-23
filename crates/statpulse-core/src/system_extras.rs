@@ -23,6 +23,7 @@ pub use audio::{
     set_audio_device, set_audio_volume, sync_auto_ducking, toggle_mic_mute, AppAudioItem,
     AudioDeviceItem, AudioSnapshot, NowPlayingItem,
 };
+pub(crate) use developer_tools::process_start_sec;
 pub use developer_tools::{
     ai_agent_active, benchmark_local_llm, cached_containers_snapshot, cleanup_orphaned_dev_servers,
     collect_containers, control_container, detect_ai_agents_fast, fetch_container_logs,

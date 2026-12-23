@@ -69,6 +69,7 @@ fn read_native_top_processes(include_rusage: bool) -> Availability<Vec<ProcessRe
 
     let grouped = collect_grouped_apps(samples.iter().map(|s| ProcessSample {
         pid: s.pid,
+        start_sec: s.start_sec,
         is_paused: s.is_stopped,
         pcpu: s.pcpu,
         rss_kb: s.rss_kb,
@@ -146,6 +147,7 @@ fn normalize_shared_ps(raw: &str) -> String {
 
 struct ProcessSample<'a> {
     pid: u32,
+    start_sec: u64,
     is_paused: bool,
     pcpu: f64,
     rss_kb: u64,
@@ -182,6 +184,7 @@ fn parse_ps_line(line: &str) -> Option<ProcessSample<'_>> {
     }
     Some(ProcessSample {
         pid,
+        start_sec: 0,
         is_paused,
         pcpu,
         rss_kb,
@@ -197,6 +200,7 @@ struct AppAccumulator {
     paused_count: u32,
     best_cpu_for_pid: f64,
     primary_pid: u32,
+    primary_start_sec: u64,
     pids: Vec<(u32, f64, u64)>,
 }
 
@@ -225,6 +229,7 @@ fn collect_grouped_apps<'a>(
             if sample.pcpu >= entry.best_cpu_for_pid {
                 entry.best_cpu_for_pid = sample.pcpu;
                 entry.primary_pid = sample.pid;
+                entry.primary_start_sec = sample.start_sec;
             }
         }
     }
@@ -261,6 +266,7 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
                 memory_mb,
                 process_count: acc.process_count,
                 primary_pid: acc.primary_pid,
+                start_sec: acc.primary_start_sec,
                 is_paused,
                 energy_mw: None,
                 disk_io_bps: 0.0,
@@ -301,6 +307,7 @@ fn select_top_multi(
                 memory_mb,
                 process_count: acc.process_count,
                 primary_pid: acc.primary_pid,
+                start_sec: acc.primary_start_sec,
                 is_paused,
                 energy_mw: None,
                 disk_io_bps: 0.0,
@@ -494,6 +501,7 @@ mod tests {
                 memory_mb: 768.0,
                 process_count: 2,
                 primary_pid: 1002,
+                start_sec: 0,
                 is_paused: false,
                 energy_mw: None,
                 disk_io_bps: 0.0,
@@ -508,6 +516,7 @@ mod tests {
                 memory_mb: 1024.0,
                 process_count: 1,
                 primary_pid: 2001,
+                start_sec: 0,
                 is_paused: false,
                 energy_mw: None,
                 disk_io_bps: 0.0,

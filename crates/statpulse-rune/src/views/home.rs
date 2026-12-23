@@ -591,6 +591,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
         if let Some(p) = hot_culprit {
             let pid = p.primary_pid;
+            let start_sec = p.start_sec;
             let name = p.name.clone();
             attn = attn.child(
                 row()
@@ -614,7 +615,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         false,
                         Some(palette.bad),
                         palette,
-                        move |s| s.terminate_process(pid, &name),
+                        move |s| s.terminate_process(pid, start_sec, &name),
                     )),
             );
         }

@@ -292,6 +292,8 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             }
 
             let pid = p.pid;
+
+            let start_sec = p.start_sec;
             let pname = p.process_name.clone();
             let path_opt = p.project_path.clone();
 
@@ -323,7 +325,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 false,
                 Some(palette.bad),
                 palette,
-                move |s| s.terminate_process(pid, &pname),
+                move |s| s.terminate_process(pid, start_sec, &pname),
             ));
 
             list_card = list_card.child(
@@ -383,6 +385,7 @@ mod tests {
             project_path: project.map(str::to_string),
             launcher: project.map(|_| "vite".into()),
             container_name: container.map(str::to_string),
+            start_sec: 0,
         }
     }
 

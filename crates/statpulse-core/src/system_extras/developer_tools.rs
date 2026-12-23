@@ -66,6 +66,9 @@ pub struct OrphanedProcessItem {
     pub cpu_percent: f64,
     pub memory_mb: f64,
     pub port: Option<u16>,
+    /// Identifies the process behind a listed PID; 0 when it is unknown.
+    #[serde(skip)]
+    pub start_sec: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -485,6 +488,7 @@ pub(super) fn detect_orphaned_dev_servers_from_rows(
                 cpu_percent: round1(row.pcpu),
                 memory_mb: round1(row.rss_kb as f64 / 1024.0),
                 port: port_by_pid.get(&row.pid).copied(),
+                start_sec: process_start_sec(row.pid),
             });
         }
     }
@@ -548,6 +552,15 @@ impl ProcessTarget {
         Self::read(pid).ok_or_else(|| format!("Could not verify the identity of process {pid}."))
     }
 
+    /// Captures the process a row was listed for, refusing a PID that has been reused since.
+    pub fn listed(pid: u32, start_sec: u64) -> Result<Self, String> {
+        let target = Self::capture(pid)?;
+        if target.start.0 != start_sec {
+            return Err(format!("Process {pid} changed or exited."));
+        }
+        Ok(target)
+    }
+
     pub fn pid(self) -> u32 {
         self.pid
     }
@@ -597,6 +610,16 @@ impl ProcessTarget {
         self.verify_with(verify_user_owned_target_pid)?;
         send_termination_signal(self.pid)
     }
+
+    pub fn set_paused(self, paused: bool) -> Result<(), String> {
+        self.verify_with(verify_user_owned_target_pid)?;
+        send_pause_signal(self.pid, paused)
+    }
+}
+
+/// Start time of a PID, or 0 when it cannot be read.
+pub(crate) fn process_start_sec(pid: u32) -> u64 {
+    ProcessTarget::read(pid).map_or(0, |target| target.start.0)
 }
 
 fn verify_signal_target(pid: u32) -> Result<(), String> {
@@ -639,6 +662,10 @@ fn send_termination_signal(pid: u32) -> Result<(), String> {
 
 pub fn set_process_paused(pid: u32, paused: bool) -> Result<(), String> {
     verify_signal_target(pid)?;
+    send_pause_signal(pid, paused)
+}
+
+fn send_pause_signal(pid: u32, paused: bool) -> Result<(), String> {
     let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
     let sig_name = if paused { "SIGSTOP" } else { "SIGCONT" };
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
@@ -2821,6 +2848,24 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_listed_row_only_targets_the_process_it_was_listed_for() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let start = process_start_sec(pid);
+        let same = ProcessTarget::listed(pid, start);
+        let reused = ProcessTarget::listed(pid, start.wrapping_sub(1));
+        let unknown = ProcessTarget::listed(pid, 0);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_ne!(start, 0);
+        assert_eq!(same.unwrap().pid(), pid);
+        assert!(reused.unwrap_err().contains("changed or exited"));
+        assert!(unknown.is_err());
+        assert_eq!(process_start_sec(pid), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn process_target_knows_whether_it_predates_a_listing() {
         let before = std::time::SystemTime::now();
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -2886,6 +2931,7 @@ mod tests {
             project_path: None,
             launcher: None,
             container_name: None,
+            start_sec: 0,
         };
         let runtime = "llama.cpp / MLX";
         assert!(find_llm_server(&[port("llama-server")], 8080, runtime).is_some());
@@ -2909,6 +2955,7 @@ mod tests {
             project_path: None,
             launcher: None,
             container_name: None,
+            start_sec: 0,
         }];
         let agents = detect_ai_agents(ps, &ports);
         assert_eq!(agents.len(), 1);
@@ -2935,6 +2982,7 @@ mod tests {
                 project_path: None,
                 launcher: None,
                 container_name: None,
+                start_sec: 0,
             }],
         );
         assert_eq!(orphans.len(), 1);

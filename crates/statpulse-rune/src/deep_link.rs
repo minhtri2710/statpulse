@@ -61,7 +61,9 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
             // The live port list is emptied while the UI is hidden.
             let ports = list_listening_ports_fast().unwrap_or_default();
             match only_listener(ports, port) {
-                Ok(target) => state.terminate_process(target.pid, target.process_name),
+                Ok(target) => {
+                    state.terminate_process(target.pid, target.start_sec, target.process_name)
+                }
                 Err(message) => {
                     if let Some(rt) = &state.runtime {
                         rt.show_status(message);
@@ -124,6 +126,7 @@ mod tests {
             project_path: None,
             launcher: None,
             container_name: None,
+            start_sec: 0,
         };
         let ports = vec![listener(3000, 10), listener(8080, 20), listener(8080, 21)];
         assert_eq!(only_listener(ports.clone(), 3000).unwrap().pid, 10);

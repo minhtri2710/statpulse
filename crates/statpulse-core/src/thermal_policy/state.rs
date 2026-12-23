@@ -2032,6 +2032,7 @@ mod tests {
                 memory_mb: 1200.0,
                 process_count: 2,
                 primary_pid: 999,
+                start_sec: 0,
                 is_paused: false,
                 energy_mw: None,
                 disk_io_bps: 0.0,

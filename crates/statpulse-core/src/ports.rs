@@ -71,6 +71,9 @@ pub struct ListeningPort {
     pub launcher: Option<String>,
     #[serde(default)]
     pub container_name: Option<String>,
+    /// Identifies the process behind pid; 0 when it is unknown.
+    #[serde(skip)]
+    pub start_sec: u64,
 }
 
 /// Returns `true` when `process_name` matches a built-in macOS daemon or system
@@ -353,7 +356,10 @@ fn list_raw_listening_ports_cached() -> Result<Vec<ListeningPort>, String> {
             return Ok(cached.clone());
         }
     }
-    let list = collect_raw_listening_ports()?;
+    let mut list = collect_raw_listening_ports()?;
+    for port in list.iter_mut() {
+        port.start_sec = crate::system_extras::process_start_sec(port.pid);
+    }
     *guard = Some((Instant::now(), list.clone()));
     Ok(list)
 }
@@ -781,6 +787,7 @@ fn insert_listening_port(
                     project_path: None,
                     launcher: None,
                     container_name: None,
+                    start_sec: 0,
                 },
             );
         }

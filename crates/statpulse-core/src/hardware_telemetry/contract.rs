@@ -57,6 +57,9 @@ pub struct ProcessReading {
     pub process_count: u32,
     #[serde(default)]
     pub primary_pid: u32,
+    /// Identifies the process behind primary_pid; 0 when it is unknown.
+    #[serde(skip)]
+    pub start_sec: u64,
     #[serde(default)]
     pub is_paused: bool,
     #[serde(default)]
@@ -132,6 +135,7 @@ impl HardwareTelemetrySnapshot {
                     memory_mb: 1420.0,
                     process_count: 6,
                     primary_pid: 4242,
+                    start_sec: 0,
                     is_paused: false,
                     energy_mw: Some(1250.0),
                     disk_io_bps: 0.0,

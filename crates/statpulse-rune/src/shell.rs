@@ -327,9 +327,9 @@ impl AppState {
         self.open_pending_action(PendingAction::CleanOrphans);
     }
 
-    pub fn terminate_process(&mut self, pid: u32, name: impl Into<String>) {
+    pub fn terminate_process(&mut self, pid: u32, start_sec: u64, name: impl Into<String>) {
         let target = if self.runtime.is_some() {
-            match ProcessTarget::capture(pid) {
+            match ProcessTarget::listed(pid, start_sec) {
                 Ok(target) => Some(target),
                 Err(err) => {
                     self.live.status_message = Some(format!("{err} Refresh before trying again."));
@@ -361,8 +361,13 @@ impl AppState {
         }
     }
 
-    pub fn set_process_paused(&mut self, pid: u32, paused: bool) {
-        self.spawn_rt(move |rt| rt.set_process_paused(pid, paused));
+    pub fn set_process_paused(&mut self, pid: u32, start_sec: u64, paused: bool) {
+        match ProcessTarget::listed(pid, start_sec) {
+            Ok(target) => self.spawn_rt(move |rt| rt.set_process_paused(target, paused)),
+            Err(err) => {
+                self.live.status_message = Some(format!("{err} Refresh before trying again."));
+            }
+        }
     }
 
     pub fn inspect_process(&mut self, pid: u32) {

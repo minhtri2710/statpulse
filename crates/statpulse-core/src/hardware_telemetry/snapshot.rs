@@ -95,6 +95,7 @@ mod tests {
                     memory_mb: 950.0,
                     process_count: 4,
                     primary_pid: 4242,
+                    start_sec: 0,
                     is_paused: false,
                     energy_mw: None,
                     disk_io_bps: 0.0,

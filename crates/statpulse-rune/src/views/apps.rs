@@ -126,6 +126,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
         ));
         for item in orphaned.iter().take(4) {
             let pid = item.pid;
+            let start_sec = item.start_sec;
             let name = item.name.clone();
             let port_txt = item.port.map(|p| format!(" :{p}")).unwrap_or_default();
             orphan_card = orphan_card.child(
@@ -151,7 +152,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                         false,
                         Some(palette.bad),
                         palette,
-                        move |s| s.terminate_process(pid, &name),
+                        move |s| s.terminate_process(pid, start_sec, &name),
                     )),
             );
         }
@@ -186,6 +187,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     } else {
         for (idx, p) in processes.into_iter().take(18).enumerate() {
             let pid = p.primary_pid;
+            let start_sec = p.start_sec;
             let pname = p.name.clone();
             let paused = p.is_paused;
             let mem_mb = p.phys_footprint_mb.unwrap_or(p.memory_mb);
@@ -246,7 +248,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     paused,
                     None,
                     palette,
-                    move |s| s.set_process_paused(pid, !paused),
+                    move |s| s.set_process_paused(pid, start_sec, !paused),
                 ))
                 .child(action_chip(
                     format!("apps-insp-{idx}"),
@@ -262,7 +264,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     false,
                     Some(palette.bad),
                     palette,
-                    move |s| s.terminate_process(pid, &pname),
+                    move |s| s.terminate_process(pid, start_sec, &pname),
                 ));
 
             list_card = list_card.child(
@@ -430,6 +432,7 @@ mod tests {
             memory_mb: mem,
             process_count: 1,
             primary_pid: 100,
+            start_sec: 0,
             is_paused: false,
             energy_mw: energy,
             disk_io_bps: 0.0,
