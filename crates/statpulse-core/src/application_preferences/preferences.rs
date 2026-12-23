@@ -50,7 +50,16 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
         &mut self,
         change: ApplicationPreferenceChange,
     ) -> Result<ApplicationPreferences, String> {
-        let mut updated = self.current.clone();
+        // The CLI and MCP server save to the same file, so build on what is
+        // stored. An unreadable store is left for `save` to report.
+        let mut updated = match self.store.load() {
+            Ok(Some(stored)) => ApplicationPreferences {
+                // Confirmed against the OS by this process, maybe not saved yet.
+                launch_at_login: self.current.launch_at_login,
+                ..stored
+            },
+            _ => self.current.clone(),
+        };
         match change {
             ApplicationPreferenceChange::SetTemperatureUnit { value } => {
                 updated.temperature_unit = value;
@@ -322,6 +331,28 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn update_keeps_a_change_saved_by_another_process() {
+        let store = MemoryStore::default();
+        let mut app = module(store.clone());
+        let mut cli = module(store.clone());
+        let mut charge_limit = cli.current().charge_limit;
+        charge_limit.enabled = true;
+        cli.update(ApplicationPreferenceChange::SetChargeLimit {
+            value: charge_limit,
+        })
+        .unwrap();
+
+        let updated = app
+            .update(ApplicationPreferenceChange::SetTemperatureUnit {
+                value: TemperatureUnit::Fahrenheit,
+            })
+            .unwrap();
+
+        assert!(updated.charge_limit.enabled);
+        assert!(store.value.borrow().as_ref().unwrap().charge_limit.enabled);
     }
 
     #[test]
