@@ -64,14 +64,19 @@ static WORKSPACE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_workspace_roots(roots: Vec<String>) {
     let lock = WORKSPACE_ROOTS.get_or_init(|| Mutex::new(default_workspace_roots()));
+    let roots = if roots.is_empty() {
+        default_workspace_roots()
+    } else {
+        roots
+    };
+    // Every preference save lands here; only new roots make the scan stale.
     if let Ok(mut guard) = lock.lock() {
-        *guard = if roots.is_empty() {
-            default_workspace_roots()
-        } else {
-            roots
-        };
+        if *guard == roots {
+            return;
+        }
+        *guard = roots;
     }
-    CACHE_SCAN_CACHE.store(Vec::new());
+    CACHE_SCAN_CACHE.clear();
     super::EXTRAS_CACHE.invalidate();
 }
 
@@ -476,6 +481,31 @@ pub fn run_nvme_benchmark() -> Result<DiskBenchmarkResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_workspace_roots_never_marks_an_empty_scan_as_fresh() {
+        let item = RebuildableCacheItem {
+            id: "a@1:2".into(),
+            label: "a".into(),
+            path: "/a".into(),
+            size_mb: 1.0,
+            age_days: 0,
+        };
+        let is_fresh = || {
+            let guard = CACHE_SCAN_CACHE.cell.get().unwrap().lock().unwrap();
+            guard.updated_at.is_some()
+        };
+        let original = current_workspace_roots();
+        CACHE_SCAN_CACHE.store(vec![item.clone()]);
+        set_workspace_roots(original.clone());
+        assert_eq!(CACHE_SCAN_CACHE.peek(), vec![item]);
+        assert!(is_fresh());
+
+        set_workspace_roots(vec!["Elsewhere".into()]);
+        assert!(CACHE_SCAN_CACHE.peek().is_empty());
+        assert!(!is_fresh());
+        set_workspace_roots(original);
+    }
 
     #[test]
     fn parses_df_root() {
