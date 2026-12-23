@@ -55,7 +55,7 @@ use statpulse_core::thermal_policy::state::{
 };
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
@@ -1311,6 +1311,9 @@ impl RuntimeHistory {
     }
 }
 
+/// Lock order: publication, then preferences or policy, then the profile file lock, then live,
+/// then awake. A profile import holds the file lock while it takes policy, so every other use of
+/// the profile files must take publication first.
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
@@ -1398,13 +1401,22 @@ fn extras_sections_for(tab: AppTab, prefs: &ApplicationPreferences) -> ExtrasSec
 
 impl StatPulseRuntime {
     pub fn initialize(awaiting_history_handoff: bool) -> Result<Arc<Self>, String> {
+        Self::with_profile(
+            profile_files::default_macos_app_data_dir()?,
+            awaiting_history_handoff,
+        )
+    }
+
+    fn with_profile(
+        app_data_dir: std::path::PathBuf,
+        awaiting_history_handoff: bool,
+    ) -> Result<Arc<Self>, String> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
             .build()
             .map_err(|e| format!("failed to build Tokio runtime: {e}"))?;
 
-        let app_data_dir = profile_files::default_macos_app_data_dir()?;
         let profile_files = ProfileFiles::new(app_data_dir.clone());
         let mut login_item = MacLoginItem::running()?;
         profile_files
@@ -1914,10 +1926,7 @@ impl StatPulseRuntime {
 
     fn sample_tick(&self, tick: u64, push_ui: bool) {
         if tick.is_multiple_of(4) {
-            if let Ok(_pub_guard) = self.publication.try_lock() {
-                self.adopt_external_preferences();
-            }
-            self.adopt_external_policy(&mut self.policy.lock().unwrap());
+            self.adopt_external_settings();
         }
         let sample = self.samples.telemetry.start();
         let win_visible = self.window_visible.load(Ordering::Relaxed)
@@ -2209,7 +2218,7 @@ impl StatPulseRuntime {
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
         // Saving writes every preference, so take in changes made elsewhere first.
-        let adopted_window = self.adopt_external_preferences();
+        let adopted_window = self.adopt_external_preferences(&_pub_guard);
         let (previous, next) = {
             let mut preferences = self.preferences.lock().unwrap();
             (preferences.current(), preferences.update(change)?)
@@ -2222,8 +2231,16 @@ impl StatPulseRuntime {
         Ok(())
     }
 
-    /// Call with the publication lock held. Returns whether it opened the window.
-    fn adopt_external_preferences(&self) -> bool {
+    /// Skips a round while a change or import is in progress; the next one catches up.
+    fn adopt_external_settings(&self) {
+        if let Ok(publication) = self.publication.try_lock() {
+            self.adopt_external_preferences(&publication);
+            self.adopt_external_policy(&publication, &mut self.policy.lock().unwrap());
+        }
+    }
+
+    /// Returns whether it opened the window.
+    fn adopt_external_preferences(&self, _publication: &MutexGuard<()>) -> bool {
         let adopted = {
             let mut module = self.preferences.lock().unwrap();
             let current = module.current();
@@ -2250,7 +2267,7 @@ impl StatPulseRuntime {
         adopted.is_some_and(|(previous, next)| self.publish_preferences(previous, next))
     }
 
-    fn adopt_external_policy(&self, policy: &mut PolicyModule) {
+    fn adopt_external_policy(&self, _publication: &MutexGuard<()>, policy: &mut PolicyModule) {
         let current = policy.current();
         let next = externally_changed(
             &self.app_data_dir.join(profile_files::POLICY_FILE),
@@ -2278,8 +2295,9 @@ impl StatPulseRuntime {
     }
 
     fn update_policy(&self, change: ThermalPolicyChange) -> Result<(), String> {
+        let publication = self.publication.lock().unwrap();
         let mut policy = self.policy.lock().unwrap();
-        self.adopt_external_policy(&mut policy);
+        self.adopt_external_policy(&publication, &mut policy);
         let result = policy.update(change);
         // Still under the policy lock, so settings reach the UI in the order they were saved.
         self.live.lock().unwrap().policy_settings = policy.current();
@@ -3953,6 +3971,120 @@ mod tests {
         PreferencesStore::save(&mut files, &current).unwrap();
         assert_eq!(check(&current), (None, 1));
         assert_eq!(check(&current), (None, 0));
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_profile_import_can_always_take_the_policy_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let files = ProfileFiles::new(dir.path().to_path_buf());
+        let publication = runtime.publication.lock().unwrap();
+        let writers = files
+            .with_writable(|| {
+                // Like an import: the file is written, and the file lock is still held.
+                let saved = serde_json::json!({ (profile_files::POLICY_KEY): {
+                    "mode": ThermalPolicyMode::Performance, "rules": []
+                }});
+                std::fs::write(
+                    dir.path().join(profile_files::POLICY_FILE),
+                    saved.to_string(),
+                )
+                .unwrap();
+                let tick = runtime.clone();
+                let update = runtime.clone();
+                let writers = [
+                    std::thread::spawn(move || tick.adopt_external_settings()),
+                    std::thread::spawn(move || {
+                        update
+                            .update_policy(ThermalPolicyChange::SelectMode(
+                                ThermalPolicyMode::Quiet,
+                            ))
+                            .unwrap()
+                    }),
+                ];
+                std::thread::sleep(Duration::from_millis(200));
+                let free = runtime.policy.try_lock().is_ok();
+                Ok((free, writers))
+            })
+            .unwrap();
+        drop(publication);
+        let (free, writers) = writers;
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(free, "a writer waits for the file lock with policy held");
+        assert_eq!(
+            runtime.live.lock().unwrap().policy_settings.mode,
+            ThermalPolicyMode::Quiet
+        );
+    }
+
+    #[test]
+    fn a_saved_policy_is_published_before_the_next_change_can_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let live = runtime.live.lock().unwrap();
+        let update = runtime.clone();
+        let writer = std::thread::spawn(move || {
+            update
+                .select_thermal_mode(ThermalPolicyMode::Quiet)
+                .unwrap()
+        });
+        let path = dir.path().join(profile_files::POLICY_FILE);
+        wait_until("the change is saved", || path.exists());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(runtime.policy.try_lock().is_err());
+        drop(live);
+        writer.join().unwrap();
+        assert_eq!(
+            runtime.live.lock().unwrap().policy_settings.mode,
+            ThermalPolicyMode::Quiet
+        );
+    }
+
+    #[test]
+    fn a_tray_look_is_shown_before_the_next_one_is_computed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        {
+            let mut live = runtime.live.lock().unwrap();
+            live.telemetry = headless_fixture().telemetry;
+            live.preferences.layout_density = LayoutDensity::DynamicIsland;
+        }
+        let tray = runtime.tray_slot.lock().unwrap();
+        let push = runtime.clone();
+        let pusher = std::thread::spawn(move || push.push_live_to_ui());
+        wait_until("the look is computed", || {
+            runtime.last_island_tray_key.lock().unwrap().is_some()
+        });
+        assert!(runtime.tray_update.try_lock().is_err());
+        drop(tray);
+        pusher.join().unwrap();
+        assert!(runtime.tray_update.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_payload_read_before_a_later_selection_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        runtime.select_history_window("1h");
+        let slow = runtime.history.ordered_payload("1h");
+        runtime.select_history_window("7d");
+        runtime.refresh_history();
+        let mut live = runtime.live.lock().unwrap();
+        live.history_samples = headless_fixture().history_samples;
+        let shown = live.history_samples.len();
+        runtime.history.publish(&mut live, slow);
+        assert_eq!(live.history_window, "7d");
+        assert_eq!(live.history_samples.len(), shown);
     }
 
     #[test]
