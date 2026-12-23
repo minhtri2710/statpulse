@@ -2,6 +2,7 @@ use crate::application_preferences::contract::ChargeLimitPreferences;
 use crate::fan_actuation::client;
 use crate::hardware_telemetry::contract::BatteryReading;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChargeControlState {
@@ -14,12 +15,18 @@ pub struct ChargeControlState {
     pub power_mode: String,
 }
 
+// How long a Top Up waits for macOS to report charging. BatteryReading cannot
+// tell a reporting delay from an unplugged Mac, and a Top Up overrides Battery
+// Heat Protection, so the wait must end.
+const TOP_UP_START_GRACE: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Default)]
 pub struct ChargePolicyRuntime {
     pub holding: bool,
     pub heat_inhibited: bool,
     pub top_up_active: bool,
     pub top_up_charging_seen: bool,
+    pub top_up_started: Option<Instant>,
     pub last_applied_enabled: Option<bool>,
     pub last_reason: Option<String>,
 }
@@ -30,6 +37,15 @@ pub fn evaluate_charge_policy(
     prefs: &ChargeLimitPreferences,
     runtime: &mut ChargePolicyRuntime,
     battery: &BatteryReading,
+) -> (bool, Option<String>) {
+    evaluate_at(prefs, runtime, battery, Instant::now())
+}
+
+fn evaluate_at(
+    prefs: &ChargeLimitPreferences,
+    runtime: &mut ChargePolicyRuntime,
+    battery: &BatteryReading,
+    now: Instant,
 ) -> (bool, Option<String>) {
     let pct = battery.charge_percent;
     let temp = battery.temperature_celsius;
@@ -45,13 +61,18 @@ pub fn evaluate_charge_policy(
     // 2. One-shot Top Up to 100%: clears automatically once charged or unplugged.
     if runtime.top_up_active {
         // macOS reports charging only some time after the hold is released, so
-        // "not charging" means unplugged only once charging has been seen.
+        // "not charging" means unplugged once charging has been seen or the
+        // wait for it is over.
+        let started = *runtime.top_up_started.get_or_insert(now);
         runtime.top_up_charging_seen |= battery.is_charging == Some(true);
         if pct.is_some_and(|p| p >= 99)
-            || (battery.is_charging == Some(false) && runtime.top_up_charging_seen)
+            || (battery.is_charging == Some(false)
+                && (runtime.top_up_charging_seen
+                    || now.saturating_duration_since(started) >= TOP_UP_START_GRACE))
         {
             runtime.top_up_active = false;
             runtime.top_up_charging_seen = false;
+            runtime.top_up_started = None;
         } else {
             let reason = Some("Top Up to 100%".to_string());
             runtime.holding = false;
@@ -155,7 +176,6 @@ mod tests {
     use crate::power_management::PowerState;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     fn bat(pct: i32, temp: f64, charging: bool) -> BatteryReading {
         BatteryReading {
@@ -225,6 +245,39 @@ mod tests {
         tick(&mut rt, false);
         assert!(!rt.top_up_active);
         assert_eq!(writes, vec![false, true, false]);
+    }
+
+    #[test]
+    fn top_up_unplugged_before_charging_began_expires() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            heat_protection_enabled: true,
+            heat_protection_celsius: 38,
+            ..Default::default()
+        };
+        let mut rt = ChargePolicyRuntime {
+            top_up_active: true,
+            last_applied_enabled: Some(false),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut at = |secs, pct, charging| {
+            let now = start + Duration::from_secs(secs);
+            let enabled = evaluate_at(&prefs, &mut rt, &bat(pct, 41.0, charging), now).0;
+            (enabled, rt.top_up_active)
+        };
+        assert_eq!(at(0, 80, false), (true, true));
+        assert_eq!(at(29, 80, false), (true, true));
+        assert_eq!(at(30, 79, false), (false, false));
+        // Reconnecting later is an ordinary, heat-protected charge.
+        assert_eq!(at(600, 60, true), (false, false));
+
+        // A new Top Up gets its own full wait.
+        rt.top_up_active = true;
+        let later = start + Duration::from_secs(900);
+        assert!(evaluate_at(&prefs, &mut rt, &bat(60, 41.0, false), later).0);
+        assert!(rt.top_up_active);
     }
 
     #[test]
