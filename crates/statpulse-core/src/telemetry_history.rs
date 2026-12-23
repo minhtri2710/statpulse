@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIVE_WINDOW_MS: u64 = 120_000;
@@ -153,7 +153,7 @@ impl From<PersistedSample> for HistorySample {
 struct ActiveRecording {
     label: String,
     started_at_ms: u64,
-    samples: Vec<HistorySample>,
+    samples: VecDeque<HistorySample>,
 }
 
 #[derive(Debug, Default)]
@@ -166,13 +166,58 @@ struct HistoryInner {
     last_session_samples: Vec<HistorySample>,
     recent_sessions: Vec<RecordedSessionSummary>,
     samples_since_persist: u64,
+    snapshot_seq: u64,
+}
+
+#[derive(Debug)]
+struct HistoryFile {
+    path: PathBuf,
+    // Set when a file exists at `path` that could not be loaded.
+    preserve_existing: bool,
+    written_seq: u64,
+}
+
+impl HistoryFile {
+    // Snapshots can reach the disk out of order; an older one is dropped.
+    fn write(&mut self, seq: u64, data: &PersistedTelemetryHistory) -> Result<(), String> {
+        if seq <= self.written_seq {
+            return Ok(());
+        }
+        if self.preserve_existing {
+            let backup = self
+                .path
+                .with_extension(format!("json.unreadable-{}", now_ms()));
+            match std::fs::rename(&self.path, backup) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "unreadable history could not be set aside: {error}"
+                    ));
+                }
+                _ => self.preserve_existing = false,
+            }
+        }
+        write_persisted_atomic(&self.path, data)?;
+        self.written_seq = seq;
+        Ok(())
+    }
 }
 
 pub struct TelemetryHistoryStore {
-    persist_path: Option<PathBuf>,
-    // Set when a file exists at `persist_path` that could not be loaded.
-    preserve_existing: AtomicBool,
+    file: Option<Arc<Mutex<HistoryFile>>>,
+    periodic_write: Mutex<Option<JoinHandle<()>>>,
     inner: Mutex<HistoryInner>,
+}
+
+impl Drop for TelemetryHistoryStore {
+    fn drop(&mut self) {
+        let pending = self
+            .periodic_write
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(write) = pending.take() {
+            let _ = write.join();
+        }
+    }
 }
 
 impl Default for TelemetryHistoryStore {
@@ -220,9 +265,16 @@ impl TelemetryHistoryStore {
                 }
             }
         }
+        let file = persist_path.map(|path| {
+            Arc::new(Mutex::new(HistoryFile {
+                path,
+                preserve_existing,
+                written_seq: 0,
+            }))
+        });
         Self {
-            persist_path,
-            preserve_existing: AtomicBool::new(preserve_existing),
+            file,
+            periodic_write: Mutex::new(None),
             inner: Mutex::new(inner),
         }
     }
@@ -252,41 +304,45 @@ impl TelemetryHistoryStore {
 
             if let Some(ref mut rec) = guard.active_recording {
                 if rec.samples.len() >= MAX_ACTIVE_RECORDING_SAMPLES {
-                    rec.samples.remove(0);
+                    rec.samples.pop_front();
                 }
-                rec.samples.push(sample);
+                rec.samples.push_back(sample);
             }
 
             guard.samples_since_persist += 1;
             if guard.samples_since_persist >= PERSIST_EVERY_SAMPLES {
                 guard.samples_since_persist = 0;
-                Some(snapshot_persisted(&guard))
+                Some(take_snapshot(&mut guard))
             } else {
                 None
             }
         };
 
-        if let Some(data) = maybe_snapshot {
-            let _ = self.persist(&data);
+        // Serialization and fsync stay off the telemetry tick.
+        if let (Some(file), Some((seq, data))) = (&self.file, maybe_snapshot) {
+            let file = Arc::clone(file);
+            let write = std::thread::Builder::new()
+                .name("history-write".into())
+                .spawn(move || {
+                    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = file.write(seq, &data);
+                });
+            if let Ok(write) = write {
+                *self
+                    .periodic_write
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(write);
+            }
         }
     }
 
-    fn persist(&self, data: &PersistedTelemetryHistory) -> Result<(), String> {
-        let Some(path) = &self.persist_path else {
+    fn persist(&self, seq: u64, data: &PersistedTelemetryHistory) -> Result<(), String> {
+        let Some(file) = &self.file else {
             return Ok(());
         };
-        if self.preserve_existing.load(Ordering::SeqCst) {
-            let backup = path.with_extension(format!("json.unreadable-{}", now_ms()));
-            match std::fs::rename(path, backup) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!(
-                        "unreadable history could not be set aside: {error}"
-                    ));
-                }
-                _ => self.preserve_existing.store(false, Ordering::SeqCst),
-            }
-        }
-        write_persisted_atomic(path, data)
+        file.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(seq, data)
     }
 
     pub fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
@@ -308,24 +364,24 @@ impl TelemetryHistoryStore {
                     guard.active_recording = Some(ActiveRecording {
                         label: clean_label,
                         started_at_ms: now,
-                        samples: Vec::new(),
+                        samples: VecDeque::new(),
                     });
                 }
             } else if let Some(rec) = guard.active_recording.take() {
                 if !rec.samples.is_empty() {
                     let summary = summarize_recording(&rec);
-                    guard.last_session_samples = rec.samples;
+                    guard.last_session_samples = rec.samples.into();
                     guard.recent_sessions.insert(0, summary);
                     guard.recent_sessions.truncate(MAX_RECORDED_SESSIONS);
                     guard.samples_since_persist = 0;
-                    persist_data = Some(snapshot_persisted(&guard));
+                    persist_data = Some(take_snapshot(&mut guard));
                 }
             }
             build_payload(&guard, "2m")
         };
 
-        if let Some(data) = persist_data {
-            let _ = self.persist(&data);
+        if let Some((seq, data)) = persist_data {
+            let _ = self.persist(seq, &data);
         }
         payload
     }
@@ -335,7 +391,7 @@ impl TelemetryHistoryStore {
         let samples = match window {
             "session" => {
                 if let Some(ref rec) = guard.active_recording {
-                    rec.samples.clone()
+                    rec.samples.iter().cloned().collect()
                 } else if !guard.last_session_samples.is_empty() {
                     guard.last_session_samples.clone()
                 } else {
@@ -354,7 +410,7 @@ impl TelemetryHistoryStore {
 
     pub fn finish_recording_and_flush(&self) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut data = snapshot_persisted(&guard);
+        let (seq, mut data) = take_snapshot(&mut guard);
         let summary = guard
             .active_recording
             .as_ref()
@@ -364,9 +420,9 @@ impl TelemetryHistoryStore {
             data.recent_sessions.insert(0, summary.clone());
             data.recent_sessions.truncate(MAX_RECORDED_SESSIONS);
         }
-        self.persist(&data)?;
+        self.persist(seq, &data)?;
         if let Some(recording) = guard.active_recording.take().filter(|_| summary.is_some()) {
-            guard.last_session_samples = recording.samples;
+            guard.last_session_samples = recording.samples.into();
         }
         guard.recent_sessions = data.recent_sessions;
         guard.samples_since_persist = 0;
@@ -438,10 +494,10 @@ fn summarize_recording(rec: &ActiveRecording) -> RecordedSessionSummary {
     let count = rec.samples.len().max(1) as f64;
     let started_at_ms = rec
         .samples
-        .first()
+        .front()
         .map(|s| s.ts_ms)
         .unwrap_or(rec.started_at_ms);
-    let ended_at_ms = rec.samples.last().map(|s| s.ts_ms).unwrap_or(started_at_ms);
+    let ended_at_ms = rec.samples.back().map(|s| s.ts_ms).unwrap_or(started_at_ms);
     let duration_secs = ended_at_ms.saturating_sub(started_at_ms) / 1000;
     let avg_temp = round1(rec.samples.iter().map(|s| s.temp).sum::<f64>() / count);
     let peak_temp = round1(rec.samples.iter().map(|s| s.temp).fold(0.0_f64, f64::max));
@@ -514,11 +570,16 @@ fn snapshot_persisted(inner: &HistoryInner) -> PersistedTelemetryHistory {
     }
 }
 
+fn take_snapshot(inner: &mut HistoryInner) -> (u64, PersistedTelemetryHistory) {
+    inner.snapshot_seq += 1;
+    (inner.snapshot_seq, snapshot_persisted(inner))
+}
+
 fn write_persisted_atomic(path: &Path, data: &PersistedTelemetryHistory) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec(data).map_err(|e| e.to_string())?;
     let tmp_path = path.with_extension("json.tmp");
     {
         let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
@@ -794,6 +855,36 @@ mod tests {
             assert_eq!(payload.samples[0].net_up_kbps, Some(4.0));
             assert_eq!(payload.recent_sessions.len(), 1);
         }
+    }
+
+    #[test]
+    fn periodic_persist_does_not_block_the_caller_on_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry-history.json");
+        let store = TelemetryHistoryStore::new(Some(path.clone()));
+        let file = Arc::clone(store.file.as_ref().unwrap());
+        let busy = file.lock().unwrap();
+        let now = now_ms();
+        for i in 0..PERSIST_EVERY_SAMPLES {
+            store.record_sample(mk_sample(now + i, 60.0, 20.0));
+        }
+        assert!(!path.exists());
+        drop(busy);
+        drop(store);
+        assert!(!read_persisted_payload(&path, "1h").samples.is_empty());
+    }
+
+    #[test]
+    fn older_snapshot_never_replaces_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry-history.json");
+        let store = TelemetryHistoryStore::new(Some(path.clone()));
+        let (old_seq, old) = take_snapshot(&mut store.inner.lock().unwrap());
+        store.toggle_recording(true, None);
+        store.record_sample(mk_sample(now_ms(), 60.0, 20.0));
+        store.toggle_recording(false, None);
+        store.persist(old_seq, &old).unwrap();
+        assert_eq!(read_persisted_payload(&path, "1h").recent_sessions.len(), 1);
     }
 
     #[test]
