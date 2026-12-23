@@ -509,12 +509,26 @@ fn hook_command_string() -> String {
     "statpulse hook claude-code".to_string()
 }
 
+// Ours is the command this build writes, or a StatPulse executable in the form
+// every release has written: `<exe> hook claude-code`, quoted if it has spaces.
 fn is_statpulse_command(item: &serde_json::Value) -> bool {
-    item.get("command")
-        .and_then(|c| c.as_str())
-        .is_some_and(|cmd| {
-            cmd.contains("hook claude-code") && cmd.to_ascii_lowercase().contains("statpulse")
-        })
+    let Some(cmd) = item.get("command").and_then(|c| c.as_str()) else {
+        return false;
+    };
+    if cmd == hook_command_string() {
+        return true;
+    }
+    let Some(exe) = cmd.strip_suffix(" hook claude-code") else {
+        return false;
+    };
+    let exe = match exe.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
+        Some(quoted) => quoted,
+        None if exe.contains(char::is_whitespace) => return false,
+        None => exe,
+    };
+    Path::new(exe)
+        .file_name()
+        .is_some_and(|name| name == "statpulse" || name == "statpulse-rune")
 }
 
 fn is_statpulse_hook_entry(entry: &serde_json::Value) -> bool {
@@ -735,7 +749,9 @@ mod tests {
                 "hooks": { "Stop": [{ "hooks": [
                     { "type": "command", "command": "user-notify" },
                     { "type": "command", "command": "/Applications/StatPulse.app/Contents/MacOS/statpulse hook claude-code" },
-                    { "type": "command", "command": "other-tool hook claude-code" }
+                    { "type": "command", "command": "other-tool hook claude-code" },
+                    { "type": "command", "command": "/Users/me/dev/statpulse/bin/user-notify hook claude-code" },
+                    { "type": "command", "command": "\"/Users/me/My Apps/StatPulse.app/Contents/MacOS/statpulse\" hook claude-code" }
                 ] }] }
             })
             .to_string(),
@@ -762,7 +778,14 @@ mod tests {
             .iter()
             .map(|item| item["command"].as_str().unwrap())
             .collect();
-        assert_eq!(commands, ["user-notify", "other-tool hook claude-code"]);
+        assert_eq!(
+            commands,
+            [
+                "user-notify",
+                "other-tool hook claude-code",
+                "/Users/me/dev/statpulse/bin/user-notify hook claude-code"
+            ]
+        );
     }
 
     #[test]
