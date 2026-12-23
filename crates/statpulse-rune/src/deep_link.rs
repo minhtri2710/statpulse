@@ -1,6 +1,7 @@
 use crate::navigation::AppTab;
 use crate::shell::AppState;
 use statpulse_core::application_preferences::contract::QuickSwitchId;
+use statpulse_core::ports::list_listening_ports_fast;
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,11 +58,12 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         Some(Action::Awake(enabled, duration)) => state.set_keep_awake(enabled, duration),
         Some(Action::Mic) => state.toggle_mic_mute(),
         Some(Action::KillPort(port)) => present(state, AppTab::Ports, move |state| {
-            if let Some(target) = state.live.ports.iter().find(|item| item.port == port) {
-                state.terminate_process(target.pid, target.process_name.clone());
-            } else {
-                state.live.status_message =
-                    Some(format!("No listening process found on port {port}."));
+            // The live port list is emptied while the UI is hidden.
+            let ports = list_listening_ports_fast().unwrap_or_default();
+            if let Some(target) = ports.into_iter().find(|item| item.port == port) {
+                state.terminate_process(target.pid, target.process_name);
+            } else if let Some(rt) = &state.runtime {
+                rt.show_status(format!("No listening process found on port {port}."));
             }
         }),
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),

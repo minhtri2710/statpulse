@@ -2969,6 +2969,11 @@ impl StatPulseRuntime {
         }
     }
 
+    pub fn show_status(&self, message: String) {
+        self.live.lock().unwrap().status_message = Some(message);
+        self.push_live_to_ui();
+    }
+
     pub fn discard_update(&self, version: &str) {
         if self.live.lock().unwrap().update_installing {
             return;
