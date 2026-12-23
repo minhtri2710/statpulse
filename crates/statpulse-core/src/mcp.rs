@@ -5,6 +5,8 @@ use crate::system_extras;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
+const MIN_CACHE_AGE_DAYS: u32 = 7;
+
 fn init_cli_runtime_context() {
     system_extras::set_swr_blocking_mode(true);
     if let Ok(dir) = crate::profile_files::default_macos_app_data_dir() {
@@ -724,7 +726,11 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "min_age_days": { "type": "integer", "minimum": 7 }
+                                "min_age_days": {
+                                    "type": "integer",
+                                    "minimum": MIN_CACHE_AGE_DAYS,
+                                    "maximum": u32::MAX
+                                }
                             },
                             "required": ["min_age_days"]
                         }
@@ -951,12 +957,22 @@ fn optional_arg<T>(
     }
 }
 
+// JSON Schema counts 90.0 as an integer.
+fn whole_number(value: &Value) -> Option<u32> {
+    let number = value.as_f64()?;
+    (number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number))
+        .then_some(number as u32)
+}
+
 fn min_cache_age_days(args: &Value) -> Result<u32, String> {
-    let days = optional_arg(args, "min_age_days", |v| {
-        v.as_u64().and_then(|n| u32::try_from(n).ok())
-    })?;
-    let days = days.ok_or("Missing integer `min_age_days` argument")?;
-    Ok(days.max(7))
+    let days = optional_arg(args, "min_age_days", whole_number)?
+        .ok_or("Missing integer `min_age_days` argument")?;
+    if days < MIN_CACHE_AGE_DAYS {
+        return Err(format!(
+            "`min_age_days` must be at least {MIN_CACHE_AGE_DAYS}"
+        ));
+    }
+    Ok(days)
 }
 
 fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
@@ -970,7 +986,7 @@ fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_bool())
         .ok_or_else(|| "Missing `enabled` boolean".to_string())?;
     let limit = optional_arg(args, "limit_percent", |v| {
-        v.as_u64().and_then(|n| u8::try_from(n).ok())
+        whole_number(v).and_then(|n| u8::try_from(n).ok())
     })?;
     let sailing = optional_arg(args, "sailing_mode", Value::as_bool)?;
     let heat = optional_arg(args, "heat_protection", Value::as_bool)?;
@@ -1008,17 +1024,44 @@ mod tests {
         for missing in [json!({}), json!([45]), json!("45"), Value::Null] {
             assert!(min_cache_age_days(&missing).is_err(), "{missing}");
         }
-        assert_eq!(min_cache_age_days(&json!({ "min_age_days": 3 })), Ok(7));
-        assert_eq!(min_cache_age_days(&json!({ "min_age_days": 90 })), Ok(90));
+        for (given, days) in [
+            (json!(7), 7),
+            (json!(90), 90),
+            (json!(90.0), 90),
+            (json!(u32::MAX), u32::MAX),
+        ] {
+            assert_eq!(
+                min_cache_age_days(&json!({ "min_age_days": given })),
+                Ok(days)
+            );
+        }
         for bad in [
             Value::Null,
             json!("90"),
             json!(90.5),
             json!(-1),
+            json!(3),
+            json!(6.0),
+            json!(1e300),
             json!(1_u64 << 32),
         ] {
             assert!(min_cache_age_days(&json!({ "min_age_days": bad })).is_err());
         }
+    }
+
+    #[test]
+    fn cleanup_schema_publishes_the_range_the_parser_accepts() {
+        let tools = handle_mcp_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .expect("tools/list returns tools");
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "clean_stale_caches")
+            .unwrap();
+        let age = &tool["inputSchema"]["properties"]["min_age_days"];
+        assert_eq!(age["minimum"], MIN_CACHE_AGE_DAYS);
+        assert_eq!(age["maximum"], u32::MAX);
     }
 
     #[test]
