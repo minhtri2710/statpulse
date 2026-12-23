@@ -64,20 +64,31 @@ static WORKSPACE_ROOTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_workspace_roots(roots: Vec<String>) {
     let lock = WORKSPACE_ROOTS.get_or_init(|| Mutex::new(default_workspace_roots()));
+    if replace_workspace_roots(lock, &CACHE_SCAN_CACHE, roots) {
+        super::EXTRAS_CACHE.invalidate();
+    }
+}
+
+/// Returns whether the roots changed.
+fn replace_workspace_roots(
+    current: &Mutex<Vec<String>>,
+    scan_cache: &'static SwrCache<Vec<RebuildableCacheItem>>,
+    roots: Vec<String>,
+) -> bool {
     let roots = if roots.is_empty() {
         default_workspace_roots()
     } else {
         roots
     };
     // Every preference save lands here; only new roots make the scan stale.
-    if let Ok(mut guard) = lock.lock() {
+    if let Ok(mut guard) = current.lock() {
         if *guard == roots {
-            return;
+            return false;
         }
         *guard = roots;
     }
-    CACHE_SCAN_CACHE.clear();
-    super::EXTRAS_CACHE.invalidate();
+    scan_cache.clear();
+    true
 }
 
 pub(super) fn current_workspace_roots() -> Vec<String> {
@@ -490,20 +501,20 @@ mod tests {
             size_mb: 1.0,
             age_days: 0,
         };
+        static CACHE: SwrCache<Vec<RebuildableCacheItem>> = SwrCache::new();
         let is_fresh = || {
-            let guard = CACHE_SCAN_CACHE.cell.get().unwrap().lock().unwrap();
+            let guard = CACHE.cell.get().unwrap().lock().unwrap();
             guard.updated_at.is_some()
         };
-        let original = current_workspace_roots();
-        CACHE_SCAN_CACHE.store(vec![item.clone()]);
-        set_workspace_roots(original.clone());
-        assert_eq!(CACHE_SCAN_CACHE.peek(), vec![item]);
+        let current = Mutex::new(default_workspace_roots());
+        CACHE.store(vec![item.clone()]);
+        replace_workspace_roots(&current, &CACHE, default_workspace_roots());
+        assert_eq!(CACHE.peek(), vec![item]);
         assert!(is_fresh());
 
-        set_workspace_roots(vec!["Elsewhere".into()]);
-        assert!(CACHE_SCAN_CACHE.peek().is_empty());
+        replace_workspace_roots(&current, &CACHE, vec!["Elsewhere".into()]);
+        assert!(CACHE.peek().is_empty());
         assert!(!is_fresh());
-        set_workspace_roots(original);
     }
 
     #[test]
