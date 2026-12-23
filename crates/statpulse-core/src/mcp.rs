@@ -944,7 +944,7 @@ fn optional_arg<T>(
     parse: fn(&Value) -> Option<T>,
 ) -> Result<Option<T>, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(value) => parse(value)
             .map(Some)
             .ok_or_else(|| format!("Invalid `{key}` argument: {value}")),
@@ -955,7 +955,8 @@ fn min_cache_age_days(args: &Value) -> Result<u32, String> {
     let days = optional_arg(args, "min_age_days", |v| {
         v.as_u64().and_then(|n| u32::try_from(n).ok())
     })?;
-    Ok(days.unwrap_or(30).max(7))
+    let days = days.ok_or("Missing integer `min_age_days` argument")?;
+    Ok(days.max(7))
 }
 
 fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
@@ -1004,10 +1005,18 @@ mod tests {
 
     #[test]
     fn destructive_cleanup_rejects_an_age_it_cannot_read() {
-        assert_eq!(min_cache_age_days(&json!({})), Ok(30));
+        for missing in [json!({}), json!([45]), json!("45"), Value::Null] {
+            assert!(min_cache_age_days(&missing).is_err(), "{missing}");
+        }
         assert_eq!(min_cache_age_days(&json!({ "min_age_days": 3 })), Ok(7));
         assert_eq!(min_cache_age_days(&json!({ "min_age_days": 90 })), Ok(90));
-        for bad in [json!("90"), json!(90.5), json!(-1), json!(1_u64 << 32)] {
+        for bad in [
+            Value::Null,
+            json!("90"),
+            json!(90.5),
+            json!(-1),
+            json!(1_u64 << 32),
+        ] {
             assert!(min_cache_age_days(&json!({ "min_age_days": bad })).is_err());
         }
     }
