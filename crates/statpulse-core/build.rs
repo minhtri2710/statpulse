@@ -43,6 +43,7 @@ fn main() {
         }
 
         println!("cargo:rerun-if-changed=src/smc/smc.c");
+        println!("cargo:rerun-if-changed=src/smc/smc.h");
         println!("cargo:rerun-if-changed=src/power_events.m");
         println!("cargo:rerun-if-changed=src/macos_bridge.m");
         println!("cargo:rerun-if-changed=src/system_extras/cache_permissions.c");
