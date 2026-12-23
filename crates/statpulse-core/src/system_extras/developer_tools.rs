@@ -576,6 +576,11 @@ impl ProcessTarget {
         None
     }
 
+    fn started_before(self, time: std::time::SystemTime) -> bool {
+        let (secs, micros) = self.start;
+        std::time::UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros) < time
+    }
+
     pub fn terminate(self) -> Result<(), String> {
         let result = verify_user_owned_target_pid(self.pid);
         if Self::read(self.pid) != Some(self) {
@@ -623,13 +628,16 @@ pub fn set_process_paused(pid: u32, paused: bool) -> Result<(), String> {
 }
 
 pub fn cleanup_orphaned_dev_servers() -> Result<u32, String> {
+    let listed_at = std::time::SystemTime::now();
     let ps_raw =
         cmd_stdout("/bin/ps", &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,comm="]).unwrap_or_default();
-    let ports = ports::list_listening_ports().unwrap_or_default();
-    let orphans = detect_orphaned_dev_servers(&ps_raw, &ports);
+    let orphans = detect_orphaned_dev_servers(&ps_raw, &[]);
     let mut terminated = 0_u32;
     for item in orphans {
-        if terminate_user_process(item.pid).is_ok() {
+        // A process that started after the listing only reuses the listed PID.
+        let stopped = ProcessTarget::capture(item.pid)
+            .is_ok_and(|t| t.started_before(listed_at) && t.terminate().is_ok());
+        if stopped {
             terminated += 1;
         }
     }
@@ -894,6 +902,30 @@ fn find_ollama_bin() -> Option<&'static str> {
         .or_else(|| cmd_stdout("/usr/bin/which", &["ollama"]).map(|_| "ollama"))
 }
 
+fn local_llm_runtime(p: &ListeningPort) -> Option<&'static str> {
+    let lower_proc = p.process_name.to_ascii_lowercase();
+    if p.port == 1234 || lower_proc.contains("lmstudio") || lower_proc == "lms" {
+        Some("LM Studio")
+    } else if lower_proc.contains("llama-server") || lower_proc.contains("mlx") {
+        Some("llama.cpp / MLX")
+    } else if p.port == 8000 && lower_proc.contains("python") {
+        Some("vLLM / MLX")
+    } else {
+        None
+    }
+}
+
+/// The process that serves `runtime` on `port` in this port list.
+fn find_llm_server<'a>(
+    ports: &'a [ListeningPort],
+    port: u16,
+    runtime: &str,
+) -> Option<&'a ListeningPort> {
+    ports
+        .iter()
+        .find(|p| p.port == port && local_llm_runtime(p) == Some(runtime))
+}
+
 fn collect_ollama_models_uncached() -> Vec<OllamaModelItem> {
     let mut models = Vec::new();
     let addr = "127.0.0.1:11434".parse().unwrap();
@@ -907,17 +939,7 @@ fn collect_ollama_models_uncached() -> Vec<OllamaModelItem> {
     }
     let open_ports = ports::cached_listening_ports_snapshot();
     for p in open_ports {
-        let lower_proc = p.process_name.to_ascii_lowercase();
-        let runtime = if p.port == 1234 || lower_proc.contains("lmstudio") || lower_proc == "lms" {
-            Some("LM Studio")
-        } else if lower_proc.contains("llama-server") || lower_proc.contains("mlx") {
-            Some("llama.cpp / MLX")
-        } else if p.port == 8000 && lower_proc.contains("python") {
-            Some("vLLM / MLX")
-        } else {
-            None
-        };
-        if let Some(rt) = runtime {
+        if let Some(rt) = local_llm_runtime(&p) {
             models.extend(probe_openai_runtime_models(p.port, rt));
         }
     }
@@ -951,10 +973,10 @@ pub fn stop_local_llm(id: &str, name: &str, runtime: &str) -> Result<Vec<OllamaM
         return unload_ollama_model(name);
     }
     if let Some(port) = id.split('-').find_map(|seg| seg.parse::<u16>().ok()) {
-        if let Some(p) = ports::cached_listening_ports_snapshot()
-            .into_iter()
-            .find(|p| p.port == port)
-        {
+        // The cached list can be old: its PID may belong to another process now.
+        ports::invalidate_ports_cache();
+        let open_ports = ports::list_listening_ports_fast()?;
+        if let Some(p) = find_llm_server(&open_ports, port, runtime) {
             if runtime.contains("LM Studio") {
                 if let Some(lms) = find_cli_binary(&["/opt/homebrew/bin/lms", "/usr/local/bin/lms"])
                 {
@@ -1385,35 +1407,6 @@ pub(super) fn parse_launch_agent_plist(plist_path: &Path) -> (String, String) {
     (label, program)
 }
 
-fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
-    let mut dirs = vec![("/Library/LaunchAgents".to_string(), "System")];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.insert(
-            0,
-            (
-                home.join("Library/LaunchAgents")
-                    .to_string_lossy()
-                    .into_owned(),
-                "User",
-            ),
-        );
-    }
-
-    let mut found: Vec<(String, String, String, &'static str)> = Vec::new();
-    for (dir, scope) in dirs {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("plist") {
-                continue;
-            }
-            let plist_path = p.to_string_lossy().into_owned();
-            let (label, program) = parse_launch_agent_plist(&p);
-            found.push((plist_path, label, program, scope));
-        }
-    }
 type FileStamp = (u64, u64, i64, i64);
 
 /// First signing authority of `program`. `codesign` runs again only when the
@@ -1443,6 +1436,35 @@ fn signing_authority(program: &str) -> Option<String> {
     authority
 }
 
+fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
+    let mut dirs = vec![("/Library/LaunchAgents".to_string(), "System")];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.insert(
+            0,
+            (
+                home.join("Library/LaunchAgents")
+                    .to_string_lossy()
+                    .into_owned(),
+                "User",
+            ),
+        );
+    }
+
+    let mut found: Vec<(String, String, String, &'static str)> = Vec::new();
+    for (dir, scope) in dirs {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("plist") {
+                continue;
+            }
+            let plist_path = p.to_string_lossy().into_owned();
+            let (label, program) = parse_launch_agent_plist(&p);
+            found.push((plist_path, label, program, scope));
+        }
+    }
 
     let loaded_labels: Option<HashSet<String>> =
         cmd_stdout("/bin/launchctl", &["list"]).map(|raw| {
@@ -2734,6 +2756,48 @@ mod tests {
         assert!(observed_exit.unwrap().is_none());
     }
     use crate::ports::ListeningPort;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_target_knows_whether_it_predates_a_listing() {
+        let before = std::time::SystemTime::now();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let after = std::time::SystemTime::now();
+        let target = ProcessTarget::capture(child.id());
+        let _ = child.kill();
+        child.wait().unwrap();
+        let target = target.unwrap();
+        assert!(!target.started_before(before));
+        assert!(target.started_before(after));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signing_authority_is_read_for_a_signed_binary() {
+        let authority = signing_authority("/bin/ls");
+        assert!(authority.is_some());
+        assert_eq!(signing_authority("/bin/ls"), authority);
+        assert_eq!(signing_authority("/nonexistent"), None);
+    }
+
+    #[test]
+    fn stopping_a_model_never_targets_another_process_on_its_port() {
+        let port = |process_name: &str| ListeningPort {
+            port: 8080,
+            pid: 42,
+            process_name: process_name.into(),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            is_system: false,
+            project_path: None,
+            launcher: None,
+            container_name: None,
+        };
+        let runtime = "llama.cpp / MLX";
+        assert!(find_llm_server(&[port("llama-server")], 8080, runtime).is_some());
+        assert!(find_llm_server(&[port("nginx")], 8080, runtime).is_none());
+        assert!(find_llm_server(&[port("llama-server")], 8081, runtime).is_none());
+    }
 
     #[test]
     fn detects_ai_agents_and_orphaned_servers() {
