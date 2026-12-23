@@ -2268,14 +2268,19 @@ impl StatPulseRuntime {
             policy.accept_import(next);
             if to_system_auto {
                 let _ = policy.force_restore_system_auto();
+                // The restore also ended any Dust Blast.
+                self.live.lock().unwrap().dust_blast_secs = 0;
             }
         }
     }
 
-    fn update_policy(&self, change: ThermalPolicyChange) -> Result<ThermalPolicySettings, String> {
+    fn update_policy(&self, change: ThermalPolicyChange) -> Result<(), String> {
         let mut policy = self.policy.lock().unwrap();
         self.adopt_external_policy(&mut policy);
-        policy.update(change)
+        let result = policy.update(change);
+        // Still under the policy lock, so settings reach the UI in the order they were saved.
+        self.live.lock().unwrap().policy_settings = policy.current();
+        result.map(|_| ())
     }
 
     /// Returns whether it opened the window.
@@ -2339,12 +2344,8 @@ impl StatPulseRuntime {
     }
 
     pub fn select_thermal_mode(&self, mode: ThermalPolicyMode) -> Result<(), String> {
-        let updated = self.update_policy(ThermalPolicyChange::SelectMode(mode))?;
-        {
-            let mut live = self.live.lock().unwrap();
-            live.policy_settings = updated;
-            live.dust_blast_secs = 0;
-        }
+        self.update_policy(ThermalPolicyChange::SelectMode(mode))?;
+        self.live.lock().unwrap().dust_blast_secs = 0;
         self.push_live_to_ui();
         Ok(())
     }
@@ -2625,9 +2626,8 @@ impl StatPulseRuntime {
 
     pub fn upsert_thermal_rule(&self, rule: ThermalRule) {
         match self.update_policy(ThermalPolicyChange::UpsertRule(rule)) {
-            Ok(updated) => {
+            Ok(()) => {
                 let mut live = self.live.lock().unwrap();
-                live.policy_settings = updated;
                 live.status_message = Some("Thermal rule saved".into());
             }
             Err(err) => {
@@ -2639,9 +2639,8 @@ impl StatPulseRuntime {
 
     pub fn delete_thermal_rule(&self, rule_id: String) {
         match self.update_policy(ThermalPolicyChange::DeleteRule(rule_id)) {
-            Ok(updated) => {
+            Ok(()) => {
                 let mut live = self.live.lock().unwrap();
-                live.policy_settings = updated;
                 live.status_message = Some("Thermal rule removed".into());
             }
             Err(err) => {
@@ -2864,7 +2863,6 @@ impl StatPulseRuntime {
                 let reloaded_policy = ThermalPolicyState::load(pf, ProductionFanActuation);
                 let next_prefs = reloaded_prefs.current();
                 let next_layout = next_prefs.layout_density;
-                let next_policy = reloaded_policy.current();
                 let previous = self.preferences.lock().unwrap().current();
                 let previous_layout = previous.layout_density;
                 let shortcuts_changed = shortcuts::changed(&previous, &next_prefs);
@@ -2886,9 +2884,11 @@ impl StatPulseRuntime {
                     .samples
                     .assertions
                     .sample(|| update_awake_rules(&self.awake, &next_prefs).assertions);
+                let policy = self.policy.lock().unwrap();
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
-                live.policy_settings = next_policy;
+                live.policy_settings = policy.current();
+                drop(policy);
                 self.samples
                     .publish_awake(&mut live, &self.awake, Some(assertions));
                 drop(live);
