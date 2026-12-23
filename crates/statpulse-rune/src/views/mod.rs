@@ -470,3 +470,67 @@ mod rule_editor_tests {
         assert!(rt.state.rule_editing_id.is_none());
     }
 }
+
+#[cfg(test)]
+mod value_display_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env, Runtime};
+    use statpulse_core::hardware_telemetry::contract::Availability;
+
+    const SIZE: (f32, f32) = (460.0, 4000.0);
+
+    fn runtime(init: fn() -> AppState) -> Runtime<AppState> {
+        let app = App::new(AppSpec::new("StatPulse", SIZE, init, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn unreported_values_are_not_shown_as_zero() {
+        let home = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            let snapshot = state.live.telemetry.as_mut().unwrap();
+            let Availability::Available { value } = &mut snapshot.fans else {
+                panic!("fixture has fans");
+            };
+            for fan in value {
+                fan.max_speed_rpm = None;
+            }
+            state
+        });
+        assert!(!home.a11y_json().contains("/ 0 RPM"));
+
+        let system = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::System;
+            state
+                .live
+                .extras
+                .as_mut()
+                .unwrap()
+                .ssd_health
+                .data_written_tb = None;
+            state
+        });
+        assert!(system.a11y_json().contains("-- TBW"));
+    }
+
+    #[test]
+    fn lowering_a_50_percent_charge_limit_does_not_raise_it() {
+        let mut rt = runtime(|| {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::Settings;
+            state.live.preferences.charge_limit.limit_percent = 50;
+            state
+        });
+        let (x, y) = rt.find("set-cl-dn").expect("lower charge limit button");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        assert_eq!(rt.state.live.preferences.charge_limit.limit_percent, 50);
+    }
+}

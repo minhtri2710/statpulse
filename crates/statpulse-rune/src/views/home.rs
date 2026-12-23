@@ -769,11 +769,10 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                     .color(palette.text_tertiary),
                             )
                             .child(
-                                text(format!(
-                                    "{} / {} RPM",
-                                    fan.speed_rpm,
-                                    fan.max_speed_rpm.unwrap_or(0)
-                                ))
+                                text(match fan.max_speed_rpm {
+                                    Some(max) => format!("{} / {max} RPM", fan.speed_rpm),
+                                    None => format!("{} RPM", fan.speed_rpm),
+                                })
                                 .key(format!("home-fan-{i}-rpm"))
                                 .font(text_style(10.0, 600.0, palette).features("'tnum' 1"))
                                 .color(palette.text),

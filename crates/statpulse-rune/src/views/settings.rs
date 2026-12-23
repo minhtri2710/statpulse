@@ -295,7 +295,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     let mut cl_heat = cl;
     cl_heat.heat_protection_enabled = !cl_heat.heat_protection_enabled;
     let mut cl_dn = cl;
-    cl_dn.limit_percent = cl_dn.limit_percent.saturating_sub(5).max(60);
+    cl_dn.limit_percent = cl_dn.limit_percent.saturating_sub(5).max(50);
     let mut cl_up = cl;
     cl_up.limit_percent = (cl_up.limit_percent + 5).min(100);
     let mut cl_heat_dn = cl;

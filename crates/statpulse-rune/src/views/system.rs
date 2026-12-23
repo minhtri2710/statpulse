@@ -197,12 +197,14 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             "sys-ssd-smart",
             format!("SMART · {}", ssd.device_model),
             format!(
-                "{} · Wear {}% · {:.1} TBW",
+                "{} · Wear {}% · {} TBW",
                 ssd.smart_status,
                 ssd.wear_used_percent
                     .map(|w| w.to_string())
                     .unwrap_or_else(|| "--".into()),
-                ssd.data_written_tb.unwrap_or(0.0)
+                ssd.data_written_tb
+                    .map(|tb| format!("{tb:.1}"))
+                    .unwrap_or_else(|| "--".into())
             ),
             palette.good,
             palette,
