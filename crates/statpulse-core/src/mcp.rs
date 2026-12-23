@@ -885,17 +885,11 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                 "toggle_mic_mute" => system_extras::toggle_mic_mute()
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
                 "clean_stale_caches" => {
-                    let min_days = args
-                        .get("min_age_days")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or(30)
-                        .max(7);
-                    system_extras::clean_stale_rebuildable_caches(min_days).map(
-                        |(cleaned_count, remaining)| {
+                    min_cache_age_days(&args)
+                        .and_then(system_extras::clean_stale_rebuildable_caches)
+                        .map(|(cleaned_count, remaining)| {
                             json!({ "cleaned_count": cleaned_count, "remaining": remaining })
-                        },
-                    )
+                        })
                 }
                 "set_charge_limit" => apply_mcp_charge_limit(&args),
                 "get_container_logs" => {
@@ -942,6 +936,28 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
     }
 }
 
+// An argument that is present but of the wrong type must fail the call, not
+// fall back to a default the caller did not ask for.
+fn optional_arg<T>(
+    args: &Value,
+    key: &str,
+    parse: fn(&Value) -> Option<T>,
+) -> Result<Option<T>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => parse(value)
+            .map(Some)
+            .ok_or_else(|| format!("Invalid `{key}` argument: {value}")),
+    }
+}
+
+fn min_cache_age_days(args: &Value) -> Result<u32, String> {
+    let days = optional_arg(args, "min_age_days", |v| {
+        v.as_u64().and_then(|n| u32::try_from(n).ok())
+    })?;
+    Ok(days.unwrap_or(30).max(7))
+}
+
 fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
     use crate::application_preferences::contract::{
         ApplicationPreferenceChange, ApplicationPreferences,
@@ -952,19 +968,23 @@ fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
         .get("enabled")
         .and_then(|v| v.as_bool())
         .ok_or_else(|| "Missing `enabled` boolean".to_string())?;
+    let limit = optional_arg(args, "limit_percent", |v| {
+        v.as_u64().and_then(|n| u8::try_from(n).ok())
+    })?;
+    let sailing = optional_arg(args, "sailing_mode", Value::as_bool)?;
+    let heat = optional_arg(args, "heat_protection", Value::as_bool)?;
     let dir = crate::profile_files::default_macos_app_data_dir()?;
     let files = crate::profile_files::ProfileFiles::new(dir);
     let mut current =
         PreferencesStore::load(&files)?.unwrap_or_else(ApplicationPreferences::default);
     current.charge_limit.enabled = enabled;
-    if let Some(limit) = args.get("limit_percent").and_then(|v| v.as_u64()) {
-        current.charge_limit.limit_percent =
-            u8::try_from(limit).map_err(|_| "Invalid limit_percent")?;
+    if let Some(limit) = limit {
+        current.charge_limit.limit_percent = limit;
     }
-    if let Some(sailing) = args.get("sailing_mode").and_then(|v| v.as_bool()) {
+    if let Some(sailing) = sailing {
         current.charge_limit.sailing_enabled = sailing;
     }
-    if let Some(heat) = args.get("heat_protection").and_then(|v| v.as_bool()) {
+    if let Some(heat) = heat {
         current.charge_limit.heat_protection_enabled = heat;
     }
     let login = crate::application_preferences::adapters::MacLoginItem::running()?;
@@ -981,6 +1001,16 @@ fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destructive_cleanup_rejects_an_age_it_cannot_read() {
+        assert_eq!(min_cache_age_days(&json!({})), Ok(30));
+        assert_eq!(min_cache_age_days(&json!({ "min_age_days": 3 })), Ok(7));
+        assert_eq!(min_cache_age_days(&json!({ "min_age_days": 90 })), Ok(90));
+        for bad in [json!("90"), json!(90.5), json!(-1), json!(1_u64 << 32)] {
+            assert!(min_cache_age_days(&json!({ "min_age_days": bad })).is_err());
+        }
+    }
 
     #[test]
     fn mcp_handles_initialize_notification_and_tools_list() {
