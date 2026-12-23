@@ -52,12 +52,11 @@ fn serve_connection_with_timeout(
     lease: &mut ActuationLease,
     io_timeout: Duration,
 ) -> Result<(), String> {
-    stream
-        .set_write_timeout(Some(io_timeout))
-        .map_err(|error| error.to_string())?;
-
-    let peer_uid = peer_uid(&stream).map_err(|error| error.to_string())?;
-    if peer_uid != authorized_uid {
+    // Callers restore System Auto on an error, so nothing a peer does before it
+    // is authorized may produce one. macOS rejects socket options with EINVAL
+    // once the peer has closed.
+    if peer_uid(&stream).ok() != Some(authorized_uid) {
+        let _ = stream.set_write_timeout(Some(io_timeout));
         let _ = write_response(
             &mut stream,
             &FanResponse::Error {
@@ -67,6 +66,9 @@ fn serve_connection_with_timeout(
         return Ok(());
     }
 
+    stream
+        .set_write_timeout(Some(io_timeout))
+        .map_err(|error| error.to_string())?;
     let command = match read_message_with_timeout(&stream, io_timeout).and_then(|payload| {
         serde_json::from_slice::<FanCommand>(&payload).map_err(|e| e.to_string())
     }) {
@@ -414,6 +416,26 @@ mod tests {
             FanResponse::Ok
         );
         assert_eq!(hardware.targets.get(&0), Some(&3200));
+        assert!(hardware.restored.is_empty());
+    }
+
+    #[test]
+    fn unauthorized_peer_that_vanishes_is_ignored() {
+        // The daemon restores System Auto when this returns an error, so an
+        // error here would let any local user cancel the console user's fans.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vanished.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        drop(UnixStream::connect(&path).unwrap());
+
+        let mut hardware = FixtureHardware::default().with_fan(0, 1200, 6000);
+        let mut lease = ActuationLease::new(Duration::from_secs(5), Instant::now());
+        let other_uid = unsafe { libc::geteuid() } ^ 1;
+        assert_eq!(
+            try_accept_once(&listener, other_uid, &mut hardware, &mut lease),
+            Ok(true)
+        );
         assert!(hardware.restored.is_empty());
     }
 
