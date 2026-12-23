@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -647,19 +647,18 @@ pub fn install_claude_code_hooks(
 // permissions: it can hold API keys.
 fn write_settings(path: &Path, contents: &str) -> std::io::Result<()> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(contents.as_bytes())?;
     if let Ok(existing) = std::fs::metadata(&path) {
-        file.set_permissions(existing.permissions())?;
+        file.as_file().set_permissions(existing.permissions())?;
     }
-    file.sync_all()?;
-    std::fs::rename(&tmp, &path)
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -786,6 +785,19 @@ mod tests {
                 "/Users/me/dev/statpulse/bin/user-notify hook claude-code"
             ]
         );
+    }
+
+    #[test]
+    fn install_leaves_neighbouring_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let backup = dir.path().join("settings.json.tmp");
+        std::fs::write(&backup, b"user backup").unwrap();
+
+        install_claude_code_hooks(true, Some(&settings)).unwrap();
+
+        assert_eq!(std::fs::read(&backup).unwrap(), b"user backup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
