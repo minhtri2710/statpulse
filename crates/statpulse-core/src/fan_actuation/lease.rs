@@ -1,8 +1,28 @@
 use super::protocol::{handle_command, CommandError, FanCommand, FanHardware, FanResponse};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const RESTORE_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Current time for the lease. `Instant` stops while the Mac sleeps, so a hold
+/// written just before sleep would still be valid at wake; this clock keeps
+/// counting, so such a hold has expired by then.
+pub fn lease_now() -> Instant {
+    static BASE: OnceLock<(Instant, Duration)> = OnceLock::new();
+    let (instant, continuous) = *BASE.get_or_init(|| (Instant::now(), continuous_time()));
+    instant + continuous_time().saturating_sub(continuous)
+}
+
+// On macOS CLOCK_MONOTONIC_RAW is mach_continuous_time(), which includes sleep.
+fn continuous_time() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut now) };
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
 
 pub struct ActuationLease {
     timeout: Duration,
@@ -193,6 +213,26 @@ mod tests {
         );
 
         assert!(lease.should_restore(started + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn lease_clock_counts_time_spent_asleep() {
+        // mach_continuous_time() includes sleep and mach_absolute_time() (the
+        // clock behind Instant) does not; the lease must follow the former.
+        extern "C" {
+            fn mach_continuous_time() -> u64;
+            fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+        }
+        let mut timebase = [0u32; 2];
+        assert_eq!(unsafe { mach_timebase_info(&mut timebase) }, 0);
+        let ticks = u128::from(unsafe { mach_continuous_time() });
+        let expected = ticks * u128::from(timebase[0]) / u128::from(timebase[1]);
+        let drift = super::continuous_time().as_nanos().abs_diff(expected);
+        assert!(drift < 1_000_000_000, "off by {drift} ns");
+
+        let first = super::lease_now();
+        assert!(super::lease_now() >= first);
+        assert!(first.saturating_duration_since(Instant::now()) < Duration::from_secs(1));
     }
 
     #[test]

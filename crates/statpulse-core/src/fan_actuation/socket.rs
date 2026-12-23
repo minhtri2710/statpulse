@@ -1,4 +1,4 @@
-use super::lease::ActuationLease;
+use super::lease::{lease_now, ActuationLease};
 use super::protocol::{FanCommand, FanHardware, FanResponse};
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -74,15 +74,15 @@ fn serve_connection_with_timeout(
     }) {
         Ok(command) => command,
         Err(message) => {
-            let _ = lease.execute(FanCommand::RestoreAll, hardware, Instant::now);
+            let _ = lease.execute(FanCommand::RestoreAll, hardware, lease_now);
             write_response(&mut stream, &FanResponse::Error { message })?;
             return Ok(());
         }
     };
 
-    let response = lease.execute(command, hardware, Instant::now);
+    let response = lease.execute(command, hardware, lease_now);
     if let Err(error) = write_response(&mut stream, &response) {
-        let _ = lease.execute(FanCommand::RestoreAll, hardware, Instant::now);
+        let _ = lease.execute(FanCommand::RestoreAll, hardware, lease_now);
         return Err(error);
     }
     Ok(())

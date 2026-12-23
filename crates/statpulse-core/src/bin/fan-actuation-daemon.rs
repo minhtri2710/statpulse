@@ -1,5 +1,5 @@
 use statpulse_core::fan_actuation::console_user::active_console_uid;
-use statpulse_core::fan_actuation::lease::ActuationLease;
+use statpulse_core::fan_actuation::lease::{lease_now, ActuationLease};
 use statpulse_core::fan_actuation::migration::remove_legacy_helper;
 use statpulse_core::fan_actuation::protocol::{FanCommand, FanHardware, FanResponse};
 use statpulse_core::fan_actuation::smc_adapter::SmcFanHardware;
@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -34,7 +34,7 @@ fn restore_all(
     hardware: &mut impl FanHardware,
     restore_failed: &mut bool,
 ) -> bool {
-    match lease.execute(FanCommand::RestoreAll, hardware, Instant::now) {
+    match lease.execute(FanCommand::RestoreAll, hardware, lease_now) {
         FanResponse::Error { message } => {
             if !*restore_failed {
                 eprintln!("fan actuation system auto recovery failed: {message}");
@@ -62,7 +62,7 @@ fn run() -> Result<(), String> {
     remove_legacy_helper()?;
 
     let mut hardware = SmcFanHardware;
-    let mut lease = ActuationLease::new(Duration::from_secs(5), Instant::now());
+    let mut lease = ActuationLease::new(Duration::from_secs(5), lease_now());
     let mut restore_failed = false;
     restore_all(&mut lease, &mut hardware, &mut restore_failed);
 
@@ -95,7 +95,7 @@ fn run() -> Result<(), String> {
             // transition instead of on every poll with no user.
             console = observed;
             restore_all(&mut lease, &mut hardware, &mut restore_failed);
-        } else if lease.should_restore(Instant::now()) {
+        } else if lease.should_restore(lease_now()) {
             restore_all(&mut lease, &mut hardware, &mut restore_failed);
         }
 
