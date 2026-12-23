@@ -564,6 +564,7 @@ pub(crate) fn toggle_popover_window(
             *runtime.tray_open_frame.lock().unwrap() =
                 Some(popover_frame(display, tray_rect, size));
         }
+        app_handle.update(|state, _| state.set_tab(state.active_tab));
         app_handle.open();
         let rt = runtime.clone();
         std::thread::spawn(move || {

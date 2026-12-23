@@ -1977,6 +1977,7 @@ impl StatPulseRuntime {
         if layout_changed && let Some(app) = self.app_slot.lock().unwrap().as_ref() {
             if show_window {
                 self.window_visible.store(true, Ordering::SeqCst);
+                app.update(|state, _| state.set_tab(state.active_tab));
                 app.open();
             }
             if self.window_visible.load(Ordering::Relaxed) {

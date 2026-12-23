@@ -126,6 +126,8 @@ impl AppState {
     }
 
     pub fn expand_island(&mut self) {
+        // The normal window may have left the runtime collecting for its own tab.
+        self.set_tab(self.active_tab);
         let expand_now = self
             .runtime
             .as_ref()
