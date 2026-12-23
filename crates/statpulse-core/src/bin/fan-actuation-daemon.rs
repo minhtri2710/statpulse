@@ -324,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn command_abandoned_by_its_client_ends_in_system_auto() {
+        // What the app relies on when it stops waiting for a reply at sleep.
+        let mut daemon = holding_daemon(Duration::from_secs(60));
+        drop(request(
+            &daemon.path,
+            &FanCommand::SetTarget {
+                fan_id: 0,
+                rpm: 5000,
+            },
+        ));
+        daemon.step();
+        assert_eq!(daemon.supervisor.hardware.target, None);
+        assert!(daemon.supervisor.lease.is_idle());
+    }
+
+    #[test]
     fn failed_restore_is_retried_until_confirmed() {
         let mut daemon = holding_daemon(Duration::from_millis(100));
         daemon.supervisor.hardware.failing_restores = 2;

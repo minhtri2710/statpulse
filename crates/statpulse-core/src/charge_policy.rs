@@ -1,5 +1,5 @@
 use crate::application_preferences::contract::ChargeLimitPreferences;
-use crate::fan_actuation::client;
+use crate::fan_actuation::client::{self, ChargeWriteError};
 use crate::hardware_telemetry::contract::BatteryReading;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -149,7 +149,7 @@ pub fn enforce_charge_policy(
     // A tick already running when sleep begins must not inhibit charging again
     // after the sleep restore: nothing would release it until wake.
     crate::power_management::while_awake(|| {
-        enforce_with(prefs, battery, runtime, client::set_charging_enabled);
+        enforce_with(prefs, battery, runtime, client::try_set_charging_enabled);
     });
 }
 
@@ -157,16 +157,17 @@ fn enforce_with(
     prefs: &ChargeLimitPreferences,
     battery: &BatteryReading,
     runtime: &mut ChargePolicyRuntime,
-    mut set_charging_enabled: impl FnMut(bool) -> Result<(), String>,
+    mut set_charging_enabled: impl FnMut(bool) -> Result<(), ChargeWriteError>,
 ) {
     let (desired, _) = evaluate_charge_policy(prefs, runtime, battery);
-    let applied = if desired {
-        runtime.last_applied_enabled == Some(false) && set_charging_enabled(true).is_ok()
-    } else {
-        set_charging_enabled(false).is_ok()
-    };
-    if applied {
-        runtime.last_applied_enabled = Some(desired);
+    if desired && runtime.last_applied_enabled != Some(false) {
+        return;
+    }
+    match set_charging_enabled(desired) {
+        Ok(()) => runtime.last_applied_enabled = Some(desired),
+        // The hold may be in force, so it has to be released like any other.
+        Err(ChargeWriteError::Unconfirmed) => runtime.last_applied_enabled = Some(false),
+        Err(ChargeWriteError::Refused) => (),
     }
 }
 
@@ -278,6 +279,34 @@ mod tests {
         let later = start + Duration::from_secs(900);
         assert!(evaluate_at(&prefs, &mut rt, &bat(60, 41.0, false), later).0);
         assert!(rt.top_up_active);
+    }
+
+    #[test]
+    fn inhibit_with_a_lost_reply_is_released_later_but_a_refused_one_is_not() {
+        let prefs = ChargeLimitPreferences {
+            enabled: true,
+            limit_percent: 80,
+            sailing_enabled: false,
+            ..Default::default()
+        };
+        for (error, expected) in [
+            (ChargeWriteError::Unconfirmed, vec![false, true]),
+            (ChargeWriteError::Refused, vec![false]),
+        ] {
+            let mut rt = ChargePolicyRuntime::default();
+            let mut writes = Vec::new();
+            for pct in [85, 70, 70] {
+                enforce_with(&prefs, &bat(pct, 30.0, false), &mut rt, |on| {
+                    writes.push(on);
+                    if on {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                });
+            }
+            assert_eq!(writes, expected, "{error:?}");
+        }
     }
 
     #[test]

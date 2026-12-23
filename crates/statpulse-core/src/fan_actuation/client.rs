@@ -1,6 +1,6 @@
 use super::installer::{self, InstallStatus};
 use super::protocol::{FanCommand, FanResponse};
-use super::socket::{send_command, SOCKET_PATH};
+use super::socket::{send_command, try_send_command, SOCKET_PATH};
 use crate::hardware_telemetry::contract::FanActuationStatus;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
@@ -160,6 +160,30 @@ pub fn set_charging_enabled(enabled: bool) -> Result<(), String> {
     let res = expect_ok(command(FanCommand::SetChargingEnabled { enabled })?);
     crate::smc::invalidate_tray_battery_cache();
     res
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChargeWriteError {
+    /// Never delivered, or answered with an error; the daemon recovers by
+    /// itself from a write it could not confirm.
+    Refused,
+    /// Delivered, but the reply was lost: the change may be in force.
+    Unconfirmed,
+}
+
+pub(crate) fn try_set_charging_enabled(enabled: bool) -> Result<(), ChargeWriteError> {
+    let command = FanCommand::SetChargingEnabled { enabled };
+    let mut outcome = Err(ChargeWriteError::Refused);
+    let _ = GATE.with_writer(|| {
+        outcome = match try_send_command(Path::new(SOCKET_PATH), &command) {
+            Ok(FanResponse::Ok) => Ok(()),
+            Err(error) if error.sent => Err(ChargeWriteError::Unconfirmed),
+            _ => Err(ChargeWriteError::Refused),
+        };
+        Ok(())
+    });
+    crate::smc::invalidate_tray_battery_cache();
+    outcome
 }
 
 pub fn set_power_mode(mode: &str) -> Result<(), String> {

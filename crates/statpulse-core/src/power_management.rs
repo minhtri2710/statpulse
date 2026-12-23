@@ -18,7 +18,7 @@ impl PowerState {
         }
     }
 
-    fn is_sleeping(&self) -> bool {
+    pub(crate) fn is_sleeping(&self) -> bool {
         self.sleeping.load(Ordering::Relaxed)
     }
 

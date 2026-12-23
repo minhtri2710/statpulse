@@ -1,6 +1,6 @@
 use super::lease::{lease_now, ActuationLease};
 use super::protocol::{FanCommand, FanHardware, FanResponse};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -14,15 +14,50 @@ const MAX_REQUEST_BYTES: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(12);
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
+// Once the Mac is going to sleep, no command except SetTarget may hold up the
+// sleep restore for longer than this. (Taking manual control of a fan can
+// legitimately need about 11 seconds.) Giving up is safe: the daemon restores System Auto when the
+// client of a command is gone, whether it has run that command yet or not.
+const SLEEP_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why a command has no reply. If `sent`, the daemon may have carried it out.
+#[derive(Debug)]
+pub struct SendError {
+    pub message: String,
+    pub sent: bool,
+}
+
 pub fn send_command(path: &Path, command: &FanCommand) -> Result<FanResponse, String> {
+    try_send_command(path, command).map_err(|error| error.message)
+}
+
+pub fn try_send_command(path: &Path, command: &FanCommand) -> Result<FanResponse, SendError> {
+    send_command_unless_sleeping(path, command, crate::power_management::is_sleeping)
+}
+
+fn send_command_unless_sleeping(
+    path: &Path,
+    command: &FanCommand,
+    is_sleeping: impl Fn() -> bool,
+) -> Result<FanResponse, SendError> {
+    let stream = send_request(path, command).map_err(|message| SendError {
+        message,
+        sent: false,
+    })?;
+    let shorten = !matches!(command, FanCommand::SetTarget { .. });
+    read_reply(&stream, || shorten && is_sleeping())
+        .and_then(|reply| serde_json::from_slice(&reply).map_err(|error| error.to_string()))
+        .map_err(|message| SendError {
+            message,
+            sent: true,
+        })
+}
+
+fn send_request(path: &Path, command: &FanCommand) -> Result<UnixStream, String> {
     let mut stream = UnixStream::connect(path).map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| error.to_string())?;
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|error| error.to_string())?;
-
     let mut payload = serde_json::to_vec(command).map_err(|error| error.to_string())?;
     payload.push(b'\n');
     stream
@@ -31,9 +66,7 @@ pub fn send_command(path: &Path, command: &FanCommand) -> Result<FanResponse, St
     stream
         .shutdown(std::net::Shutdown::Write)
         .map_err(|error| error.to_string())?;
-
-    let response = read_message(&stream)?;
-    serde_json::from_slice(&response).map_err(|error| error.to_string())
+    Ok(stream)
 }
 
 pub fn serve_connection(
@@ -127,8 +160,12 @@ pub fn try_accept_once(
 
 /// Wait up to `timeout` for a pending connection on `listener` via `poll(2)`.
 pub fn wait_for_connection(listener: &UnixListener, timeout: Duration) -> Result<bool, String> {
+    wait_readable(listener, timeout)
+}
+
+fn wait_readable(socket: &impl AsRawFd, timeout: Duration) -> Result<bool, String> {
     let mut pollfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
+        fd: socket.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
@@ -144,16 +181,41 @@ pub fn wait_for_connection(listener: &UnixListener, timeout: Duration) -> Result
     Ok(rc > 0 && (pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
 }
 
-fn read_message(stream: &UnixStream) -> Result<Vec<u8>, String> {
+// Polls instead of using a read timeout: macOS rejects socket options once the
+// daemon has replied and closed.
+fn read_reply(stream: &UnixStream, is_sleeping: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    let mut deadline = Instant::now() + IO_TIMEOUT;
+    let mut sleep_seen = false;
     let mut message = Vec::new();
-    BufReader::new(stream)
-        .take(MAX_REQUEST_BYTES as u64 + 1)
-        .read_to_end(&mut message)
-        .map_err(|error| error.to_string())?;
-
-    if message.len() > MAX_REQUEST_BYTES {
-        return Err("fan actuation request is too large".into());
+    let mut chunk = [0; 512];
+    loop {
+        if !sleep_seen && is_sleeping() {
+            sleep_seen = true;
+            deadline = deadline.min(Instant::now() + SLEEP_REPLY_TIMEOUT);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("fan actuation helper did not reply in time".into());
+        }
+        // Short waits, so that sleep beginning meanwhile is noticed.
+        let wait = remaining.clamp(Duration::from_millis(1), Duration::from_millis(100));
+        if !wait_readable(stream, wait)? {
+            continue;
+        }
+        let count = (&*stream)
+            .read(&mut chunk)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            return finish_message(message);
+        }
+        message.extend_from_slice(&chunk[..count]);
+        if message.len() > MAX_REQUEST_BYTES {
+            return Err("fan actuation reply is too large".into());
+        }
     }
+}
+
+fn finish_message(mut message: Vec<u8>) -> Result<Vec<u8>, String> {
     if message.last() != Some(&b'\n') {
         return Err("fan actuation request must end with a newline".into());
     }
@@ -184,11 +246,7 @@ fn read_message_with_timeout(stream: &UnixStream, timeout: Duration) -> Result<V
             return Err("fan actuation request is too large".into());
         }
     }
-    if message.last() != Some(&b'\n') {
-        return Err("fan actuation request must end with a newline".into());
-    }
-    message.pop();
-    Ok(message)
+    finish_message(message)
 }
 
 fn write_response(stream: &mut UnixStream, response: &FanResponse) -> Result<(), String> {
@@ -215,9 +273,13 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_once, send_command, serve_connection_with_timeout, try_accept_once};
+    use super::{
+        accept_once, send_command, send_command_unless_sleeping, serve_connection_with_timeout,
+        try_accept_once, try_send_command,
+    };
     use crate::fan_actuation::lease::{lease_now, ActuationLease};
     use crate::fan_actuation::protocol::{FanCommand, FanEnvelope, FanHardware, FanResponse};
+    use crate::power_management::PowerState;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -476,6 +538,67 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(hardware.restored, vec![0]);
         assert!(lease.is_idle());
+    }
+
+    #[test]
+    fn stalled_helper_cannot_hold_up_the_sleep_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stalled.sock");
+        // Connections queue here and are never answered.
+        let _listener = UnixListener::bind(&path).unwrap();
+        let power = PowerState::new();
+        let (writing, write_started) = std::sync::mpsc::channel();
+        let (power, path) = (&power, &path);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                power.while_awake(|| {
+                    writing.send(()).unwrap();
+                    let inhibit = FanCommand::SetChargingEnabled { enabled: false };
+                    let lost = send_command_unless_sleeping(path, &inhibit, || power.is_sleeping())
+                        .unwrap_err();
+                    assert!(lost.sent);
+                });
+            });
+            write_started.recv().unwrap();
+            let started = Instant::now();
+            let mut reached = None;
+            power.on_will_sleep(|| {
+                reached = Some(started.elapsed());
+                send_command_unless_sleeping(path, &FanCommand::RestoreAll, || power.is_sleeping())
+                    .unwrap_err();
+            });
+            assert!(reached.unwrap() < Duration::from_secs(3), "{reached:?}");
+            assert!(started.elapsed() < Duration::from_secs(6));
+        });
+    }
+
+    #[test]
+    fn slow_replies_are_accepted_while_awake_and_for_fan_targets_even_at_sleep() {
+        let target = FanCommand::SetTarget {
+            fan_id: 0,
+            rpm: 3200,
+        };
+        for (command, sleeping) in [(FanCommand::RestoreAll, false), (target, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("slow.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                thread::sleep(Duration::from_millis(2500));
+                stream.write_all(b"{\"status\":\"ok\"}\n").unwrap();
+            });
+            let reply = send_command_unless_sleeping(&path, &command, || sleeping);
+            server.join().unwrap();
+            assert_eq!(reply.unwrap(), FanResponse::Ok);
+        }
+    }
+
+    #[test]
+    fn unreachable_helper_is_reported_as_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let error = try_send_command(&missing, &FanCommand::RestoreAll).unwrap_err();
+        assert!(!error.sent);
     }
 
     #[test]
