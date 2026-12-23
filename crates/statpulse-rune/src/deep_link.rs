@@ -1,7 +1,7 @@
 use crate::navigation::AppTab;
 use crate::shell::AppState;
 use statpulse_core::application_preferences::contract::QuickSwitchId;
-use statpulse_core::ports::list_listening_ports_fast;
+use statpulse_core::ports::{ListeningPort, list_listening_ports_fast};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,10 +60,13 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         Some(Action::KillPort(port)) => present(state, AppTab::Ports, move |state| {
             // The live port list is emptied while the UI is hidden.
             let ports = list_listening_ports_fast().unwrap_or_default();
-            if let Some(target) = ports.into_iter().find(|item| item.port == port) {
-                state.terminate_process(target.pid, target.process_name);
-            } else if let Some(rt) = &state.runtime {
-                rt.show_status(format!("No listening process found on port {port}."));
+            match only_listener(ports, port) {
+                Ok(target) => state.terminate_process(target.pid, target.process_name),
+                Err(message) => {
+                    if let Some(rt) = &state.runtime {
+                        rt.show_status(message);
+                    }
+                }
             }
         }),
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),
@@ -71,6 +74,19 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         Some(Action::PowerMode(mode)) => state.spawn_rt(move |rt| rt.change_power_mode(mode)),
         None => (),
     }
+}
+
+fn only_listener(ports: Vec<ListeningPort>, port: u16) -> Result<ListeningPort, String> {
+    let mut listeners = ports.into_iter().filter(|item| item.port == port);
+    let target = listeners
+        .next()
+        .ok_or_else(|| format!("No listening process found on port {port}."))?;
+    if listeners.any(|item| item.pid != target.pid) {
+        return Err(format!(
+            "Several processes listen on port {port}. Choose one in the list."
+        ));
+    }
+    Ok(target)
 }
 
 fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
@@ -95,6 +111,25 @@ fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_port_never_guesses_between_listeners() {
+        let listener = |port: u16, pid: u32| ListeningPort {
+            port,
+            pid,
+            process_name: format!("server-{pid}"),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            is_system: false,
+            project_path: None,
+            launcher: None,
+            container_name: None,
+        };
+        let ports = vec![listener(3000, 10), listener(8080, 20), listener(8080, 21)];
+        assert_eq!(only_listener(ports.clone(), 3000).unwrap().pid, 10);
+        assert!(only_listener(ports.clone(), 8080).is_err());
+        assert!(only_listener(ports, 9000).is_err());
+    }
 
     #[test]
     fn parses_legacy_statpulse_urls() {
