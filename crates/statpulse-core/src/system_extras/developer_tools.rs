@@ -189,8 +189,7 @@ static WORKTREES_CACHE: SwrCache<Vec<GitWorktreeItem>> = SwrCache::new();
 pub(super) fn clear_expanded_caches(keep_ai_tokens: bool) {
     OLLAMA_CACHE.clear();
     CONTAINER_CACHE.clear();
-    LAUNCH_AGENTS_CACHE.clear();
-    WORKTREES_CACHE.clear();
+    // Launch agents and worktrees stay: a few KB that cost many processes to rebuild.
     if !keep_ai_tokens {
         AI_TOKENS_CACHE.clear();
         if let Ok(mut guard) = ai_file_usage_cache().lock() {

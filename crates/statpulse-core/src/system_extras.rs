@@ -928,7 +928,8 @@ fn collect_pill_extras_uncached(
 pub fn trim_caches_for_collapsed(keep_ai_tokens: bool, keep_ports: bool) {
     EXTRAS_CACHE.trim_to_pill(current_enabled_features().agents, keep_ai_tokens);
     developer_tools::clear_expanded_caches(keep_ai_tokens);
-    storage::clear_expanded_caches();
+    // Storage caches stay: a few KB that cost `brew`, `system_profiler` and a
+    // full walk of the cache directories to rebuild.
     network::clear_expanded_caches();
     audio::clear_expanded_caches();
     devices::clear_caches();
