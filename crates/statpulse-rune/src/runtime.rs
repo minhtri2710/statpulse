@@ -188,6 +188,71 @@ impl SampleOrder {
     fn publish(&self, sample: u64) -> bool {
         self.published.fetch_max(sample, Ordering::SeqCst) < sample
     }
+
+    fn sample<T>(&self, collect: impl FnOnce() -> T) -> (u64, T) {
+        (self.start(), collect())
+    }
+}
+
+/// One order per collector, because a sample does not always run all of them.
+#[derive(Default)]
+struct SampleOrders {
+    telemetry: SampleOrder,
+    extras: SampleOrder,
+    ports: SampleOrder,
+    devices: SampleOrder,
+    assertions: SampleOrder,
+}
+
+impl SampleOrders {
+    fn publish_extras(&self, live: &mut LiveData, (sample, extras): (u64, SystemExtrasSnapshot)) {
+        if self.extras.publish(sample) || live.extras.is_none() {
+            live.extras = Some(extras);
+        }
+    }
+
+    fn publish_ports(&self, live: &mut LiveData, (sample, ports): (u64, Vec<ListeningPort>)) {
+        if self.ports.publish(sample) {
+            live.open_ports_count = ports.len();
+            live.ports = ports;
+        }
+    }
+
+    fn collect_devices(&self) -> (u64, (DevicesSnapshot, String)) {
+        self.devices.sample(|| {
+            (
+                system_extras::collect_devices_snapshot(),
+                system_extras::read_macos_power_mode(),
+            )
+        })
+    }
+
+    fn publish_devices(
+        &self,
+        live: &mut LiveData,
+        (sample, (devices, power_mode)): (u64, (DevicesSnapshot, String)),
+    ) {
+        if self.devices.publish(sample) {
+            live.devices = Some(devices);
+            live.macos_power_mode = power_mode;
+        }
+    }
+
+    /// Reads the status under the live lock, so an older one cannot replace it.
+    fn publish_awake(
+        &self,
+        live: &mut LiveData,
+        awake: &Mutex<KeepAwakeManager>,
+        assertions: Option<(u64, Vec<SleepAssertion>)>,
+    ) {
+        if let Some((sample, assertions)) = assertions
+            && self.assertions.publish(sample)
+        {
+            live.awake.assertions = assertions;
+        }
+        let assertions = std::mem::take(&mut live.awake.assertions);
+        live.awake = awake.lock().unwrap().status_without_assertions(assertions);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1267,7 +1332,7 @@ pub struct StatPulseRuntime {
     focus_epoch: AtomicU64,
     active_tab: AtomicU8,
     refresh_gate: RefreshGate,
-    sample_order: SampleOrder,
+    samples: SampleOrders,
     window_update: PendingUpdate,
     island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
@@ -1427,7 +1492,7 @@ impl StatPulseRuntime {
             focus_epoch: AtomicU64::new(0),
             active_tab: AtomicU8::new(AppTab::Home.to_index()),
             refresh_gate: RefreshGate::default(),
-            sample_order: SampleOrder::default(),
+            samples: SampleOrders::default(),
             window_update: PendingUpdate::default(),
             island_update: PendingUpdate::default(),
             app_data_dir,
@@ -1832,7 +1897,7 @@ impl StatPulseRuntime {
             }
             self.adopt_external_policy(&mut self.policy.lock().unwrap());
         }
-        let sample = self.sample_order.start();
+        let sample = self.samples.telemetry.start();
         let win_visible = self.window_visible.load(Ordering::Relaxed)
             || self.island_expanded.load(Ordering::Relaxed);
         let prefs = self.preferences.lock().unwrap().current();
@@ -1877,13 +1942,18 @@ impl StatPulseRuntime {
         }
 
         let extras = if win_visible {
-            Some(system_extras::collect_system_extras_scoped(
-                extras_sections_for(tab, &prefs),
-            ))
+            Some(self.samples.extras.sample(|| {
+                system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs))
+            }))
         } else if tick.is_multiple_of(4) {
-            Some(system_extras::collect_pill_extras())
+            Some(
+                self.samples
+                    .extras
+                    .sample(system_extras::collect_pill_extras),
+            )
         } else if self.live.lock().unwrap().extras.is_none() {
-            system_extras::latest_cached_snapshot()
+            // Older than any sample, so it only fills the gap.
+            system_extras::latest_cached_snapshot().map(|extras| (0, extras))
         } else {
             None
         };
@@ -1892,10 +1962,7 @@ impl StatPulseRuntime {
 
         let plan = VisibleTickPlan::for_tick(win_visible, tab, tick);
         let devices_update = if plan.collect_devices {
-            Some((
-                system_extras::collect_devices_snapshot(),
-                system_extras::read_macos_power_mode(),
-            ))
+            Some(self.samples.collect_devices())
         } else {
             None
         };
@@ -1908,6 +1975,7 @@ impl StatPulseRuntime {
             };
             let extras_ref = extras
                 .as_ref()
+                .map(|(_, extras)| extras)
                 .or_else(|| live_guard.as_deref().and_then(|g| g.extras.as_ref()));
             let sample = build_history_sample(&snapshot, extras_ref);
             let alerts = if prefs.alerts.enabled
@@ -1967,12 +2035,20 @@ impl StatPulseRuntime {
         }
 
         let ports_update = if plan.collect_ports {
-            Some(ports::list_listening_ports_fast().unwrap_or_default())
+            Some(
+                self.samples
+                    .ports
+                    .sample(|| ports::list_listening_ports_fast().unwrap_or_default()),
+            )
         } else {
             None
         };
         let fresh_assertions = if plan.collect_sleep_assertions {
-            Some(statpulse_core::awake::read_sleep_assertions())
+            Some(
+                self.samples
+                    .assertions
+                    .sample(statpulse_core::awake::read_sleep_assertions),
+            )
         } else {
             None
         };
@@ -2000,7 +2076,7 @@ impl StatPulseRuntime {
                     live.temp_history.drain(..excess);
                 }
             }
-            if self.sample_order.publish(sample) {
+            if self.samples.telemetry.publish(sample) {
                 let mut snapshot = snapshot;
                 if !need_procs
                     && matches!(snapshot.top_processes, Availability::NotPresent)
@@ -2010,29 +2086,22 @@ impl StatPulseRuntime {
                 }
                 live.fan_actuation_status = snapshot.fan_actuation_status.clone();
                 live.telemetry = Some(snapshot);
-                if extras.is_some() {
-                    live.extras = extras;
-                }
+            }
+            if let Some(extras) = extras {
+                self.samples.publish_extras(&mut live, extras);
             }
             if let (Some(window), Some(payload)) = (history_window, history_payload) {
                 apply_history_payload(&mut live, &window, payload);
             }
             live.agent_hooks = self.hooks_state.status();
-            if let Some(p) = ports_update {
-                live.open_ports_count = p.len();
-                live.ports = p;
+            if let Some(ports) = ports_update {
+                self.samples.publish_ports(&mut live, ports);
             }
-            if let Some((devices_snap, power_mode)) = devices_update {
-                live.devices = Some(devices_snap);
-                live.macos_power_mode = power_mode;
+            if let Some(devices) = devices_update {
+                self.samples.publish_devices(&mut live, devices);
             }
-            let assertions =
-                fresh_assertions.unwrap_or_else(|| std::mem::take(&mut live.awake.assertions));
-            live.awake = self
-                .awake
-                .lock()
-                .unwrap()
-                .status_without_assertions(assertions);
+            self.samples
+                .publish_awake(&mut live, &self.awake, fresh_assertions);
         }
 
         if push_ui {
@@ -2065,7 +2134,7 @@ impl StatPulseRuntime {
     }
 
     fn refresh(&self) {
-        let sample = self.sample_order.start();
+        let sample = self.samples.telemetry.start();
         let snapshot = statpulse_core::telemetry_snapshot();
         let prefs = self.preferences.lock().unwrap().current();
         let tab = AppTab::from_index(self.active_tab.load(Ordering::Relaxed));
@@ -2076,46 +2145,41 @@ impl StatPulseRuntime {
                 live.history_window.clone(),
             )
         };
-        let extras = system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs));
-        let ports_update = ports::list_listening_ports_fast().ok();
-        let devices_update = plan.collect_devices.then(|| {
-            (
-                system_extras::collect_devices_snapshot(),
-                system_extras::read_macos_power_mode(),
-            )
+        let extras = self.samples.extras.sample(|| {
+            system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs))
         });
-        let fresh_assertions = plan
-            .collect_sleep_assertions
-            .then(statpulse_core::awake::read_sleep_assertions);
+        let ports_sample = self.samples.ports.start();
+        let ports_update = ports::list_listening_ports_fast()
+            .ok()
+            .map(|ports| (ports_sample, ports));
+        let devices_update = plan.collect_devices.then(|| self.samples.collect_devices());
+        let fresh_assertions = plan.collect_sleep_assertions.then(|| {
+            self.samples
+                .assertions
+                .sample(statpulse_core::awake::read_sleep_assertions)
+        });
         let history_payload = plan
             .collect_history_payload
             .then(|| self.history.get_payload(&history_window));
         {
             let mut live = self.live.lock().unwrap();
-            if self.sample_order.publish(sample) {
+            if self.samples.telemetry.publish(sample) {
                 live.fan_actuation_status = snapshot.fan_actuation_status.clone();
                 live.telemetry = Some(snapshot);
-                live.extras = Some(extras);
             }
+            self.samples.publish_extras(&mut live, extras);
             if let Some(payload) = history_payload {
                 apply_history_payload(&mut live, &history_window, payload);
             }
-            if let Some(p) = ports_update {
-                live.open_ports_count = p.len();
-                live.ports = p;
+            if let Some(ports) = ports_update {
+                self.samples.publish_ports(&mut live, ports);
             }
-            if let Some((devices_snap, power_mode)) = devices_update {
-                live.devices = Some(devices_snap);
-                live.macos_power_mode = power_mode;
+            if let Some(devices) = devices_update {
+                self.samples.publish_devices(&mut live, devices);
             }
             live.agent_hooks = self.hooks_state.status();
-            let assertions =
-                fresh_assertions.unwrap_or_else(|| std::mem::take(&mut live.awake.assertions));
-            live.awake = self
-                .awake
-                .lock()
-                .unwrap()
-                .status_without_assertions(assertions);
+            self.samples
+                .publish_awake(&mut live, &self.awake, fresh_assertions);
         }
         self.push_live_to_ui();
     }
@@ -2220,9 +2284,13 @@ impl StatPulseRuntime {
         );
         system_extras::set_workspace_roots(next.workspace_roots.clone());
         system_extras::set_enabled_features(next.enabled_features);
-        let awake_status = (previous.keep_awake_rules != next.keep_awake_rules
+        let assertions = (previous.keep_awake_rules != next.keep_awake_rules
             || previous.enabled_features.awake != next.enabled_features.awake)
-            .then(|| update_awake_rules(&self.awake, &next));
+            .then(|| {
+                self.samples
+                    .assertions
+                    .sample(|| update_awake_rules(&self.awake, &next).assertions)
+            });
 
         {
             let mut live = self.live.lock().unwrap();
@@ -2231,8 +2299,9 @@ impl StatPulseRuntime {
                 .unwrap()
                 .layout_changed(previous_layout, next_layout);
             live.preferences = next;
-            if let Some(status) = awake_status {
-                live.awake = status;
+            if assertions.is_some() {
+                self.samples
+                    .publish_awake(&mut live, &self.awake, assertions);
             }
         }
         if layout_changed && let Some(app) = self.app_slot.lock().unwrap().as_ref() {
@@ -2328,14 +2397,19 @@ impl StatPulseRuntime {
     }
 
     pub fn set_keep_awake(&self, enabled: bool, duration_secs: Option<u64>) {
-        let (status, result) = {
-            let mut awake = self.awake.lock().unwrap();
-            let result = awake.set_keep_awake(enabled, duration_secs);
-            (awake.status(), result)
-        };
+        let result = self
+            .awake
+            .lock()
+            .unwrap()
+            .set_keep_awake(enabled, duration_secs);
+        let assertions = self
+            .samples
+            .assertions
+            .sample(statpulse_core::awake::read_sleep_assertions);
         {
             let mut live = self.live.lock().unwrap();
-            live.awake = status;
+            self.samples
+                .publish_awake(&mut live, &self.awake, Some(assertions));
             live.status_message = Some(match result {
                 Ok(()) if enabled => "Keep Awake started".into(),
                 Ok(()) => "Keep Awake stopped".into(),
@@ -2384,10 +2458,14 @@ impl StatPulseRuntime {
             },
             _ => return,
         };
+        let extras = self
+            .samples
+            .extras
+            .sample(system_extras::collect_system_extras);
         {
             let mut live = self.live.lock().unwrap();
             live.status_message = Some(msg);
-            live.extras = Some(system_extras::collect_system_extras());
+            self.samples.publish_extras(&mut live, extras);
         }
         self.push_live_to_ui();
     }
@@ -2791,11 +2869,15 @@ impl StatPulseRuntime {
                 );
                 system_extras::set_workspace_roots(next_prefs.workspace_roots.clone());
                 system_extras::set_enabled_features(next_prefs.enabled_features);
-                let awake_status = update_awake_rules(&self.awake, &next_prefs);
+                let assertions = self
+                    .samples
+                    .assertions
+                    .sample(|| update_awake_rules(&self.awake, &next_prefs).assertions);
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
                 live.policy_settings = next_policy;
-                live.awake = awake_status;
+                self.samples
+                    .publish_awake(&mut live, &self.awake, Some(assertions));
                 drop(live);
                 self.sync_tray_click_policy(previous_layout, next_layout);
                 Ok(format!("Imported profile from {}", path.display()))
@@ -2847,11 +2929,11 @@ impl StatPulseRuntime {
 
     pub fn refresh_ports(&self) {
         ports::invalidate_ports_cache();
+        let sample = self.samples.ports.start();
         match ports::list_listening_ports() {
             Ok(list) => {
                 let mut live = self.live.lock().unwrap();
-                live.open_ports_count = list.len();
-                live.ports = list;
+                self.samples.publish_ports(&mut live, (sample, list));
             }
             Err(e) => {
                 self.live.lock().unwrap().status_message = Some(format!("Ports failed: {e}"));
@@ -2876,11 +2958,9 @@ impl StatPulseRuntime {
     }
 
     pub fn refresh_devices(&self) {
-        let snap = system_extras::collect_devices_snapshot();
-        let mode = system_extras::read_macos_power_mode();
+        let devices = self.samples.collect_devices();
         let mut live = self.live.lock().unwrap();
-        live.devices = Some(snap);
-        live.macos_power_mode = mode;
+        self.samples.publish_devices(&mut live, devices);
         drop(live);
         self.push_live_to_ui();
     }
@@ -3722,6 +3802,45 @@ mod tests {
         assert!(order.publish(fast));
         assert!(!order.publish(slow));
         assert!(order.publish(order.start()));
+    }
+
+    #[test]
+    fn each_collector_keeps_its_own_order() {
+        let orders = SampleOrders::default();
+        let fixture = headless_fixture();
+        let (ports, devices) = (fixture.ports.clone(), fixture.devices.clone().unwrap());
+        let mut live = LiveData::default();
+
+        // A refresh starts every collector, then a newer sample lists only the ports.
+        let old_ports = orders.ports.sample(Vec::new);
+        let old_devices = orders.devices.sample(|| (devices, "Low Power".into()));
+        let old_extras = orders.extras.sample(|| fixture.extras.clone().unwrap());
+        let new_ports = orders.ports.sample(|| ports.clone());
+        orders.publish_ports(&mut live, new_ports);
+
+        orders.publish_ports(&mut live, old_ports);
+        assert_eq!(live.ports.len(), ports.len());
+        assert_eq!(live.open_ports_count, ports.len());
+        orders.publish_devices(&mut live, old_devices);
+        assert_eq!(live.macos_power_mode, "Low Power");
+        orders.publish_extras(&mut live, old_extras);
+        assert!(live.extras.is_some());
+    }
+
+    #[test]
+    fn older_assertions_never_replace_newer_ones() {
+        let orders = SampleOrders::default();
+        let awake = Mutex::new(KeepAwakeManager::with_rules(KeepAwakeRules::default()));
+        let mut live = headless_fixture();
+        let shown = live.awake.assertions.clone();
+        assert!(!shown.is_empty());
+        let old = orders.assertions.sample(Vec::new);
+        let new = orders.assertions.sample(|| shown.clone());
+        orders.publish_awake(&mut live, &awake, Some(new));
+        orders.publish_awake(&mut live, &awake, Some(old));
+        assert_eq!(live.awake.assertions.len(), shown.len());
+        orders.publish_awake(&mut live, &awake, None);
+        assert_eq!(live.awake.assertions.len(), shown.len());
     }
 
     #[test]
