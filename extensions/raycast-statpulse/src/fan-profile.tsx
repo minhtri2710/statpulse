@@ -1,6 +1,5 @@
 import { Action, ActionPanel, Icon, List, open, showToast, Toast } from "@raycast/api";
 import presets from "../../../shared/thermal-presets.json";
-import { runStatPulseCli } from "./statpulse";
 
 const PROFILES = [
   { id: "auto", title: "System Auto", subtitle: "Default macOS Apple SMC fan control", icon: Icon.CheckCircle },
@@ -21,8 +20,9 @@ const PROFILES = [
 export default function Command() {
   const applyMode = async (mode: string) => {
     try {
-      const msg = await runStatPulseCli(["fan", mode]);
-      await showToast({ style: Toast.Style.Success, title: msg });
+      // The running app keeps its own policy and never rereads what `statpulse fan` writes.
+      await open(`statpulse://fan/${mode}`);
+      await showToast({ style: Toast.Style.Success, title: `Requested ${mode} fan policy` });
     } catch (err) {
       await showToast({ style: Toast.Style.Failure, title: "Failed to set fan mode", message: String(err) });
     }
