@@ -6,8 +6,9 @@ use crate::views::{action_chip, card, identified, page, section_head, text_style
 use rune::{Color, El, LineCap, Shape, ShapeGradient, canvas_with, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, LineChart, Slider, TextInput};
 use statpulse_core::hardware_telemetry::contract::{FanActuationStatus, FanMode};
-use statpulse_core::menu_bar;
 use statpulse_core::thermal_policy::contract::{ThermalPolicyMode, ThermalRule, ThermalTarget};
+use statpulse_core::{clock, menu_bar};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_thermal_curve_shape(
@@ -91,8 +92,20 @@ pub fn validate_rule_bounds(
     Ok(())
 }
 
+/// Unique without looking at the saved rules: saves run in the background, so the list on screen
+/// can still lack a rule that was just saved.
+fn new_rule_id(name: &str) -> String {
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "rule-{}-{}-{}",
+        name.to_lowercase().replace(' ', "-"),
+        clock::now_unix_ms(),
+        SAVED.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// The rule the editor saves. Editing keeps the rule's id and whether it is on; a new rule
-/// gets an id no other rule has, so saving it cannot replace one.
+/// gets an id of its own, so saving it cannot replace another.
 fn editor_rule(
     rules: &[ThermalRule],
     editing: Option<String>,
@@ -105,16 +118,7 @@ fn editor_rule(
         .as_ref()
         .and_then(|id| rules.iter().find(|r| &r.id == id))
         .is_none_or(|r| r.active);
-    let id = editing.unwrap_or_else(|| {
-        let base = format!("rule-{}", name.to_lowercase().replace(' ', "-"));
-        let mut id = base.clone();
-        let mut n = 2;
-        while rules.iter().any(|r| r.id == id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
-        id
-    });
+    let id = editing.unwrap_or_else(|| new_rule_id(name));
     ThermalRule {
         id,
         name: if name.is_empty() {
@@ -933,6 +937,21 @@ mod tests {
             assert!(rules.iter().all(|r: &ThermalRule| r.id != rule.id));
             rules.push(rule);
         }
+    }
+
+    #[test]
+    fn two_new_rules_saved_before_a_refresh_get_different_ids() {
+        let save = |low| {
+            editor_rule(
+                &[],
+                None,
+                "Build",
+                ThermalTarget::Cpu,
+                (low, 85.0),
+                (25, 100),
+            )
+        };
+        assert_ne!(save(55.0).id, save(65.0).id);
     }
 
     #[test]
