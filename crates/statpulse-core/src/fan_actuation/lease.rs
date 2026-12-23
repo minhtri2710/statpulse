@@ -110,6 +110,11 @@ impl ActuationLease {
             && now.saturating_duration_since(self.last_heartbeat) >= self.timeout
     }
 
+    /// Nothing is held and no restore is pending, so no deadline is running.
+    pub fn is_idle(&self) -> bool {
+        self.manual_fans.is_empty() && !self.charge_inhibited && self.retry_at.is_none()
+    }
+
     fn heartbeat(&mut self, now: Instant) {
         self.last_heartbeat = now;
     }
