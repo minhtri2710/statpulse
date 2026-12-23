@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Notify};
 
 const APPROVAL_TIMEOUT_SECS: u64 = 115;
 const STALE_SESSION_MS: u64 = 2 * 3_600 * 1_000;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+// Tool inputs and results can be large, but not unbounded.
+const MAX_REQUEST_BYTES: u64 = 32 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentApprovalRequest {
@@ -239,9 +242,10 @@ async fn handle_hook_connection(state: Arc<AgentHooksState>, mut stream: UnixStr
     }
 
     let (reader, mut writer) = stream.split();
-    let mut lines = BufReader::new(reader);
+    let mut lines = BufReader::new(reader.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
-    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+    let read = tokio::time::timeout(REQUEST_TIMEOUT, lines.read_line(&mut line)).await;
+    if !matches!(read, Ok(Ok(1..))) {
         return;
     }
 
@@ -255,10 +259,39 @@ async fn handle_hook_connection(state: Arc<AgentHooksState>, mut stream: UnixStr
         }
     };
 
-    let response = process_hook_envelope(&state, envelope).await;
+    let mut rest = Vec::new();
+    let response = tokio::select! {
+        biased;
+        response = process_hook_envelope(&state, envelope) => response,
+        // The hook process is gone, so nobody can receive a decision.
+        _ = lines.read_to_end(&mut rest) => return,
+    };
     if let Ok(mut json) = serde_json::to_string(&response) {
         json.push('\n');
         let _ = writer.write_all(json.as_bytes()).await;
+    }
+}
+
+// Withdraws an unanswered approval however its request ends: timeout or a
+// vanished client.
+struct PendingGuard<'a> {
+    state: &'a AgentHooksState,
+    req_id: String,
+    session_id: String,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|w| w.request.id != self.req_id);
+        let unanswered = guard.len() != before;
+        drop(guard);
+        if unanswered {
+            self.state
+                .update_session_status(&self.session_id, "working");
+            self.state.notify.notify_waiters();
+        }
     }
 }
 
@@ -347,14 +380,15 @@ async fn process_hook_envelope(
         }
         state.notify.notify_waiters();
 
+        let _pending = PendingGuard {
+            state,
+            req_id,
+            session_id,
+        };
         let decision =
             match tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx).await {
                 Ok(Ok(dec)) => dec,
-                _ => {
-                    let mut guard = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.retain(|w| w.request.id != req_id);
-                    "defer".to_string()
-                }
+                _ => "defer".to_string(),
             };
 
         if decision == "allow" || decision == "deny" {
