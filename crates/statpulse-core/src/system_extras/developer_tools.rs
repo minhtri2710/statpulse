@@ -1407,6 +1407,35 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
             found.push((plist_path, label, program, scope));
         }
     }
+type FileStamp = (u64, u64, i64, i64);
+
+/// First signing authority of `program`. `codesign` runs again only when the
+/// file changed. Authorities are printed from verbosity 2 on.
+fn signing_authority(program: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    static CACHE: Mutex<BTreeMap<String, (FileStamp, Option<String>)>> =
+        Mutex::new(BTreeMap::new());
+    let meta = std::fs::metadata(program).ok()?;
+    let stamp = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((saved, authority)) = guard.get(program) {
+            if *saved == stamp {
+                return authority.clone();
+            }
+        }
+    }
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-dvv", program])
+        .output()
+        .ok()?;
+    let authority = parse_codesign_output(&String::from_utf8_lossy(&output.stderr)).authority;
+    if let Ok(mut guard) = CACHE.lock() {
+        guard.insert(program.to_string(), (stamp, authority.clone()));
+    }
+    authority
+}
+
 
     let loaded_labels: Option<HashSet<String>> =
         cmd_stdout("/bin/launchctl", &["list"]).map(|raw| {
@@ -1426,13 +1455,8 @@ fn collect_launch_agents_uncached() -> Vec<LaunchAgentItem> {
                     if !binary_exists {
                         return (false, None, false);
                     }
-                    let raw = Command::new("/usr/bin/codesign")
-                        .args(["-dv", program])
-                        .output()
-                        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
-                        .unwrap_or_default();
-                    let parsed = parse_codesign_output(&raw);
-                    (parsed.authority.is_some(), parsed.authority, true)
+                    let authority = signing_authority(program);
+                    (authority.is_some(), authority, true)
                 })
             })
             .collect();
