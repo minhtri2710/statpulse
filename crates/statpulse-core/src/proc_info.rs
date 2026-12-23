@@ -296,8 +296,22 @@ pub(crate) fn canonical_process_name_str(comm: &str) -> &str {
             return app_name;
         }
     }
+    if let Some(tool) = versioned_install_name(trimmed) {
+        return tool;
+    }
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
     base.strip_prefix('-').unwrap_or(base)
+}
+
+/// `claude` for `…/claude/versions/2.1.357`: self-updating installs name the
+/// executable after its version, so the tool name is two directories up.
+fn versioned_install_name(path: &str) -> Option<&str> {
+    let (dir, file) = path.rsplit_once('/')?;
+    if !file.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let tool = dir.strip_suffix("/versions")?.rsplit('/').next()?;
+    (!tool.is_empty()).then_some(tool)
 }
 
 pub(crate) fn canonical_process_name(comm: &str) -> String {
@@ -840,6 +854,9 @@ pub(crate) fn pid_path(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn path_file_name(path: &str) -> Option<String> {
+    if let Some(tool) = versioned_install_name(path) {
+        return Some(tool.to_string());
+    }
     Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -873,6 +890,11 @@ pub(crate) fn pid_short_name(pid: u32) -> Option<String> {
     if len > 0 {
         let end = (len as usize).min(buf.len());
         if let Some(name) = cstr_from_bytes(&buf[..end]) {
+            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                if let Some(tool) = pid_path(pid).as_deref().and_then(versioned_install_name) {
+                    return Some(tool.to_string());
+                }
+            }
             return Some(name);
         }
     }
@@ -1127,6 +1149,67 @@ mod tests {
                 "unexpected match for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn versioned_installs_are_named_after_the_tool() {
+        let claude = "/Users/dev/.local/share/claude/versions/2.1.357";
+        assert_eq!(super::canonical_process_name_str(claude), "claude");
+        assert_eq!(classify_ai_agent(claude), Some("Claude Code"));
+        for (path, name) in [
+            ("/Users/dev/.nvm/versions/node/v20.1.0/bin/node", "node"),
+            ("/opt/tool/versions/run", "run"),
+            ("/versions/2.1.357", "2.1.357"),
+            ("2.1.357", "2.1.357"),
+        ] {
+            assert_eq!(super::canonical_process_name_str(path), name, "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libproc_names_resolve_versioned_installs() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("claude/versions");
+        std::fs::create_dir_all(&dir).expect("create versions dir");
+        let exe = dir.join("2.1.357");
+        std::fs::copy(std::env::current_exe().expect("test exe"), &exe).expect("copy test exe");
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "proc_info::tests::versioned_install_child",
+            ])
+            .env("STATPULSE_VERSIONED_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn versioned binary");
+        let pid = child.id();
+        let short = pid_short_name(pid);
+        let port_name = super::pid_short_name_and_system(pid).0;
+        let sampled = list_uid_process_samples()
+            .expect("uid samples")
+            .into_iter()
+            .find(|s| s.pid == pid)
+            .and_then(|s| classify_ai_agent(&s.comm));
+        let parent = pid_ppid_and_comm(pid).and_then(|(_, comm)| classify_ai_agent(&comm));
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(short.as_deref(), Some("claude"));
+        assert_eq!(port_name.as_deref(), Some("claude"));
+        assert_eq!(sampled, Some("Claude Code"));
+        assert_eq!(parent, Some("Claude Code"));
+    }
+
+    #[test]
+    #[ignore = "child process body for libproc_names_resolve_versioned_installs"]
+    fn versioned_install_child() {
+        if std::env::var_os("STATPULSE_VERSIONED_CHILD").is_none() {
+            return;
+        }
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0_u8; 1]);
     }
 
     #[test]
