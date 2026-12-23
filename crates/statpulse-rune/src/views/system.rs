@@ -300,6 +300,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     for (i, cache) in extras.caches.iter().enumerate() {
         let id = cache.id.clone();
+        let label = cache.label.clone();
         let path = cache.path.clone();
         caches_card = caches_card.child(
             row()
@@ -351,7 +352,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             false,
                             Some(palette.bad),
                             palette,
-                            move |s| s.clean_cache(id.clone()),
+                            move |s| s.clean_cache(id.clone(), label.clone()),
                         )),
                 ),
         );
@@ -447,6 +448,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
             let cid = c.id.clone();
             let cid_restart = c.id.clone();
             let cid_logs = c.id.clone();
+            let cname = c.name.clone();
             let cname_logs = c.name.clone();
             containers_card = containers_card.child(
                 row()
@@ -499,7 +501,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 false,
                                 None,
                                 palette,
-                                move |s| s.control_container(cid_restart.clone(), "restart"),
+                                move |s| s.restart_container(cid_restart.clone()),
                             ))
                             .child(action_chip(
                                 format!("sys-cont-{i}-stop"),
@@ -507,7 +509,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 false,
                                 Some(palette.bad),
                                 palette,
-                                move |s| s.control_container(cid.clone(), "stop"),
+                                move |s| s.stop_container(cid.clone(), cname.clone()),
                             )),
                     ),
             );

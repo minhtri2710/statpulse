@@ -71,6 +71,9 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
                 }
             }
         }),
+        Some(Action::QuickSwitch(id @ QuickSwitchId::EmptyTrash)) => {
+            present(state, AppTab::System, move |s| s.execute_quick_switch(id));
+        }
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),
         Some(Action::ChargeTopUp) => state.spawn_rt(|rt| rt.charge_top_up()),
         Some(Action::PowerMode(mode)) => state.spawn_rt(move |rt| rt.change_power_mode(mode)),

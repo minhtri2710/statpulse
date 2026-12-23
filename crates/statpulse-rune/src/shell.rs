@@ -72,6 +72,16 @@ enum PendingAction {
     },
     CleanOrphans,
     DustBlast,
+    EmptyTrash,
+    CleanStaleCaches,
+    CleanCache {
+        id: String,
+        label: String,
+    },
+    StopContainer {
+        id: String,
+        name: String,
+    },
 }
 
 impl AppState {
@@ -288,6 +298,10 @@ impl AppState {
     }
 
     pub fn execute_quick_switch(&mut self, id: QuickSwitchId) {
+        if id == QuickSwitchId::EmptyTrash {
+            self.open_pending_action(PendingAction::EmptyTrash);
+            return;
+        }
         self.spawn_rt(move |rt| rt.execute_quick_switch(id));
     }
 
@@ -300,12 +314,14 @@ impl AppState {
     }
 
     pub fn clean_stale_caches(&mut self) {
-        self.spawn_rt(|rt| rt.clean_stale_caches());
+        self.open_pending_action(PendingAction::CleanStaleCaches);
     }
 
-    pub fn clean_cache(&mut self, id: impl Into<String>) {
-        let id = id.into();
-        self.spawn_rt(move |rt| rt.clean_cache(&id));
+    pub fn clean_cache(&mut self, id: impl Into<String>, label: impl Into<String>) {
+        self.open_pending_action(PendingAction::CleanCache {
+            id: id.into(),
+            label: label.into(),
+        });
     }
 
     pub fn reveal_in_finder(&mut self, path: impl Into<String>) {
@@ -313,9 +329,16 @@ impl AppState {
         self.spawn_rt(move |rt| rt.reveal_in_finder(&path));
     }
 
-    pub fn control_container(&mut self, id: impl Into<String>, action: &'static str) {
+    pub fn restart_container(&mut self, id: impl Into<String>) {
         let id = id.into();
-        self.spawn_rt(move |rt| rt.control_container(&id, action));
+        self.spawn_rt(move |rt| rt.control_container(&id, "restart"));
+    }
+
+    pub fn stop_container(&mut self, id: impl Into<String>, name: impl Into<String>) {
+        self.open_pending_action(PendingAction::StopContainer {
+            id: id.into(),
+            name: name.into(),
+        });
     }
 
     pub fn toggle_launch_agent(&mut self, plist_path: impl Into<String>, enable: bool) {
@@ -357,6 +380,16 @@ impl AppState {
             }
             Some(PendingAction::CleanOrphans) => self.run_maintenance("maint_cleanup_orphans"),
             Some(PendingAction::DustBlast) => self.spawn_rt(|rt| rt.start_dust_blast()),
+            Some(PendingAction::EmptyTrash) => {
+                self.spawn_rt(|rt| rt.execute_quick_switch(QuickSwitchId::EmptyTrash));
+            }
+            Some(PendingAction::CleanStaleCaches) => self.spawn_rt(|rt| rt.clean_stale_caches()),
+            Some(PendingAction::CleanCache { id, .. }) => {
+                self.spawn_rt(move |rt| rt.clean_cache(&id));
+            }
+            Some(PendingAction::StopContainer { id, .. }) => {
+                self.spawn_rt(move |rt| rt.control_container(&id, "stop"));
+            }
             Some(PendingAction::StopProcess { target: None, .. }) | None => {}
         }
     }
@@ -1660,6 +1693,27 @@ fn render_action_confirmation(action: &PendingAction, palette: &LookPalette) -> 
             "Fans will run at maximum speed for 15 seconds. You can stop the blast early.".into(),
             "Start Dust Blast",
         ),
+        PendingAction::EmptyTrash => (
+            "Empty Trash?".into(),
+            "Everything in the Trash will be permanently deleted. This cannot be undone.".into(),
+            "Empty Trash",
+        ),
+        PendingAction::CleanStaleCaches => (
+            "Clean stale caches?".into(),
+            "Developer caches older than 14 days will be deleted. Your tools rebuild them when needed."
+                .into(),
+            "Clean Caches",
+        ),
+        PendingAction::CleanCache { label, .. } => (
+            format!("Clean {label}?"),
+            "This cache will be deleted. Your tools rebuild it when needed.".into(),
+            "Clean Cache",
+        ),
+        PendingAction::StopContainer { name, .. } => (
+            format!("Stop {name}?"),
+            "Apps that use this container will lose their connection.".into(),
+            "Stop Container",
+        ),
     };
     views::card("action-confirmation", palette)
         .role("alertdialog")
@@ -2011,6 +2065,66 @@ mod ux_tests {
             assert_eq!(rt.state.active_tab, AppTab::Ports);
             assert_eq!(rt.state.ports_filter, PortsFilter::Exposed);
         }
+    }
+
+    #[test]
+    fn destructive_system_actions_wait_for_confirmation() {
+        let size = (460.0, 2400.0);
+        type Expected = fn(&PendingAction) -> bool;
+        let cases: [(&str, Expected); 4] = [
+            ("sw-trash", |a| matches!(a, PendingAction::EmptyTrash)),
+            ("sys-clean-stale", |a| {
+                matches!(a, PendingAction::CleanStaleCaches)
+            }),
+            ("sys-cache-1-clean", |a| {
+                matches!(a, PendingAction::CleanCache { id, label }
+                    if id == "derived" && label == "Xcode DerivedData")
+            }),
+            ("sys-cont-0-stop", |a| {
+                matches!(a, PendingAction::StopContainer { id, name }
+                    if id == "c1a2b3" && name == "postgres-dev")
+            }),
+        ];
+        for (button, expected) in cases {
+            let app = App::new(AppSpec {
+                on_key: Some(on_key),
+                ..AppSpec::new(
+                    "StatPulse",
+                    size,
+                    || AppState::new(None, headless_fixture(), true),
+                    view,
+                )
+            })
+            .init(|| {
+                let mut s = AppState::new(None, headless_fixture(), true);
+                s.active_tab = AppTab::System;
+                s
+            });
+            let mut rt = app.headless_runtime(size, Env::default());
+            rt.frame(0.0);
+            rt.click(button);
+            rt.frame(0.1);
+            assert!(
+                rt.state.pending_action.as_ref().is_some_and(expected),
+                "{button}"
+            );
+            assert_eq!(rt.presented_focus_key(), Some("action-cancel"), "{button}");
+            rt.click("action-cancel");
+            rt.frame(0.2);
+            assert!(rt.state.pending_action.is_none(), "{button}");
+        }
+    }
+
+    #[test]
+    fn a_link_cannot_empty_the_trash_without_confirmation() {
+        let mut state = AppState::new(None, headless_fixture(), true);
+        let mut tx = Tx::default();
+        crate::deep_link::open(&mut state, "statpulse://quick-switch/empty_trash", &mut tx);
+        assert_eq!(state.active_tab, AppTab::System);
+        assert!(matches!(
+            state.pending_action,
+            Some(PendingAction::EmptyTrash)
+        ));
     }
 
     #[test]

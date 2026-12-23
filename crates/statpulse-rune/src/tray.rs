@@ -421,16 +421,14 @@ pub fn handle_tray_event(
                     let _ = rt.select_thermal_mode(mode);
                 });
             }
-            "fan_dust_blast" | "maint_cleanup_orphans" => {
+            "fan_dust_blast" | "maint_cleanup_orphans" | "empty_trash" => {
                 if !app_handle.is_visible() {
                     toggle_popover_window(runtime, app_handle, tray_slot);
                 }
-                app_handle.update(move |s, _| {
-                    if id == "fan_dust_blast" {
-                        s.start_dust_blast();
-                    } else {
-                        s.cleanup_orphaned_dev_servers();
-                    }
+                app_handle.update(move |s, _| match id.as_str() {
+                    "fan_dust_blast" => s.start_dust_blast(),
+                    "empty_trash" => s.execute_quick_switch(QuickSwitchId::EmptyTrash),
+                    _ => s.cleanup_orphaned_dev_servers(),
                 });
             }
             "fan_dust_blast_stop" => {
@@ -466,8 +464,7 @@ pub fn handle_tray_event(
             "toggle_dark_mode"
             | "toggle_hidden_files"
             | "toggle_desktop_icons"
-            | "clear_clipboard"
-            | "empty_trash" => {
+            | "clear_clipboard" => {
                 if let Some(switch_id) = QuickSwitchId::from_id(&id) {
                     let rt = runtime.clone();
                     std::thread::spawn(move || {
