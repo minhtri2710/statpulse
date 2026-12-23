@@ -3379,6 +3379,14 @@ impl StatPulseRuntime {
         let Some(slot) = self.tray_slot.lock().unwrap().clone() else {
             return;
         };
+        if self.layout_density() == LayoutDensity::DynamicIsland {
+            let previous = slot.lock().unwrap().take();
+            self.last_tray_icon_hash.store(0, Ordering::SeqCst);
+            *self.last_tray_title.lock().unwrap() = None;
+            *self.last_island_tray_key.lock().unwrap() = None;
+            drop(previous);
+            return;
+        }
         let tray = match tray::build_tray(self, app, &slot) {
             Ok(tray) => tray,
             Err(error) => {

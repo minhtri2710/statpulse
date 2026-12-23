@@ -206,14 +206,14 @@ fn main() {
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     if let Some(rt) = &runtime {
         let handle = app.handle();
-        let mut tray_ready = false;
-        match tray::build_tray(rt, handle.clone(), &tray_slot) {
-            Ok(tray) => {
-                *tray_slot.lock().unwrap() = Some(tray);
-                tray_ready = true;
-            }
-            Err(err) => {
-                eprintln!("statpulse-rune: tray unavailable: {err}");
+        let mut tray_ready = true;
+        if initial_live.preferences.layout_density != LayoutDensity::DynamicIsland {
+            match tray::build_tray(rt, handle.clone(), &tray_slot) {
+                Ok(tray) => *tray_slot.lock().unwrap() = Some(tray),
+                Err(err) => {
+                    eprintln!("statpulse-rune: tray unavailable: {err}");
+                    tray_ready = false;
+                }
             }
         }
         rt.attach_ui(handle.clone(), tray_slot.clone());
