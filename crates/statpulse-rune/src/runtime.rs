@@ -1211,6 +1211,7 @@ fn externally_changed<T: PartialEq>(
 
 struct RuntimeHistory {
     path: std::path::PathBuf,
+    order: SampleOrder,
     state: Mutex<(HistoryWrites, TelemetryHistoryStore)>,
 }
 
@@ -1231,6 +1232,7 @@ impl RuntimeHistory {
         };
         Self {
             path,
+            order: SampleOrder::default(),
             state: Mutex::new((writes, TelemetryHistoryStore::new(persist_path))),
         }
     }
@@ -1247,6 +1249,23 @@ impl RuntimeHistory {
 
     fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
         self.state.lock().unwrap().1.get_payload(window)
+    }
+
+    /// Numbers the payload under the state lock, in the order the history changed.
+    fn ordered_payload(&self, window: &str) -> (u64, TelemetryHistoryPayload) {
+        let state = self.state.lock().unwrap();
+        self.order.sample(|| state.1.get_payload(window))
+    }
+
+    /// Drops a payload for a window no longer selected, or older than the one shown.
+    fn publish(&self, live: &mut LiveData, (sample, payload): (u64, TelemetryHistoryPayload)) {
+        if live.history_window != payload.window || !self.order.publish(sample) {
+            return;
+        }
+        live.history_samples = payload.samples;
+        live.history_comparison = payload.comparison;
+        live.recording_active = payload.recording_active;
+        live.active_recording_samples = payload.active_recording_samples;
     }
 
     fn record_sample(&self, sample: HistorySample) {
@@ -2055,7 +2074,7 @@ impl StatPulseRuntime {
 
         let history_payload = history_window
             .as_deref()
-            .map(|window| self.history.get_payload(window));
+            .map(|window| self.history.ordered_payload(window));
 
         {
             let mut live = self.live.lock().unwrap();
@@ -2090,8 +2109,8 @@ impl StatPulseRuntime {
             if let Some(extras) = extras {
                 self.samples.publish_extras(&mut live, extras);
             }
-            if let (Some(window), Some(payload)) = (history_window, history_payload) {
-                apply_history_payload(&mut live, &window, payload);
+            if let Some(payload) = history_payload {
+                self.history.publish(&mut live, payload);
             }
             live.agent_hooks = self.hooks_state.status();
             if let Some(ports) = ports_update {
@@ -2160,7 +2179,7 @@ impl StatPulseRuntime {
         });
         let history_payload = plan
             .collect_history_payload
-            .then(|| self.history.get_payload(&history_window));
+            .then(|| self.history.ordered_payload(&history_window));
         {
             let mut live = self.live.lock().unwrap();
             if self.samples.telemetry.publish(sample) {
@@ -2169,7 +2188,7 @@ impl StatPulseRuntime {
             }
             self.samples.publish_extras(&mut live, extras);
             if let Some(payload) = history_payload {
-                apply_history_payload(&mut live, &history_window, payload);
+                self.history.publish(&mut live, payload);
             }
             if let Some(ports) = ports_update {
                 self.samples.publish_ports(&mut live, ports);
@@ -2470,16 +2489,16 @@ impl StatPulseRuntime {
         self.push_live_to_ui();
     }
 
-    pub fn set_history_window(&self, window: &str) {
-        let payload = self.history.get_payload(window);
-        {
-            let mut live = self.live.lock().unwrap();
-            live.history_window = payload.window;
-            live.history_samples = payload.samples;
-            live.history_comparison = payload.comparison;
-            live.recording_active = payload.recording_active;
-            live.active_recording_samples = payload.active_recording_samples;
-        }
+    /// Call on the UI thread, so selections apply in the order they were made.
+    pub fn select_history_window(&self, window: &str) {
+        self.live.lock().unwrap().history_window = window.into();
+    }
+
+    pub fn refresh_history(&self) {
+        let window = self.live.lock().unwrap().history_window.clone();
+        let payload = self.history.ordered_payload(&window);
+        self.history
+            .publish(&mut self.live.lock().unwrap(), payload);
         self.push_live_to_ui();
     }
 
@@ -2488,18 +2507,12 @@ impl StatPulseRuntime {
         let Some(payload) = self.history.toggle_recording(!active) else {
             return;
         };
-        {
-            let mut live = self.live.lock().unwrap();
-            live.history_comparison = payload.comparison;
-            live.recording_active = payload.recording_active;
-            live.active_recording_samples = payload.active_recording_samples;
-            live.status_message = Some(if payload.recording_active {
-                "Recording telemetry session".into()
-            } else {
-                "Stopped telemetry recording".into()
-            });
-        }
-        self.push_live_to_ui();
+        self.live.lock().unwrap().status_message = Some(if payload.recording_active {
+            "Recording telemetry session".into()
+        } else {
+            "Stopped telemetry recording".into()
+        });
+        self.refresh_history();
     }
 
     pub fn export_history_csv(&self) {
@@ -3242,8 +3255,7 @@ impl StatPulseRuntime {
     pub fn accept_history_handoff(&self) {
         self.history.accept_handoff();
         agent_hooks::spawn_hook_server(self.hooks_state.clone(), self.tokio.handle());
-        let window = self.live.lock().unwrap().history_window.clone();
-        self.set_history_window(&window);
+        self.refresh_history();
     }
 
     fn show_install_failure(&self, error: String) {
@@ -3447,17 +3459,6 @@ impl StatPulseRuntime {
             || *self.last_collapsed_pill_key.lock().unwrap()
                 != Some(island::collapsed_pill_key(live, alert))
     }
-}
-
-/// Drops a payload built for a window the user has since switched away from.
-fn apply_history_payload(live: &mut LiveData, window: &str, payload: TelemetryHistoryPayload) {
-    if live.history_window != window {
-        return;
-    }
-    live.history_samples = payload.samples;
-    live.history_comparison = payload.comparison;
-    live.recording_active = payload.recording_active;
-    live.active_recording_samples = payload.active_recording_samples;
 }
 
 pub(crate) fn trim_live_data_to_pill(live: &mut LiveData) {
@@ -3896,10 +3897,24 @@ mod tests {
         live.history_window = "1h".into();
         let shown = live.history_samples.len();
         assert!(shown > 0);
-        apply_history_payload(&mut live, "2m", history.get_payload("2m"));
+        history.publish(&mut live, history.ordered_payload("2m"));
         assert_eq!(live.history_samples.len(), shown);
-        apply_history_payload(&mut live, "1h", history.get_payload("1h"));
+        history.publish(&mut live, history.ordered_payload("1h"));
         assert!(live.history_samples.is_empty());
+    }
+
+    #[test]
+    fn a_payload_from_before_a_recording_change_never_replaces_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = RuntimeHistory::new(dir.path().join("history.json"), false);
+        let mut live = headless_fixture();
+        let window = live.history_window.clone();
+        let stale = history.ordered_payload(&window);
+        history.toggle_recording(true).unwrap();
+        history.publish(&mut live, history.ordered_payload(&window));
+        assert!(live.recording_active);
+        history.publish(&mut live, stale);
+        assert!(live.recording_active);
     }
 
     #[test]

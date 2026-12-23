@@ -219,7 +219,10 @@ impl AppState {
 
     pub fn set_history_window(&mut self, window: &'static str) {
         self.live.history_window = window.into();
-        self.spawn_rt(move |rt| rt.set_history_window(window));
+        if let Some(rt) = &self.runtime {
+            rt.select_history_window(window);
+        }
+        self.spawn_rt(|rt| rt.refresh_history());
     }
 
     pub fn toggle_recording(&mut self) {
