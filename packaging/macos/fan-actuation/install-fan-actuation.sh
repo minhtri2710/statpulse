@@ -19,9 +19,11 @@ had_plist=false
 
 rollback() {
   /bin/launchctl bootout "system/$label" 2>/dev/null || true
-  /bin/rm -f "$destination_helper" "$destination_plist"
-  if $had_helper && [ -e "$backup_dir/helper" ]; then /bin/mv "$backup_dir/helper" "$destination_helper"; fi
-  if $had_plist && [ -e "$backup_dir/service.plist" ]; then /bin/mv "$backup_dir/service.plist" "$destination_plist"; fi
+  # Without a backup, an existing file is still the previous installation.
+  if [ -e "$backup_dir/helper" ]; then /bin/mv -f "$backup_dir/helper" "$destination_helper"
+  elif ! $had_helper; then /bin/rm -f "$destination_helper"; fi
+  if [ -e "$backup_dir/service.plist" ]; then /bin/mv -f "$backup_dir/service.plist" "$destination_plist"
+  elif ! $had_plist; then /bin/rm -f "$destination_plist"; fi
   if $had_plist; then
     /bin/launchctl enable "system/$label" 2>/dev/null || true
     /bin/launchctl bootstrap system "$destination_plist" 2>/dev/null || true
@@ -75,6 +77,8 @@ fi
 /usr/bin/xattr -c "$staging_dir/helper" "$staging_dir/service.plist"
 /usr/bin/plutil -lint "$staging_dir/service.plist" >/dev/null
 
+if [ -e "$destination_helper" ]; then had_helper=true; fi
+if [ -e "$destination_plist" ]; then had_plist=true; fi
 mutation_started=true
 
 # Ensure service is enabled and stop any running instance
@@ -92,14 +96,8 @@ done
 
 mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
 
-if [ -e "$destination_helper" ]; then
-  /bin/mv "$destination_helper" "$backup_dir/helper"
-  had_helper=true
-fi
-if [ -e "$destination_plist" ]; then
-  /bin/mv "$destination_plist" "$backup_dir/service.plist"
-  had_plist=true
-fi
+if $had_helper; then /bin/mv "$destination_helper" "$backup_dir/helper"; fi
+if $had_plist; then /bin/mv "$destination_plist" "$backup_dir/service.plist"; fi
 
 /bin/mv "$staging_dir/helper" "$destination_helper"
 /bin/mv "$staging_dir/service.plist" "$destination_plist"
