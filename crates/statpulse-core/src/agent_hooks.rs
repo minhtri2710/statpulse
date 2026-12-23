@@ -702,7 +702,7 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let connection = tokio::spawn(handle_hook_connection(Arc::clone(&state), server));
         client
-            .write_all(b"{\"source\":\"claude-code\",\"payload\":{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"gone\"}}\n")
+            .write_all(b"{\"source\":\"claude-code\",\"payload\":{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"gone\",\"cwd\":\"/Users/dev/project\"}}\n")
             .await
             .unwrap();
         for _ in 0..100 {
