@@ -204,7 +204,9 @@ impl AppState {
     }
 
     pub fn trigger_refresh(&mut self) {
-        self.spawn_rt(|rt| rt.refresh_now());
+        if let Some(rt) = &self.runtime {
+            rt.refresh_in_background();
+        }
     }
 
     pub fn start_dust_blast(&mut self) {

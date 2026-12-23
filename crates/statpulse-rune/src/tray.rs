@@ -566,10 +566,7 @@ pub(crate) fn toggle_popover_window(
         }
         app_handle.update(|state, _| state.set_tab(state.active_tab));
         app_handle.open();
-        let rt = runtime.clone();
-        std::thread::spawn(move || {
-            rt.refresh_now();
-        });
+        runtime.refresh_in_background();
     }
 }
 
