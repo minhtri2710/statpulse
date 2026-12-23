@@ -444,3 +444,29 @@ mod row_identity_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod rule_editor_tests {
+    use crate::navigation::AppTab;
+    use crate::runtime::headless_fixture;
+    use crate::shell::{self, AppState};
+    use rune::{App, AppSpec, Env};
+
+    #[test]
+    fn deleting_the_rule_being_edited_closes_the_editor() {
+        const SIZE: (f32, f32) = (460.0, 4000.0);
+        fn init() -> AppState {
+            let mut state = AppState::new(None, headless_fixture(), true);
+            state.active_tab = AppTab::Fans;
+            state.rule_editing_id = Some(state.live.policy_settings.rules[0].id.clone());
+            state.rule_editor_open = true;
+            state
+        }
+        let app = App::new(AppSpec::new("StatPulse", SIZE, init, shell::view)).init(init);
+        let mut rt = app.headless_runtime(SIZE, Env::default());
+        rt.frame(0.0);
+        rt.click("fans-rule-0-del");
+        assert!(!rt.state.rule_editor_open);
+        assert!(rt.state.rule_editing_id.is_none());
+    }
+}

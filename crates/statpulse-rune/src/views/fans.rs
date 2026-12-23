@@ -91,6 +91,46 @@ pub fn validate_rule_bounds(
     Ok(())
 }
 
+/// The rule the editor saves. Editing keeps the rule's id and whether it is on; a new rule
+/// gets an id no other rule has, so saving it cannot replace one.
+fn editor_rule(
+    rules: &[ThermalRule],
+    editing: Option<String>,
+    name: &str,
+    target: ThermalTarget,
+    (low_celsius, high_celsius): (f64, f64),
+    (min_fan_percent, max_fan_percent): (u8, u8),
+) -> ThermalRule {
+    let active = editing
+        .as_ref()
+        .and_then(|id| rules.iter().find(|r| &r.id == id))
+        .is_none_or(|r| r.active);
+    let id = editing.unwrap_or_else(|| {
+        let base = format!("rule-{}", name.to_lowercase().replace(' ', "-"));
+        let mut id = base.clone();
+        let mut n = 2;
+        while rules.iter().any(|r| r.id == id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        id
+    });
+    ThermalRule {
+        id,
+        name: if name.is_empty() {
+            "Custom Rule".into()
+        } else {
+            name.into()
+        },
+        target,
+        low_celsius,
+        high_celsius,
+        min_fan_percent,
+        max_fan_percent,
+        active,
+    }
+}
+
 pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let unit = data.preferences.temperature_unit;
     let mode = &data.policy_settings.mode;
@@ -689,24 +729,15 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                                 )
                                 .is_ok()
                                 {
-                                    let name = s.rule_name_edit.text.trim().to_string();
-                                    let id = s.rule_editing_id.take().unwrap_or_else(|| {
-                                        format!("rule-{}", name.to_lowercase().replace(' ', "-"))
-                                    });
-                                    let rule = ThermalRule {
-                                        id,
-                                        name: if name.is_empty() {
-                                            "Custom Rule".into()
-                                        } else {
-                                            name
-                                        },
-                                        target: s.rule_target.clone(),
-                                        low_celsius: s.rule_low_c,
-                                        high_celsius: s.rule_high_c,
-                                        min_fan_percent: s.rule_min_pct,
-                                        max_fan_percent: s.rule_max_pct,
-                                        active: true,
-                                    };
+                                    let editing = s.rule_editing_id.take();
+                                    let rule = editor_rule(
+                                        &s.live.policy_settings.rules,
+                                        editing,
+                                        s.rule_name_edit.text.trim(),
+                                        s.rule_target.clone(),
+                                        (s.rule_low_c, s.rule_high_c),
+                                        (s.rule_min_pct, s.rule_max_pct),
+                                    );
                                     s.upsert_thermal_rule(rule);
                                     s.rule_editor_open = false;
                                 }
@@ -794,7 +825,13 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                             false,
                             Some(palette.bad),
                             palette,
-                            move |s| s.delete_thermal_rule(rule_id.clone()),
+                            move |s| {
+                                if s.rule_editing_id.as_deref() == Some(rule_id.as_str()) {
+                                    s.rule_editing_id = None;
+                                    s.rule_editor_open = false;
+                                }
+                                s.delete_thermal_rule(rule_id.clone());
+                            },
                         )),
                 ),
         ));
@@ -885,6 +922,41 @@ mod tests {
         assert!(validate_rule_bounds(50.0, 80.0, 20, 90).is_ok());
         assert!(validate_rule_bounds(80.0, 80.0, 20, 90).is_err());
         assert!(validate_rule_bounds(50.0, 80.0, 80, 40).is_err());
+    }
+
+    #[test]
+    fn saving_a_new_rule_never_replaces_an_existing_one() {
+        let bounds = ((55.0, 85.0), (25, 100));
+        let mut rules = Vec::new();
+        for name in ["", "", "Build", "build"] {
+            let rule = editor_rule(&rules, None, name, ThermalTarget::Cpu, bounds.0, bounds.1);
+            assert!(rules.iter().all(|r: &ThermalRule| r.id != rule.id));
+            rules.push(rule);
+        }
+    }
+
+    #[test]
+    fn editing_a_disabled_rule_leaves_it_disabled() {
+        let bounds = ((55.0, 85.0), (25, 100));
+        let mut off = editor_rule(
+            &[],
+            None,
+            "Quiet night",
+            ThermalTarget::Cpu,
+            bounds.0,
+            bounds.1,
+        );
+        off.active = false;
+        let saved = editor_rule(
+            std::slice::from_ref(&off),
+            Some(off.id.clone()),
+            "Renamed",
+            ThermalTarget::Gpu,
+            bounds.0,
+            bounds.1,
+        );
+        assert_eq!(saved.id, off.id);
+        assert!(!saved.active);
     }
 
     #[test]
