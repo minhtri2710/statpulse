@@ -1,4 +1,4 @@
-use super::{cmd_stdout, cmd_stdout_within, parse_ps_rows, split_token, PsRow, SwrCache};
+use super::{cmd_stdout, parse_ps_rows, split_token, PsRow, SwrCache};
 use crate::application_preferences::contract::QuickSwitchId;
 use crate::ports::{self, ListeningPort};
 use crate::proc_info::{
@@ -1794,25 +1794,56 @@ fn collect_git_worktrees_uncached() -> Vec<GitWorktreeItem> {
             for chunk in out.chunks_mut(chunk_size) {
                 s.spawn(move || {
                     for wt in chunk {
-                        if let Some(status_raw) = cmd_stdout_within(
-                            "/usr/bin/git",
-                            &[
-                                "--no-optional-locks",
-                                "-C",
-                                &wt.path,
-                                "status",
-                                "--porcelain",
-                            ],
-                            Duration::from_secs(30),
-                        ) {
-                            wt.dirty = !status_raw.trim().is_empty();
-                        }
+                        wt.dirty = worktree_is_dirty(&wt.path).unwrap_or(false);
                     }
                 });
             }
         });
     }
     out
+}
+
+/// Runs git status without running programs that the scanned repository's own config names.
+fn worktree_is_dirty(path: &str) -> Option<bool> {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let mut list = Command::new("/usr/bin/git");
+    list.args(["-C", path, "config", "--show-scope", "--name-only", "-z"])
+        .args(["--get-regexp", r"^filter\..*\.(clean|process)$"])
+        .stderr(std::process::Stdio::null());
+    let (status, raw) = super::run_within(&mut list, LIMIT)?;
+    // Exit code 1 means that no key matched.
+    if !matches!(status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let mut overrides = vec![("core.fsmonitor".to_string(), "false")];
+    let raw = String::from_utf8(raw).ok()?;
+    let mut fields = raw.split('\0');
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        if matches!(scope, "system" | "global") {
+            continue;
+        }
+        let (filter, _) = key.rsplit_once('.')?;
+        overrides.push((format!("{filter}.clean"), ""));
+        overrides.push((format!("{filter}.process"), ""));
+        overrides.push((format!("{filter}.required"), "false"));
+    }
+
+    let mut command = Command::new("/usr/bin/git");
+    // Submodules have their own config, so their contents are not inspected.
+    command
+        .args(["--no-optional-locks", "-C", path, "status", "--porcelain"])
+        .arg("--ignore-submodules=dirty")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_COUNT", overrides.len().to_string())
+        .stderr(std::process::Stdio::null());
+    // Unlike -c, the environment form accepts filter names that contain '='.
+    for (i, (key, value)) in overrides.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{i}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+    }
+    let (status, raw) = super::run_within(&mut command, LIMIT)?;
+    status.success().then_some(!raw.is_empty())
 }
 
 pub fn parse_git_worktree_porcelain(raw: &str, repo_name: &str) -> Vec<GitWorktreeItem> {
@@ -2845,6 +2876,53 @@ mod tests {
         assert!(observed_exit.unwrap().is_none());
     }
     use crate::ports::ListeningPort;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dirty_check_runs_no_program_named_by_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let marker = dir.path().join("ran");
+        let git = |args: &[&str]| {
+            let ok = Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&repo).unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a"), "one\n").unwrap();
+        std::fs::write(repo.join("b"), "one\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "a filter=x\nb filter=p=q\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        let path = repo.to_str().unwrap();
+        assert_eq!(worktree_is_dirty(path), Some(false));
+
+        let program = format!("touch '{}'; cat", marker.display());
+        git(&["config", "core.fsmonitor", &program]);
+        git(&["config", "filter.x.clean", &program]);
+        git(&["config", "filter.x.required", "true"]);
+        git(&["config", "filter.p=q.process", &program]);
+        std::fs::write(repo.join("a"), "two\n").unwrap();
+        std::fs::write(repo.join("b"), "two\n").unwrap();
+        assert_eq!(worktree_is_dirty(path), Some(true));
+        assert!(!marker.exists());
+
+        git(&["status"]);
+        assert!(
+            marker.exists(),
+            "the fixture must run programs in plain git"
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
