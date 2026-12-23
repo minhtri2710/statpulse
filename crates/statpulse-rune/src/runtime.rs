@@ -17,7 +17,9 @@ use statpulse_core::application_preferences::contract::{
     ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences,
     DynamicIslandDisplayMode, KeepAwakeRules, LayoutDensity, QuickSwitchId,
 };
-use statpulse_core::application_preferences::preferences::ApplicationPreferencesModule;
+use statpulse_core::application_preferences::preferences::{
+    self, ApplicationPreferencesModule, PreferencesStore,
+};
 use statpulse_core::awake::{AwakeStatus, KeepAwakeManager, RuleConditions, SleepAssertion};
 use statpulse_core::charge_policy::{self, ChargePolicyRuntime};
 use statpulse_core::clock;
@@ -47,16 +49,19 @@ use statpulse_core::thermal_policy::adapters::ProductionFanActuation;
 use statpulse_core::thermal_policy::contract::{
     ThermalPolicyMode, ThermalPolicySettings, ThermalRule, ThermalTarget,
 };
+use statpulse_core::thermal_policy::settings;
 use statpulse_core::thermal_policy::state::{
-    DirectFanActuationRequest, ThermalPolicyChange, ThermalPolicyState,
+    DirectFanActuationRequest, SettingsStore, ThermalPolicyChange, ThermalPolicyState,
 };
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 const MAX_TRAY_HISTORY_POINTS: usize = 24;
 const DISPLAY_SLEEP_CADENCE_FLOOR_MS: u32 = 4_000;
+const BATTERY_MISSING_GRACE: Duration = Duration::from_secs(15);
 
 fn adaptive_floor_ms(display_asleep_or_locked: bool) -> u32 {
     if display_asleep_or_locked {
@@ -97,6 +102,183 @@ impl VisibleTickPlan {
                 && tab == AppTab::Awake
                 && (tick == 0 || tick.is_multiple_of(4)),
         }
+    }
+}
+
+/// Slow collectors a refresh runs: those the tab shows, plus any whose data is still missing so
+/// the first visit to their tab is not blank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefreshPlan {
+    collect_devices: bool,
+    collect_history_payload: bool,
+    collect_sleep_assertions: bool,
+}
+
+impl RefreshPlan {
+    fn for_tab(tab: AppTab, devices_enabled: bool, live: &LiveData) -> Self {
+        Self {
+            collect_devices: devices_enabled && (tab == AppTab::Devices || live.devices.is_none()),
+            collect_history_payload: matches!(tab, AppTab::Home | AppTab::Fans | AppTab::Network),
+            collect_sleep_assertions: tab == AppTab::Awake || live.awake.assertions.is_empty(),
+        }
+    }
+}
+
+/// Lets one refresh run at a time. Requests made during a run share a single rerun, which
+/// starts after them and so sees the state they asked about.
+#[derive(Default)]
+struct RefreshGate(Mutex<RefreshState>);
+
+#[derive(Default, PartialEq, Eq)]
+enum RefreshState {
+    #[default]
+    Idle,
+    Running,
+    RunAgain,
+}
+
+impl RefreshGate {
+    /// Returns whether the caller must call run_claimed.
+    fn claim(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let idle = *state == RefreshState::Idle;
+        *state = if idle {
+            RefreshState::Running
+        } else {
+            RefreshState::RunAgain
+        };
+        idle
+    }
+
+    fn run_claimed(&self, mut refresh: impl FnMut()) {
+        struct ResetOnPanic<'a>(&'a RefreshGate);
+        impl Drop for ResetOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    *self.0.0.lock().unwrap() = RefreshState::Idle;
+                }
+            }
+        }
+        let _reset = ResetOnPanic(self);
+        loop {
+            refresh();
+            let mut state = self.0.lock().unwrap();
+            if *state == RefreshState::Running {
+                *state = RefreshState::Idle;
+                return;
+            }
+            *state = RefreshState::Running;
+        }
+    }
+}
+
+/// Orders samples by when they started, so a slow one cannot replace newer readings.
+#[derive(Default)]
+struct SampleOrder {
+    started: AtomicU64,
+    published: AtomicU64,
+}
+
+impl SampleOrder {
+    fn start(&self) -> u64 {
+        self.started.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Call with the live lock held.
+    fn publish(&self, sample: u64) -> bool {
+        self.published.fetch_max(sample, Ordering::SeqCst) < sample
+    }
+
+    fn sample<T>(&self, collect: impl FnOnce() -> T) -> (u64, T) {
+        (self.start(), collect())
+    }
+}
+
+/// One order per collector, because a sample does not always run all of them.
+#[derive(Default)]
+struct SampleOrders {
+    telemetry: SampleOrder,
+    extras: SampleOrder,
+    ports: SampleOrder,
+    devices: SampleOrder,
+    assertions: SampleOrder,
+}
+
+impl SampleOrders {
+    fn publish_extras(&self, live: &mut LiveData, (sample, extras): (u64, SystemExtrasSnapshot)) {
+        if self.extras.publish(sample) || live.extras.is_none() {
+            live.extras = Some(extras);
+        }
+    }
+
+    fn publish_ports(&self, live: &mut LiveData, (sample, ports): (u64, Vec<ListeningPort>)) {
+        if self.ports.publish(sample) {
+            live.open_ports_count = ports.len();
+            live.ports = ports;
+        }
+    }
+
+    fn collect_devices(&self) -> (u64, (DevicesSnapshot, String)) {
+        self.devices.sample(|| {
+            (
+                system_extras::collect_devices_snapshot(),
+                system_extras::read_macos_power_mode(),
+            )
+        })
+    }
+
+    fn publish_devices(
+        &self,
+        live: &mut LiveData,
+        (sample, (devices, power_mode)): (u64, (DevicesSnapshot, String)),
+    ) {
+        if self.devices.publish(sample) {
+            live.devices = Some(devices);
+            live.macos_power_mode = power_mode;
+        }
+    }
+
+    /// Reads the status under the live lock, so an older one cannot replace it.
+    fn publish_awake(
+        &self,
+        live: &mut LiveData,
+        awake: &Mutex<KeepAwakeManager>,
+        assertions: Option<(u64, Vec<SleepAssertion>)>,
+    ) {
+        if let Some((sample, assertions)) = assertions
+            && self.assertions.publish(sample)
+        {
+            live.awake.assertions = assertions;
+        }
+        let assertions = std::mem::take(&mut live.awake.assertions);
+        live.awake = awake.lock().unwrap().status_without_assertions(assertions);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UiUpdate {
+    animated: bool,
+    release_heap: bool,
+}
+
+/// The one update waiting for the UI thread. It reads the live data when it runs, so pushes
+/// made before then need no update of their own.
+#[derive(Default)]
+struct PendingUpdate(Mutex<Option<UiUpdate>>);
+
+impl PendingUpdate {
+    /// Returns whether the caller must post an update that calls take.
+    fn request(&self, update: UiUpdate) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        let post = pending.is_none();
+        let merged = pending.get_or_insert_default();
+        merged.animated |= update.animated;
+        merged.release_heap |= update.release_heap;
+        post
+    }
+
+    fn take(&self) -> UiUpdate {
+        self.0.lock().unwrap().take().unwrap_or_default()
     }
 }
 
@@ -957,6 +1139,22 @@ fn release_disabled_charge_hold(
     *runtime = ChargePolicyRuntime::default();
 }
 
+/// A hold cannot be judged without a charge level, and fan heartbeats keep the helper's shared
+/// lease alive, so nothing else would end it.
+fn release_charge_hold_without_battery(
+    runtime: &mut ChargePolicyRuntime,
+    missing_since: &mut Option<Instant>,
+    now: Instant,
+    enable_charging: impl FnOnce() -> Result<(), String>,
+) {
+    let since = *missing_since.get_or_insert(now);
+    if runtime.last_applied_enabled == Some(false)
+        && now.saturating_duration_since(since) >= BATTERY_MISSING_GRACE
+    {
+        release_disabled_charge_hold(runtime, enable_charging);
+    }
+}
+
 fn reevaluate_awake_rules(
     awake: &Mutex<KeepAwakeManager>,
     enabled: bool,
@@ -990,8 +1188,30 @@ fn update_awake_rules(
     awake.lock().unwrap().status()
 }
 
+/// Identifies one version of a profile file; every save replaces the file.
+type FileVersion = (u64, SystemTime);
+
+/// Returns what load reads if the file changed since seen and holds something other than
+/// current: another process, such as the CLI or MCP server, saved it.
+fn externally_changed<T: PartialEq>(
+    path: &std::path::Path,
+    seen: &mut Option<FileVersion>,
+    current: &T,
+    load: impl FnOnce() -> Result<Option<T>, String>,
+) -> Option<T> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let version = (meta.ino(), meta.modified().ok()?);
+    if *seen == Some(version) {
+        return None;
+    }
+    let loaded = load().ok()?;
+    *seen = Some(version);
+    loaded.filter(|next| next != current)
+}
+
 struct RuntimeHistory {
     path: std::path::PathBuf,
+    order: SampleOrder,
     state: Mutex<(HistoryWrites, TelemetryHistoryStore)>,
 }
 
@@ -1012,6 +1232,7 @@ impl RuntimeHistory {
         };
         Self {
             path,
+            order: SampleOrder::default(),
             state: Mutex::new((writes, TelemetryHistoryStore::new(persist_path))),
         }
     }
@@ -1028,6 +1249,23 @@ impl RuntimeHistory {
 
     fn get_payload(&self, window: &str) -> TelemetryHistoryPayload {
         self.state.lock().unwrap().1.get_payload(window)
+    }
+
+    /// Numbers the payload under the state lock, in the order the history changed.
+    fn ordered_payload(&self, window: &str) -> (u64, TelemetryHistoryPayload) {
+        let state = self.state.lock().unwrap();
+        self.order.sample(|| state.1.get_payload(window))
+    }
+
+    /// Drops a payload for a window no longer selected, or older than the one shown.
+    fn publish(&self, live: &mut LiveData, (sample, payload): (u64, TelemetryHistoryPayload)) {
+        if live.history_window != payload.window || !self.order.publish(sample) {
+            return;
+        }
+        live.history_samples = payload.samples;
+        live.history_comparison = payload.comparison;
+        live.recording_active = payload.recording_active;
+        live.active_recording_samples = payload.active_recording_samples;
     }
 
     fn record_sample(&self, sample: HistorySample) {
@@ -1073,6 +1311,9 @@ impl RuntimeHistory {
     }
 }
 
+/// Lock order: publication, then preferences or policy, then the profile file lock, then live,
+/// then awake. A profile import holds the file lock while it takes policy, so every other use of
+/// the profile files must take publication first.
 pub struct StatPulseRuntime {
     pub tokio: tokio::runtime::Runtime,
     publication: Mutex<()>,
@@ -1083,6 +1324,7 @@ pub struct StatPulseRuntime {
     hooks_state: Arc<AgentHooksState>,
     prometheus: PrometheusServerManager,
     charge_runtime: Mutex<ChargePolicyRuntime>,
+    battery_missing_since: Mutex<Option<Instant>>,
     alerts: Mutex<AlertEvaluator>,
     telemetry_interval_tx: watch::Sender<u32>,
     pub live: Arc<Mutex<LiveData>>,
@@ -1099,6 +1341,8 @@ pub struct StatPulseRuntime {
     last_island_alert_id: AtomicU64,
     last_island_approval_count: AtomicUsize,
     last_collapsed_pill_key: Mutex<Option<island::CollapsedPillKey>>,
+    /// Held from reading live data until the tray shows it, so an older look cannot land last.
+    tray_update: Mutex<()>,
     last_island_tray_key: Mutex<Option<statpulse_core::menu_bar::DynamicIslandTrayKey>>,
     app_slot: Mutex<Option<AppHandle<AppState>>>,
     tray_slot: Mutex<Option<Arc<Mutex<Option<Tray>>>>>,
@@ -1111,7 +1355,13 @@ pub struct StatPulseRuntime {
     next_alert_id: AtomicU64,
     focus_epoch: AtomicU64,
     active_tab: AtomicU8,
+    refresh_gate: RefreshGate,
+    samples: SampleOrders,
+    window_update: PendingUpdate,
+    island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
+    preferences_seen: Mutex<Option<FileVersion>>,
+    policy_seen: Mutex<Option<FileVersion>>,
 }
 
 fn extras_sections_for(tab: AppTab, prefs: &ApplicationPreferences) -> ExtrasSections {
@@ -1151,13 +1401,22 @@ fn extras_sections_for(tab: AppTab, prefs: &ApplicationPreferences) -> ExtrasSec
 
 impl StatPulseRuntime {
     pub fn initialize(awaiting_history_handoff: bool) -> Result<Arc<Self>, String> {
+        Self::with_profile(
+            profile_files::default_macos_app_data_dir()?,
+            awaiting_history_handoff,
+        )
+    }
+
+    fn with_profile(
+        app_data_dir: std::path::PathBuf,
+        awaiting_history_handoff: bool,
+    ) -> Result<Arc<Self>, String> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
             .build()
             .map_err(|e| format!("failed to build Tokio runtime: {e}"))?;
 
-        let app_data_dir = profile_files::default_macos_app_data_dir()?;
         let profile_files = ProfileFiles::new(app_data_dir.clone());
         let mut login_item = MacLoginItem::running()?;
         profile_files
@@ -1236,6 +1495,7 @@ impl StatPulseRuntime {
             hooks_state,
             prometheus,
             charge_runtime: Mutex::new(ChargePolicyRuntime::default()),
+            battery_missing_since: Mutex::new(None),
             alerts: Mutex::new(AlertEvaluator::default()),
             telemetry_interval_tx,
             live: Arc::new(Mutex::new(live)),
@@ -1252,6 +1512,7 @@ impl StatPulseRuntime {
             last_island_alert_id: AtomicU64::new(0),
             last_island_approval_count: AtomicUsize::new(0),
             last_collapsed_pill_key: Mutex::new(None),
+            tray_update: Mutex::new(()),
             last_island_tray_key: Mutex::new(None),
             app_slot: Mutex::new(None),
             tray_slot: Mutex::new(None),
@@ -1264,7 +1525,13 @@ impl StatPulseRuntime {
             next_alert_id: AtomicU64::new(1),
             focus_epoch: AtomicU64::new(0),
             active_tab: AtomicU8::new(AppTab::Home.to_index()),
+            refresh_gate: RefreshGate::default(),
+            samples: SampleOrders::default(),
+            window_update: PendingUpdate::default(),
+            island_update: PendingUpdate::default(),
             app_data_dir,
+            preferences_seen: Mutex::new(None),
+            policy_seen: Mutex::new(None),
         }))
     }
 
@@ -1324,15 +1591,6 @@ impl StatPulseRuntime {
                 overlay.hide();
             }
         }
-    }
-
-    fn collapsed_island_canvas_size(&self, data: &LiveData, alert_active: bool) -> (f32, f32) {
-        island::overlay_canvas_size(
-            false,
-            true,
-            alert_active,
-            !data.agent_hooks.pending_approvals.is_empty(),
-        )
     }
 
     pub fn is_island_expanding(&self) -> bool {
@@ -1451,17 +1709,7 @@ impl StatPulseRuntime {
             }
             runtime.island_collapsing.store(false, Ordering::SeqCst);
             runtime.trim_collapsed_memory();
-            let data = runtime.snapshot_live();
-            let alert_active = runtime.island_alert.lock().unwrap().is_some();
-            let size = runtime.collapsed_island_canvas_size(&data, alert_active);
-            if let Some(overlay) = runtime.island_slot.lock().unwrap().clone() {
-                runtime.resize_island_if_needed(&overlay, size);
-                runtime.set_island_input_if_needed(
-                    &overlay,
-                    island::overlay_input_for_expanded(false),
-                );
-            }
-            runtime.sync_island_owned_with_opts(data, true, true);
+            runtime.sync_island(true, true);
         });
     }
 
@@ -1493,12 +1741,12 @@ impl StatPulseRuntime {
         *self.last_island_display.lock().unwrap() = None;
         *self.last_island_visible.lock().unwrap() = None;
         *self.last_collapsed_pill_key.lock().unwrap() = None;
+        self.island_update.take();
         self.island_expanding.store(false, Ordering::SeqCst);
         self.island_collapsing.store(false, Ordering::SeqCst);
         self.island_animating_until_ms.store(0, Ordering::Relaxed);
         self.island_transition_epoch.fetch_add(1, Ordering::SeqCst);
-        let data = self.snapshot_live();
-        self.sync_island(&data);
+        self.sync_island(false, false);
     }
 
     pub fn collapse_island(&self) {
@@ -1529,23 +1777,13 @@ impl StatPulseRuntime {
             app.update(move |state, _| navigate(state));
             self.window_visible.store(true, Ordering::SeqCst);
             app.open();
-            let rt = self.clone();
-            std::thread::spawn(move || rt.refresh_now());
+            self.refresh_in_background();
         }
     }
 
     pub fn clear_island_alert(&self) {
         *self.island_alert.lock().unwrap() = None;
-        let data = self.snapshot_live();
-        self.sync_island(&data);
-    }
-
-    fn sync_island(&self, data: &LiveData) {
-        self.sync_island_owned(data.clone());
-    }
-
-    fn sync_island_owned(&self, data: LiveData) {
-        self.sync_island_owned_with_opts(data, false, false);
+        self.sync_island(false, false);
     }
 
     fn current_island_alert(&self) -> Option<IslandAlert> {
@@ -1557,7 +1795,7 @@ impl StatPulseRuntime {
         guard.clone()
     }
 
-    fn sync_island_owned_with_opts(&self, data: LiveData, force: bool, release_heap: bool) {
+    fn sync_island(&self, force: bool, release_heap: bool) {
         let alert_opt = self.current_island_alert();
 
         let guard = self.island_slot.lock().unwrap();
@@ -1565,13 +1803,20 @@ impl StatPulseRuntime {
             return;
         };
 
+        let (layout, display, approval_count) = {
+            let live = self.live.lock().unwrap();
+            (
+                live.preferences.layout_density,
+                live.preferences.dynamic_island_display,
+                live.agent_hooks.pending_approvals.len(),
+            )
+        };
         let alert_id = alert_opt.as_ref().map(|a| a.id).unwrap_or(0);
-        let approval_count = data.agent_hooks.pending_approvals.len();
         let alert_or_approval_changed = self.last_island_alert_id.load(Ordering::Relaxed)
             != alert_id
             || self.last_island_approval_count.load(Ordering::Relaxed) != approval_count;
 
-        if data.preferences.layout_density == LayoutDensity::DynamicIsland {
+        if layout == LayoutDensity::DynamicIsland {
             if !force
                 && !alert_or_approval_changed
                 && clock::now_unix_ms() < self.island_animating_until_ms.load(Ordering::Relaxed)
@@ -1582,27 +1827,44 @@ impl StatPulseRuntime {
             self.last_island_alert_id.store(alert_id, Ordering::Relaxed);
             self.last_island_approval_count
                 .store(approval_count, Ordering::Relaxed);
-            self.set_island_display_if_needed(overlay, data.preferences.dynamic_island_display);
+            self.set_island_display_if_needed(overlay, display);
             let steady_collapsed = !self.island_expanded.load(Ordering::SeqCst)
                 && !self.island_collapsing.load(Ordering::SeqCst)
                 && !self.island_expanding.load(Ordering::SeqCst);
             if steady_collapsed {
-                let size = self.collapsed_island_canvas_size(&data, alert_opt.is_some());
+                let size = island::overlay_canvas_size(
+                    false,
+                    true,
+                    alert_opt.is_some(),
+                    approval_count > 0,
+                );
                 self.resize_island_if_needed(overlay, size);
                 self.set_island_input_if_needed(overlay, island::overlay_input_for_expanded(false));
-                *self.last_collapsed_pill_key.lock().unwrap() =
-                    Some(island::collapsed_pill_key(&data, alert_opt.as_ref()));
             }
-            overlay.update(move |st, tx| {
-                if !alert_or_approval_changed {
-                    tx.instant();
-                }
-                st.live = data;
-                st.island_alert = alert_opt;
-                if release_heap {
-                    statpulse_core::macos_bridge::release_heap_pressure();
-                }
-            });
+            if self.island_update.request(UiUpdate {
+                animated: alert_or_approval_changed,
+                release_heap,
+            }) {
+                overlay.update_if(|st, tx| {
+                    let Some(rt) = st.runtime.clone() else {
+                        return false;
+                    };
+                    let update = rt.island_update.take();
+                    if !update.animated {
+                        tx.instant();
+                    }
+                    st.live = rt.snapshot_live();
+                    st.island_alert = rt.current_island_alert();
+                    *rt.last_collapsed_pill_key.lock().unwrap() = Some(island::collapsed_pill_key(
+                        &st.live,
+                        st.island_alert.as_ref(),
+                    ));
+                    if update.release_heap {
+                        statpulse_core::macos_bridge::release_heap_pressure();
+                    }
+                    true
+                });
+            }
             self.set_island_visible_if_needed(overlay, true);
         } else {
             *self.last_collapsed_pill_key.lock().unwrap() = None;
@@ -1663,6 +1925,10 @@ impl StatPulseRuntime {
     }
 
     fn sample_tick(&self, tick: u64, push_ui: bool) {
+        if tick.is_multiple_of(4) {
+            self.adopt_external_settings();
+        }
+        let sample = self.samples.telemetry.start();
         let win_visible = self.window_visible.load(Ordering::Relaxed)
             || self.island_expanded.load(Ordering::Relaxed);
         let prefs = self.preferences.lock().unwrap().current();
@@ -1674,33 +1940,51 @@ impl StatPulseRuntime {
         let need_rusage = win_visible && prefs.enabled_features.apps && tab == AppTab::Apps;
 
         let snapshot = statpulse_core::tray_telemetry_snapshot_scoped(need_procs, need_rusage);
-        let policy_settings = if prefs.enabled_features.fans {
+        if prefs.enabled_features.fans {
             let mut policy = self.policy.lock().unwrap();
             policy.apply_auto_thermal_triggers(&prefs.auto_thermal, &snapshot);
             let _ = policy.process_snapshot(&snapshot);
-            policy.current()
-        } else {
-            self.policy.lock().unwrap().current()
-        };
+        }
 
         if let Ok(mut charge) = self.charge_runtime.lock() {
             if !prefs.enabled_features.devices {
                 release_disabled_charge_hold(&mut charge, || client::set_charging_enabled(true));
-            } else if let Availability::Available { value } = &snapshot.battery
-                && periodic_charge_policy_active(&prefs.charge_limit, &charge)
-            {
-                charge_policy::enforce_charge_policy(&prefs.charge_limit, value, &mut charge);
+            } else {
+                let mut missing_since = self.battery_missing_since.lock().unwrap();
+                match &snapshot.battery {
+                    Availability::Available { value } if value.charge_percent.is_some() => {
+                        *missing_since = None;
+                        if periodic_charge_policy_active(&prefs.charge_limit, &charge) {
+                            charge_policy::enforce_charge_policy(
+                                &prefs.charge_limit,
+                                value,
+                                &mut charge,
+                            );
+                        }
+                    }
+                    _ => release_charge_hold_without_battery(
+                        &mut charge,
+                        &mut missing_since,
+                        Instant::now(),
+                        || client::set_charging_enabled(true),
+                    ),
+                }
             }
         }
 
         let extras = if win_visible {
-            Some(system_extras::collect_system_extras_scoped(
-                extras_sections_for(tab, &prefs),
-            ))
+            Some(self.samples.extras.sample(|| {
+                system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs))
+            }))
         } else if tick.is_multiple_of(4) {
-            Some(system_extras::collect_pill_extras())
+            Some(
+                self.samples
+                    .extras
+                    .sample(system_extras::collect_pill_extras),
+            )
         } else if self.live.lock().unwrap().extras.is_none() {
-            system_extras::latest_cached_snapshot()
+            // Older than any sample, so it only fills the gap.
+            system_extras::latest_cached_snapshot().map(|extras| (0, extras))
         } else {
             None
         };
@@ -1709,10 +1993,7 @@ impl StatPulseRuntime {
 
         let plan = VisibleTickPlan::for_tick(win_visible, tab, tick);
         let devices_update = if plan.collect_devices {
-            Some((
-                system_extras::collect_devices_snapshot(),
-                system_extras::read_macos_power_mode(),
-            ))
+            Some(self.samples.collect_devices())
         } else {
             None
         };
@@ -1725,6 +2006,7 @@ impl StatPulseRuntime {
             };
             let extras_ref = extras
                 .as_ref()
+                .map(|(_, extras)| extras)
                 .or_else(|| live_guard.as_deref().and_then(|g| g.extras.as_ref()));
             let sample = build_history_sample(&snapshot, extras_ref);
             let alerts = if prefs.alerts.enabled
@@ -1784,25 +2066,38 @@ impl StatPulseRuntime {
         }
 
         let ports_update = if plan.collect_ports {
-            Some(ports::list_listening_ports_fast().unwrap_or_default())
+            Some(
+                self.samples
+                    .ports
+                    .sample(|| ports::list_listening_ports_fast().unwrap_or_default()),
+            )
         } else {
             None
         };
         let fresh_assertions = if plan.collect_sleep_assertions {
-            Some(statpulse_core::awake::read_sleep_assertions())
+            Some(
+                self.samples
+                    .assertions
+                    .sample(statpulse_core::awake::read_sleep_assertions),
+            )
         } else {
             None
         };
 
         let history_payload = history_window
             .as_deref()
-            .map(|window| self.history.get_payload(window));
+            .map(|window| self.history.ordered_payload(window));
 
         {
             let mut live = self.live.lock().unwrap();
-            live.preferences = prefs;
-            live.policy_settings = policy_settings;
-            live.fan_actuation_status = snapshot.fan_actuation_status.clone();
+            // Settings may have changed since this tick read them. A held lock means a change is
+            // in progress, and its owner publishes the result.
+            if let Ok(preferences) = self.preferences.try_lock() {
+                live.preferences = preferences.current();
+            }
+            if let Ok(policy) = self.policy.try_lock() {
+                live.policy_settings = policy.current();
+            }
             if let Availability::Available { value } = &snapshot.temperatures
                 && let Some(cpu) = value.cpu_celsius
             {
@@ -1812,39 +2107,32 @@ impl StatPulseRuntime {
                     live.temp_history.drain(..excess);
                 }
             }
-            let mut snapshot = snapshot;
-            if !need_procs
-                && matches!(snapshot.top_processes, Availability::NotPresent)
-                && let Some(prev) = live.telemetry.take()
-            {
-                snapshot.top_processes = prev.top_processes;
+            if self.samples.telemetry.publish(sample) {
+                let mut snapshot = snapshot;
+                if !need_procs
+                    && matches!(snapshot.top_processes, Availability::NotPresent)
+                    && let Some(prev) = live.telemetry.take()
+                {
+                    snapshot.top_processes = prev.top_processes;
+                }
+                live.fan_actuation_status = snapshot.fan_actuation_status.clone();
+                live.telemetry = Some(snapshot);
             }
-            live.telemetry = Some(snapshot);
-            if extras.is_some() {
-                live.extras = extras;
+            if let Some(extras) = extras {
+                self.samples.publish_extras(&mut live, extras);
             }
             if let Some(payload) = history_payload {
-                live.history_samples = payload.samples;
-                live.history_comparison = payload.comparison;
-                live.recording_active = payload.recording_active;
-                live.active_recording_samples = payload.active_recording_samples;
+                self.history.publish(&mut live, payload);
             }
             live.agent_hooks = self.hooks_state.status();
-            if let Some(p) = ports_update {
-                live.open_ports_count = p.len();
-                live.ports = p;
+            if let Some(ports) = ports_update {
+                self.samples.publish_ports(&mut live, ports);
             }
-            if let Some((devices_snap, power_mode)) = devices_update {
-                live.devices = Some(devices_snap);
-                live.macos_power_mode = power_mode;
+            if let Some(devices) = devices_update {
+                self.samples.publish_devices(&mut live, devices);
             }
-            let assertions =
-                fresh_assertions.unwrap_or_else(|| std::mem::take(&mut live.awake.assertions));
-            live.awake = self
-                .awake
-                .lock()
-                .unwrap()
-                .status_without_assertions(assertions);
+            self.samples
+                .publish_awake(&mut live, &self.awake, fresh_assertions);
         }
 
         if push_ui {
@@ -1858,53 +2146,170 @@ impl StatPulseRuntime {
             && (self.window_visible.load(Ordering::Relaxed)
                 || self.island_expanded.load(Ordering::Relaxed))
         {
-            let rt = self.clone();
-            std::thread::spawn(move || rt.refresh_now());
+            self.refresh_in_background();
         }
     }
 
+    pub fn refresh_in_background(self: &Arc<Self>) {
+        if self.refresh_gate.claim() {
+            let rt = self.clone();
+            std::thread::spawn(move || rt.refresh_gate.run_claimed(|| rt.refresh()));
+        }
+    }
+
+    /// Returns at once if a refresh is already running; that one then runs again.
     pub fn refresh_now(&self) {
+        if self.refresh_gate.claim() {
+            self.refresh_gate.run_claimed(|| self.refresh());
+        }
+    }
+
+    fn refresh(&self) {
+        let sample = self.samples.telemetry.start();
         let snapshot = statpulse_core::telemetry_snapshot();
         let prefs = self.preferences.lock().unwrap().current();
         let tab = AppTab::from_index(self.active_tab.load(Ordering::Relaxed));
-        let extras = system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs));
-        let ports_update = ports::list_listening_ports_fast().ok();
-        let devices_snap = system_extras::collect_devices_snapshot();
-        let power_mode = system_extras::read_macos_power_mode();
-        let assertions = statpulse_core::awake::read_sleep_assertions();
-        let history_window = self.live.lock().unwrap().history_window.clone();
-        let history_payload = self.history.get_payload(&history_window);
+        let (plan, history_window) = {
+            let live = self.live.lock().unwrap();
+            (
+                RefreshPlan::for_tab(tab, prefs.enabled_features.devices, &live),
+                live.history_window.clone(),
+            )
+        };
+        let extras = self.samples.extras.sample(|| {
+            system_extras::collect_system_extras_scoped(extras_sections_for(tab, &prefs))
+        });
+        let ports_sample = self.samples.ports.start();
+        let ports_update = ports::list_listening_ports_fast()
+            .ok()
+            .map(|ports| (ports_sample, ports));
+        let devices_update = plan.collect_devices.then(|| self.samples.collect_devices());
+        let fresh_assertions = plan.collect_sleep_assertions.then(|| {
+            self.samples
+                .assertions
+                .sample(statpulse_core::awake::read_sleep_assertions)
+        });
+        let history_payload = plan
+            .collect_history_payload
+            .then(|| self.history.ordered_payload(&history_window));
         {
             let mut live = self.live.lock().unwrap();
-            live.fan_actuation_status = snapshot.fan_actuation_status.clone();
-            live.telemetry = Some(snapshot);
-            live.extras = Some(extras);
-            live.history_samples = history_payload.samples;
-            live.history_comparison = history_payload.comparison;
-            live.recording_active = history_payload.recording_active;
-            live.active_recording_samples = history_payload.active_recording_samples;
-            if let Some(p) = ports_update {
-                live.open_ports_count = p.len();
-                live.ports = p;
+            if self.samples.telemetry.publish(sample) {
+                live.fan_actuation_status = snapshot.fan_actuation_status.clone();
+                live.telemetry = Some(snapshot);
             }
-            live.devices = Some(devices_snap);
-            live.macos_power_mode = power_mode;
+            self.samples.publish_extras(&mut live, extras);
+            if let Some(payload) = history_payload {
+                self.history.publish(&mut live, payload);
+            }
+            if let Some(ports) = ports_update {
+                self.samples.publish_ports(&mut live, ports);
+            }
+            if let Some(devices) = devices_update {
+                self.samples.publish_devices(&mut live, devices);
+            }
             live.agent_hooks = self.hooks_state.status();
-            live.awake = self
-                .awake
-                .lock()
-                .unwrap()
-                .status_without_assertions(assertions);
+            self.samples
+                .publish_awake(&mut live, &self.awake, fresh_assertions);
         }
         self.push_live_to_ui();
     }
 
     pub fn apply_preference(&self, change: ApplicationPreferenceChange) -> Result<(), String> {
         let _pub_guard = self.publication.lock().unwrap();
+        // Saving writes every preference, so take in changes made elsewhere first.
+        let adopted_window = self.adopt_external_preferences(&_pub_guard);
         let (previous, next) = {
             let mut preferences = self.preferences.lock().unwrap();
             (preferences.current(), preferences.update(change)?)
         };
+        let show_window = self.publish_preferences(previous, next);
+        drop(_pub_guard);
+        if show_window || adopted_window {
+            self.refresh_now();
+        }
+        Ok(())
+    }
+
+    /// Skips a round while a change or import is in progress; the next one catches up.
+    fn adopt_external_settings(&self) {
+        if let Ok(publication) = self.publication.try_lock() {
+            self.adopt_external_preferences(&publication);
+            self.adopt_external_policy(&publication, &mut self.policy.lock().unwrap());
+        }
+    }
+
+    /// Returns whether it opened the window.
+    fn adopt_external_preferences(&self, _publication: &MutexGuard<()>) -> bool {
+        let adopted = {
+            let mut module = self.preferences.lock().unwrap();
+            let current = module.current();
+            externally_changed(
+                &self.app_data_dir.join(profile_files::PREFERENCES_FILE),
+                &mut self.preferences_seen.lock().unwrap(),
+                &current,
+                || {
+                    let files = ProfileFiles::new(self.app_data_dir.clone());
+                    let Some(mut next) = PreferencesStore::load(&files)? else {
+                        return Ok(None);
+                    };
+                    preferences::validate(&next)?;
+                    // The login item lives in macOS; the file's copy can be out of date.
+                    next.launch_at_login = current.launch_at_login;
+                    Ok(Some(next))
+                },
+            )
+            .map(|next| {
+                module.accept_import(next.clone());
+                (current, next)
+            })
+        };
+        adopted.is_some_and(|(previous, next)| self.publish_preferences(previous, next))
+    }
+
+    fn adopt_external_policy(&self, _publication: &MutexGuard<()>, policy: &mut PolicyModule) {
+        let current = policy.current();
+        let next = externally_changed(
+            &self.app_data_dir.join(profile_files::POLICY_FILE),
+            &mut self.policy_seen.lock().unwrap(),
+            &current,
+            || {
+                let files = ProfileFiles::new(self.app_data_dir.clone());
+                let next = SettingsStore::load(&files)?;
+                if let Some(next) = &next {
+                    settings::validate(next)?;
+                }
+                Ok(next)
+            },
+        );
+        if let Some(next) = next {
+            let to_system_auto =
+                next.mode == ThermalPolicyMode::SystemAuto && current.mode != next.mode;
+            policy.accept_import(next);
+            if to_system_auto {
+                let _ = policy.force_restore_system_auto();
+                // The restore also ended any Dust Blast.
+                self.live.lock().unwrap().dust_blast_secs = 0;
+            }
+        }
+    }
+
+    fn update_policy(&self, change: ThermalPolicyChange) -> Result<(), String> {
+        let publication = self.publication.lock().unwrap();
+        let mut policy = self.policy.lock().unwrap();
+        self.adopt_external_policy(&publication, &mut policy);
+        let result = policy.update(change);
+        // Still under the policy lock, so settings reach the UI in the order they were saved.
+        self.live.lock().unwrap().policy_settings = policy.current();
+        result.map(|_| ())
+    }
+
+    /// Returns whether it opened the window.
+    fn publish_preferences(
+        &self,
+        previous: ApplicationPreferences,
+        next: ApplicationPreferences,
+    ) -> bool {
         let previous_layout = previous.layout_density;
         let next_layout = next.layout_density;
         if shortcuts::changed(&previous, &next) {
@@ -1924,24 +2329,30 @@ impl StatPulseRuntime {
         );
         system_extras::set_workspace_roots(next.workspace_roots.clone());
         system_extras::set_enabled_features(next.enabled_features);
-        let awake_status = (previous.keep_awake_rules != next.keep_awake_rules
+        let assertions = (previous.keep_awake_rules != next.keep_awake_rules
             || previous.enabled_features.awake != next.enabled_features.awake)
-            .then(|| update_awake_rules(&self.awake, &next));
+            .then(|| {
+                self.samples
+                    .assertions
+                    .sample(|| update_awake_rules(&self.awake, &next).assertions)
+            });
 
         {
             let mut live = self.live.lock().unwrap();
             self.normal_window_size
                 .lock()
                 .unwrap()
-                .layout_changed(live.preferences.layout_density, next.layout_density);
+                .layout_changed(previous_layout, next_layout);
             live.preferences = next;
-            if let Some(status) = awake_status {
-                live.awake = status;
+            if assertions.is_some() {
+                self.samples
+                    .publish_awake(&mut live, &self.awake, assertions);
             }
         }
         if layout_changed && let Some(app) = self.app_slot.lock().unwrap().as_ref() {
             if show_window {
                 self.window_visible.store(true, Ordering::SeqCst);
+                app.update(|state, _| state.set_tab(state.active_tab));
                 app.open();
             }
             if self.window_visible.load(Ordering::Relaxed) {
@@ -1950,24 +2361,12 @@ impl StatPulseRuntime {
         }
         self.sync_tray_click_policy(previous_layout, next_layout);
         self.push_live_to_ui();
-        drop(_pub_guard);
-        if show_window {
-            self.refresh_now();
-        }
-        Ok(())
+        show_window
     }
 
     pub fn select_thermal_mode(&self, mode: ThermalPolicyMode) -> Result<(), String> {
-        let updated = self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::SelectMode(mode))?;
-        {
-            let mut live = self.live.lock().unwrap();
-            live.policy_settings = updated;
-            live.dust_blast_secs = 0;
-        }
+        self.update_policy(ThermalPolicyChange::SelectMode(mode))?;
+        self.live.lock().unwrap().dust_blast_secs = 0;
         self.push_live_to_ui();
         Ok(())
     }
@@ -2039,14 +2438,19 @@ impl StatPulseRuntime {
     }
 
     pub fn set_keep_awake(&self, enabled: bool, duration_secs: Option<u64>) {
-        let (status, result) = {
-            let mut awake = self.awake.lock().unwrap();
-            let result = awake.set_keep_awake(enabled, duration_secs);
-            (awake.status(), result)
-        };
+        let result = self
+            .awake
+            .lock()
+            .unwrap()
+            .set_keep_awake(enabled, duration_secs);
+        let assertions = self
+            .samples
+            .assertions
+            .sample(statpulse_core::awake::read_sleep_assertions);
         {
             let mut live = self.live.lock().unwrap();
-            live.awake = status;
+            self.samples
+                .publish_awake(&mut live, &self.awake, Some(assertions));
             live.status_message = Some(match result {
                 Ok(()) if enabled => "Keep Awake started".into(),
                 Ok(()) => "Keep Awake stopped".into(),
@@ -2095,24 +2499,28 @@ impl StatPulseRuntime {
             },
             _ => return,
         };
+        let extras = self
+            .samples
+            .extras
+            .sample(system_extras::collect_system_extras);
         {
             let mut live = self.live.lock().unwrap();
             live.status_message = Some(msg);
-            live.extras = Some(system_extras::collect_system_extras());
+            self.samples.publish_extras(&mut live, extras);
         }
         self.push_live_to_ui();
     }
 
-    pub fn set_history_window(&self, window: &str) {
-        let payload = self.history.get_payload(window);
-        {
-            let mut live = self.live.lock().unwrap();
-            live.history_window = payload.window;
-            live.history_samples = payload.samples;
-            live.history_comparison = payload.comparison;
-            live.recording_active = payload.recording_active;
-            live.active_recording_samples = payload.active_recording_samples;
-        }
+    /// Call on the UI thread, so selections apply in the order they were made.
+    pub fn select_history_window(&self, window: &str) {
+        self.live.lock().unwrap().history_window = window.into();
+    }
+
+    pub fn refresh_history(&self) {
+        let window = self.live.lock().unwrap().history_window.clone();
+        let payload = self.history.ordered_payload(&window);
+        self.history
+            .publish(&mut self.live.lock().unwrap(), payload);
         self.push_live_to_ui();
     }
 
@@ -2121,18 +2529,12 @@ impl StatPulseRuntime {
         let Some(payload) = self.history.toggle_recording(!active) else {
             return;
         };
-        {
-            let mut live = self.live.lock().unwrap();
-            live.history_comparison = payload.comparison;
-            live.recording_active = payload.recording_active;
-            live.active_recording_samples = payload.active_recording_samples;
-            live.status_message = Some(if payload.recording_active {
-                "Recording telemetry session".into()
-            } else {
-                "Stopped telemetry recording".into()
-            });
-        }
-        self.push_live_to_ui();
+        self.live.lock().unwrap().status_message = Some(if payload.recording_active {
+            "Recording telemetry session".into()
+        } else {
+            "Stopped telemetry recording".into()
+        });
+        self.refresh_history();
     }
 
     pub fn export_history_csv(&self) {
@@ -2244,15 +2646,9 @@ impl StatPulseRuntime {
     }
 
     pub fn upsert_thermal_rule(&self, rule: ThermalRule) {
-        match self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::UpsertRule(rule))
-        {
-            Ok(updated) => {
+        match self.update_policy(ThermalPolicyChange::UpsertRule(rule)) {
+            Ok(()) => {
                 let mut live = self.live.lock().unwrap();
-                live.policy_settings = updated;
                 live.status_message = Some("Thermal rule saved".into());
             }
             Err(err) => {
@@ -2263,15 +2659,9 @@ impl StatPulseRuntime {
     }
 
     pub fn delete_thermal_rule(&self, rule_id: String) {
-        match self
-            .policy
-            .lock()
-            .unwrap()
-            .update(ThermalPolicyChange::DeleteRule(rule_id))
-        {
-            Ok(updated) => {
+        match self.update_policy(ThermalPolicyChange::DeleteRule(rule_id)) {
+            Ok(()) => {
                 let mut live = self.live.lock().unwrap();
-                live.policy_settings = updated;
                 live.status_message = Some("Thermal rule removed".into());
             }
             Err(err) => {
@@ -2494,7 +2884,6 @@ impl StatPulseRuntime {
                 let reloaded_policy = ThermalPolicyState::load(pf, ProductionFanActuation);
                 let next_prefs = reloaded_prefs.current();
                 let next_layout = next_prefs.layout_density;
-                let next_policy = reloaded_policy.current();
                 let previous = self.preferences.lock().unwrap().current();
                 let previous_layout = previous.layout_density;
                 let shortcuts_changed = shortcuts::changed(&previous, &next_prefs);
@@ -2512,11 +2901,17 @@ impl StatPulseRuntime {
                 );
                 system_extras::set_workspace_roots(next_prefs.workspace_roots.clone());
                 system_extras::set_enabled_features(next_prefs.enabled_features);
-                let awake_status = update_awake_rules(&self.awake, &next_prefs);
+                let assertions = self
+                    .samples
+                    .assertions
+                    .sample(|| update_awake_rules(&self.awake, &next_prefs).assertions);
+                let policy = self.policy.lock().unwrap();
                 let mut live = self.live.lock().unwrap();
                 live.preferences = next_prefs;
-                live.policy_settings = next_policy;
-                live.awake = awake_status;
+                live.policy_settings = policy.current();
+                drop(policy);
+                self.samples
+                    .publish_awake(&mut live, &self.awake, Some(assertions));
                 drop(live);
                 self.sync_tray_click_policy(previous_layout, next_layout);
                 Ok(format!("Imported profile from {}", path.display()))
@@ -2568,11 +2963,11 @@ impl StatPulseRuntime {
 
     pub fn refresh_ports(&self) {
         ports::invalidate_ports_cache();
+        let sample = self.samples.ports.start();
         match ports::list_listening_ports() {
             Ok(list) => {
                 let mut live = self.live.lock().unwrap();
-                live.open_ports_count = list.len();
-                live.ports = list;
+                self.samples.publish_ports(&mut live, (sample, list));
             }
             Err(e) => {
                 self.live.lock().unwrap().status_message = Some(format!("Ports failed: {e}"));
@@ -2597,11 +2992,9 @@ impl StatPulseRuntime {
     }
 
     pub fn refresh_devices(&self) {
-        let snap = system_extras::collect_devices_snapshot();
-        let mode = system_extras::read_macos_power_mode();
+        let devices = self.samples.collect_devices();
         let mut live = self.live.lock().unwrap();
-        live.devices = Some(snap);
-        live.macos_power_mode = mode;
+        self.samples.publish_devices(&mut live, devices);
         drop(live);
         self.push_live_to_ui();
     }
@@ -2883,8 +3276,7 @@ impl StatPulseRuntime {
     pub fn accept_history_handoff(&self) {
         self.history.accept_handoff();
         agent_hooks::spawn_hook_server(self.hooks_state.clone(), self.tokio.handle());
-        let window = self.live.lock().unwrap().history_window.clone();
-        self.set_history_window(&window);
+        self.refresh_history();
     }
 
     fn show_install_failure(&self, error: String) {
@@ -2932,6 +3324,11 @@ impl StatPulseRuntime {
                 tray::toggle_popover_window(self, &app, &slot);
             }
         }
+    }
+
+    pub fn show_status(&self, message: String) {
+        self.live.lock().unwrap().status_message = Some(message);
+        self.push_live_to_ui();
     }
 
     pub fn discard_update(&self, version: &str) {
@@ -3011,91 +3408,79 @@ impl StatPulseRuntime {
     }
 
     pub fn push_live_to_ui(&self) {
-        let layout_density = self.layout_density();
         let window_visible = self.window_visible.load(Ordering::Relaxed);
-        if !window_visible && layout_density == LayoutDensity::DynamicIsland {
-            let alert_opt = self.current_island_alert();
-            let steady_collapsed = !self.island_expanded.load(Ordering::SeqCst)
-                && !self.island_expanding.load(Ordering::SeqCst)
-                && !self.island_collapsing.load(Ordering::SeqCst)
-                && *self.last_island_visible.lock().unwrap() == Some(true);
+        let alert = self.current_island_alert();
+        let tray_update = self.tray_update.lock().unwrap();
+        let (tray_render, island_changed) = {
+            let live = self.live.lock().unwrap();
+            (
+                self.tray_render(&live),
+                self.island_changed(&live, alert.as_ref()),
+            )
+        };
 
-            let (tray_render, maybe_data) = {
-                let mut live = self.live.lock().unwrap();
-                live.preferences.layout_density = layout_density;
-                let tray_render = live.telemetry.as_ref().and_then(|snap| {
-                    let tray_key = statpulse_core::menu_bar::dynamic_island_tray_key(
-                        snap,
-                        &live.preferences,
-                        live.awake.keep_awake_active,
-                    );
-                    let mut last_tray = self.last_island_tray_key.lock().unwrap();
-                    if tray_key.is_some() && *last_tray == tray_key {
-                        None
-                    } else {
-                        *last_tray = tray_key;
-                        Some((
-                            statpulse_core::menu_bar::render_menu_bar(
-                                snap,
-                                &live.preferences,
-                                &live.temp_history,
-                            ),
-                            live.awake.keep_awake_active,
-                        ))
-                    }
-                });
-                if steady_collapsed {
-                    let pill_key = island::collapsed_pill_key(&live, alert_opt.as_ref());
-                    let alert_id = alert_opt.as_ref().map(|a| a.id).unwrap_or(0);
-                    let approval_count = live.agent_hooks.pending_approvals.len();
-                    let alert_or_approval_unchanged =
-                        self.last_island_alert_id.load(Ordering::Relaxed) == alert_id
-                            && self.last_island_approval_count.load(Ordering::Relaxed)
-                                == approval_count;
-                    let mut last_key = self.last_collapsed_pill_key.lock().unwrap();
-                    if *last_key == Some(pill_key) && alert_or_approval_unchanged {
-                        (tray_render, None)
-                    } else {
-                        *last_key = Some(pill_key);
-                        (tray_render, Some(live.clone()))
-                    }
-                } else {
-                    *self.last_collapsed_pill_key.lock().unwrap() = None;
-                    (tray_render, Some(live.clone()))
-                }
-            };
-
-            self.apply_tray_render(tray_render);
-            if let Some(data) = maybe_data {
-                self.sync_island_owned_with_opts(data, false, false);
-            }
-            return;
+        self.apply_tray_render(tray_render);
+        drop(tray_update);
+        if island_changed {
+            self.sync_island(false, false);
         }
-
-        *self.last_collapsed_pill_key.lock().unwrap() = None;
-        *self.last_island_tray_key.lock().unwrap() = None;
-        let mut data = self.snapshot_live();
-        data.preferences.layout_density = layout_density;
-        if let Some(tray_arc) = self.tray_slot.lock().unwrap().as_ref()
-            && let Ok(guard) = tray_arc.lock()
-            && let Some(tray_handle) = guard.as_ref()
+        if window_visible
+            && let Some(app) = self.app_slot.lock().unwrap().as_ref()
+            && self.window_update.request(UiUpdate::default())
         {
-            tray::sync_tray_presentation(
-                tray_handle,
-                &data,
-                &self.last_tray_icon_hash,
-                &self.last_tray_title,
-            );
-        }
-        if window_visible && let Some(app_handle) = self.app_slot.lock().unwrap().as_ref() {
-            self.sync_island(&data);
-            app_handle.update(move |state, _| {
-                state.live = data;
+            app.update_if(|state, _| {
+                let Some(rt) = &state.runtime else {
+                    return false;
+                };
+                rt.window_update.take();
+                if !rt.window_visible.load(Ordering::SeqCst) {
+                    return false;
+                }
+                state.live = rt.snapshot_live();
                 state.window_visible = true;
+                true
             });
-        } else {
-            self.sync_island_owned(data);
         }
+    }
+
+    fn tray_render(
+        &self,
+        live: &LiveData,
+    ) -> Option<(statpulse_core::menu_bar::MenuBarPresentation, bool)> {
+        let snapshot = live.telemetry.as_ref()?;
+        let keep_awake_active = live.awake.keep_awake_active;
+        let key = statpulse_core::menu_bar::dynamic_island_tray_key(
+            snapshot,
+            &live.preferences,
+            keep_awake_active,
+        );
+        let mut last_key = self.last_island_tray_key.lock().unwrap();
+        if key.is_some() && *last_key == key {
+            return None;
+        }
+        *last_key = key;
+        Some((
+            statpulse_core::menu_bar::render_menu_bar(
+                snapshot,
+                &live.preferences,
+                &live.temp_history,
+            ),
+            keep_awake_active,
+        ))
+    }
+
+    fn island_changed(&self, live: &LiveData, alert: Option<&IslandAlert>) -> bool {
+        let steady_collapsed = live.preferences.layout_density == LayoutDensity::DynamicIsland
+            && !self.island_expanded.load(Ordering::SeqCst)
+            && !self.island_expanding.load(Ordering::SeqCst)
+            && !self.island_collapsing.load(Ordering::SeqCst)
+            && *self.last_island_visible.lock().unwrap() == Some(true);
+        !steady_collapsed
+            || self.last_island_alert_id.load(Ordering::Relaxed) != alert.map_or(0, |a| a.id)
+            || self.last_island_approval_count.load(Ordering::Relaxed)
+                != live.agent_hooks.pending_approvals.len()
+            || *self.last_collapsed_pill_key.lock().unwrap()
+                != Some(island::collapsed_pill_key(live, alert))
     }
 }
 
@@ -3367,6 +3752,355 @@ mod tests {
         assert_eq!(runtime.last_applied_enabled, None);
         assert!(!runtime.holding);
         release_disabled_charge_hold(&mut runtime, || panic!("no charge hold to release"));
+    }
+
+    #[test]
+    fn missing_battery_releases_a_charge_hold_only_after_the_grace_period() {
+        let held = || ChargePolicyRuntime {
+            holding: true,
+            last_applied_enabled: Some(false),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut runtime = held();
+        let mut missing_since = None;
+        for secs in [0, 5, 14] {
+            release_charge_hold_without_battery(
+                &mut runtime,
+                &mut missing_since,
+                start + Duration::from_secs(secs),
+                || panic!("a short gap must not toggle charging"),
+            );
+        }
+        let expired = start + BATTERY_MISSING_GRACE;
+        release_charge_hold_without_battery(&mut runtime, &mut missing_since, expired, || {
+            Err("helper unavailable".into())
+        });
+        assert_eq!(runtime.last_applied_enabled, Some(false));
+
+        let mut enabled = false;
+        release_charge_hold_without_battery(&mut runtime, &mut missing_since, expired, || {
+            enabled = true;
+            Ok(())
+        });
+        assert!(enabled && !runtime.holding);
+        assert_eq!(runtime.last_applied_enabled, None);
+        release_charge_hold_without_battery(&mut runtime, &mut missing_since, expired, || {
+            panic!("no charge hold to release")
+        });
+
+        // A reading in between restarts the wait.
+        runtime = held();
+        missing_since = None;
+        release_charge_hold_without_battery(&mut runtime, &mut missing_since, expired, || {
+            panic!("the wait restarted")
+        });
+    }
+
+    #[test]
+    fn refresh_requests_during_a_run_share_one_rerun() {
+        let gate = RefreshGate::default();
+        let mut runs = 0;
+        assert!(gate.claim());
+        gate.run_claimed(|| {
+            runs += 1;
+            if runs == 1 {
+                assert!(!gate.claim() && !gate.claim() && !gate.claim());
+            }
+        });
+        assert_eq!(runs, 2);
+        assert!(gate.claim());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.run_claimed(|| panic!("collector failed"));
+        }));
+        assert!(panicked.is_err());
+        assert!(gate.claim());
+    }
+
+    #[test]
+    fn a_sample_never_replaces_one_that_started_later() {
+        let order = SampleOrder::default();
+        let slow = order.start();
+        let fast = order.start();
+        assert!(order.publish(fast));
+        assert!(!order.publish(slow));
+        assert!(order.publish(order.start()));
+    }
+
+    #[test]
+    fn each_collector_keeps_its_own_order() {
+        let orders = SampleOrders::default();
+        let fixture = headless_fixture();
+        let (ports, devices) = (fixture.ports.clone(), fixture.devices.clone().unwrap());
+        let mut live = LiveData::default();
+
+        // A refresh starts every collector, then a newer sample lists only the ports.
+        let old_ports = orders.ports.sample(Vec::new);
+        let old_devices = orders.devices.sample(|| (devices, "Low Power".into()));
+        let old_extras = orders.extras.sample(|| fixture.extras.clone().unwrap());
+        let new_ports = orders.ports.sample(|| ports.clone());
+        orders.publish_ports(&mut live, new_ports);
+
+        orders.publish_ports(&mut live, old_ports);
+        assert_eq!(live.ports.len(), ports.len());
+        assert_eq!(live.open_ports_count, ports.len());
+        orders.publish_devices(&mut live, old_devices);
+        assert_eq!(live.macos_power_mode, "Low Power");
+        orders.publish_extras(&mut live, old_extras);
+        assert!(live.extras.is_some());
+    }
+
+    #[test]
+    fn older_assertions_never_replace_newer_ones() {
+        let orders = SampleOrders::default();
+        let awake = Mutex::new(KeepAwakeManager::with_rules(KeepAwakeRules::default()));
+        let mut live = headless_fixture();
+        let shown = live.awake.assertions.clone();
+        assert!(!shown.is_empty());
+        let old = orders.assertions.sample(Vec::new);
+        let new = orders.assertions.sample(|| shown.clone());
+        orders.publish_awake(&mut live, &awake, Some(new));
+        orders.publish_awake(&mut live, &awake, Some(old));
+        assert_eq!(live.awake.assertions.len(), shown.len());
+        orders.publish_awake(&mut live, &awake, None);
+        assert_eq!(live.awake.assertions.len(), shown.len());
+    }
+
+    #[test]
+    fn pushes_share_one_pending_ui_update_until_it_runs() {
+        let pending = PendingUpdate::default();
+        assert!(pending.request(UiUpdate::default()));
+        assert!(!pending.request(UiUpdate {
+            animated: true,
+            release_heap: false,
+        }));
+        assert!(!pending.request(UiUpdate {
+            animated: false,
+            release_heap: true,
+        }));
+        assert_eq!(
+            pending.take(),
+            UiUpdate {
+                animated: true,
+                release_heap: true,
+            }
+        );
+        assert!(pending.request(UiUpdate::default()));
+        assert_eq!(pending.take(), UiUpdate::default());
+    }
+
+    #[test]
+    fn refresh_runs_slow_collectors_only_for_their_tab_or_when_empty() {
+        let mut live = headless_fixture();
+        assert!(live.devices.is_some());
+        assert!(!live.awake.assertions.is_empty());
+        let plan = |tab, live: &LiveData| RefreshPlan::for_tab(tab, true, live);
+        for tab in AppTab::ALL {
+            let p = plan(tab, &live);
+            assert_eq!(p.collect_devices, tab == AppTab::Devices);
+            assert_eq!(p.collect_sleep_assertions, tab == AppTab::Awake);
+            assert_eq!(
+                p.collect_history_payload,
+                matches!(tab, AppTab::Home | AppTab::Fans | AppTab::Network)
+            );
+        }
+        live.devices = None;
+        live.awake.assertions.clear();
+        assert!(plan(AppTab::Home, &live).collect_devices);
+        assert!(plan(AppTab::Home, &live).collect_sleep_assertions);
+        assert!(!RefreshPlan::for_tab(AppTab::Home, false, &live).collect_devices);
+    }
+
+    #[test]
+    fn history_for_a_window_no_longer_selected_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = RuntimeHistory::new(dir.path().join("history.json"), false);
+        let mut live = headless_fixture();
+        live.history_window = "1h".into();
+        let shown = live.history_samples.len();
+        assert!(shown > 0);
+        history.publish(&mut live, history.ordered_payload("2m"));
+        assert_eq!(live.history_samples.len(), shown);
+        history.publish(&mut live, history.ordered_payload("1h"));
+        assert!(live.history_samples.is_empty());
+    }
+
+    #[test]
+    fn a_payload_from_before_a_recording_change_never_replaces_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = RuntimeHistory::new(dir.path().join("history.json"), false);
+        let mut live = headless_fixture();
+        let window = live.history_window.clone();
+        let stale = history.ordered_payload(&window);
+        history.toggle_recording(true).unwrap();
+        history.publish(&mut live, history.ordered_payload(&window));
+        assert!(live.recording_active);
+        history.publish(&mut live, stale);
+        assert!(live.recording_active);
+    }
+
+    #[test]
+    fn a_charge_limit_saved_by_another_process_is_adopted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(profile_files::PREFERENCES_FILE);
+        let mut files = ProfileFiles::new(dir.path().to_path_buf());
+        let mut current = ApplicationPreferences::default();
+        PreferencesStore::save(&mut files, &current).unwrap();
+        let mut seen = None;
+        let mut check = |current: &ApplicationPreferences| {
+            let mut reads = 0;
+            let next = externally_changed(&path, &mut seen, current, || {
+                reads += 1;
+                PreferencesStore::load(&ProfileFiles::new(dir.path().to_path_buf()))
+            });
+            (next, reads)
+        };
+        assert_eq!(check(&current), (None, 1));
+        assert_eq!(check(&current), (None, 0));
+
+        let mut external = current.clone();
+        external.charge_limit.enabled = !external.charge_limit.enabled;
+        PreferencesStore::save(&mut files, &external).unwrap();
+        assert_eq!(check(&current), (Some(external.clone()), 1));
+        current = external;
+        assert_eq!(check(&current), (None, 0));
+
+        // The app's own save is not a change to adopt.
+        current.charge_limit.limit_percent = 70;
+        PreferencesStore::save(&mut files, &current).unwrap();
+        assert_eq!(check(&current), (None, 1));
+        assert_eq!(check(&current), (None, 0));
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_profile_import_can_always_take_the_policy_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let files = ProfileFiles::new(dir.path().to_path_buf());
+        let publication = runtime.publication.lock().unwrap();
+        let writers = files
+            .with_writable(|| {
+                // Like an import: the file is written, and the file lock is still held.
+                let saved = serde_json::json!({ (profile_files::POLICY_KEY): {
+                    "mode": ThermalPolicyMode::Performance, "rules": []
+                }});
+                std::fs::write(
+                    dir.path().join(profile_files::POLICY_FILE),
+                    saved.to_string(),
+                )
+                .unwrap();
+                let tick = runtime.clone();
+                let update = runtime.clone();
+                let writers = [
+                    std::thread::spawn(move || tick.adopt_external_settings()),
+                    std::thread::spawn(move || {
+                        update
+                            .update_policy(ThermalPolicyChange::SelectMode(
+                                ThermalPolicyMode::Quiet,
+                            ))
+                            .unwrap()
+                    }),
+                ];
+                std::thread::sleep(Duration::from_millis(200));
+                let free = runtime.policy.try_lock().is_ok();
+                Ok((free, writers))
+            })
+            .unwrap();
+        drop(publication);
+        let (free, writers) = writers;
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(free, "a writer waits for the file lock with policy held");
+        assert_eq!(
+            runtime.live.lock().unwrap().policy_settings.mode,
+            ThermalPolicyMode::Quiet
+        );
+    }
+
+    #[test]
+    fn a_saved_policy_is_published_before_the_next_change_can_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let live = runtime.live.lock().unwrap();
+        let update = runtime.clone();
+        let writer = std::thread::spawn(move || {
+            update
+                .select_thermal_mode(ThermalPolicyMode::Quiet)
+                .unwrap()
+        });
+        let path = dir.path().join(profile_files::POLICY_FILE);
+        wait_until("the change is saved", || path.exists());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(runtime.policy.try_lock().is_err());
+        drop(live);
+        writer.join().unwrap();
+        assert_eq!(
+            runtime.live.lock().unwrap().policy_settings.mode,
+            ThermalPolicyMode::Quiet
+        );
+    }
+
+    #[test]
+    fn a_tray_look_is_shown_before_the_next_one_is_computed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        {
+            let mut live = runtime.live.lock().unwrap();
+            live.telemetry = headless_fixture().telemetry;
+            live.preferences.layout_density = LayoutDensity::DynamicIsland;
+        }
+        let tray = runtime.tray_slot.lock().unwrap();
+        let push = runtime.clone();
+        let pusher = std::thread::spawn(move || push.push_live_to_ui());
+        wait_until("the look is computed", || {
+            runtime.last_island_tray_key.lock().unwrap().is_some()
+        });
+        assert!(runtime.tray_update.try_lock().is_err());
+        drop(tray);
+        pusher.join().unwrap();
+        assert!(runtime.tray_update.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_payload_read_before_a_later_selection_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        runtime.select_history_window("1h");
+        let slow = runtime.history.ordered_payload("1h");
+        runtime.select_history_window("7d");
+        runtime.refresh_history();
+        let mut live = runtime.live.lock().unwrap();
+        live.history_samples = headless_fixture().history_samples;
+        let shown = live.history_samples.len();
+        runtime.history.publish(&mut live, slow);
+        assert_eq!(live.history_window, "7d");
+        assert_eq!(live.history_samples.len(), shown);
+    }
+
+    #[test]
+    fn an_unreadable_profile_file_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mut seen = None;
+        assert_eq!(
+            externally_changed(&path, &mut seen, &1, || Err("import in progress".into())),
+            None
+        );
+        assert_eq!(
+            externally_changed(&path, &mut seen, &1, || Ok(Some(2))),
+            Some(2)
+        );
     }
 
     #[test]

@@ -126,6 +126,8 @@ impl AppState {
     }
 
     pub fn expand_island(&mut self) {
+        // The normal window may have left the runtime collecting for its own tab.
+        self.set_tab(self.active_tab);
         let expand_now = self
             .runtime
             .as_ref()
@@ -202,7 +204,9 @@ impl AppState {
     }
 
     pub fn trigger_refresh(&mut self) {
-        self.spawn_rt(|rt| rt.refresh_now());
+        if let Some(rt) = &self.runtime {
+            rt.refresh_in_background();
+        }
     }
 
     pub fn start_dust_blast(&mut self) {
@@ -215,7 +219,10 @@ impl AppState {
 
     pub fn set_history_window(&mut self, window: &'static str) {
         self.live.history_window = window.into();
-        self.spawn_rt(move |rt| rt.set_history_window(window));
+        if let Some(rt) = &self.runtime {
+            rt.select_history_window(window);
+        }
+        self.spawn_rt(|rt| rt.refresh_history());
     }
 
     pub fn toggle_recording(&mut self) {

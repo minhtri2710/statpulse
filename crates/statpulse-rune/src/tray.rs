@@ -351,25 +351,6 @@ pub fn apply_tray_presentation(
     }
 }
 
-pub fn sync_tray_presentation(
-    tray: &Tray,
-    data: &LiveData,
-    last_icon_hash: &AtomicU64,
-    last_title: &Mutex<Option<String>>,
-) {
-    let Some(snapshot) = &data.telemetry else {
-        return;
-    };
-    let presentation = menu_bar::render_menu_bar(snapshot, &data.preferences, &data.temp_history);
-    apply_tray_presentation(
-        tray,
-        presentation,
-        data.awake.keep_awake_active,
-        last_icon_hash,
-        last_title,
-    );
-}
-
 pub fn build_tray(
     runtime: &Arc<StatPulseRuntime>,
     app_handle: AppHandle<AppState>,
@@ -564,11 +545,11 @@ pub(crate) fn toggle_popover_window(
             *runtime.tray_open_frame.lock().unwrap() =
                 Some(popover_frame(display, tray_rect, size));
         }
+        // The window kept its own tab and the data from when it was hidden.
+        app_handle.update(|state, _| state.set_tab(state.active_tab));
+        runtime.push_live_to_ui();
         app_handle.open();
-        let rt = runtime.clone();
-        std::thread::spawn(move || {
-            rt.refresh_now();
-        });
+        runtime.refresh_in_background();
     }
 }
 
