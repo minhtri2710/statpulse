@@ -231,6 +231,7 @@ pub fn parse_ping_summary(raw: &str) -> (Option<f64>, Option<f64>, Option<f64>) 
 /// sample; both collectors funnel through here so pill never triggers the
 /// diagnostic collectors below.
 fn apply_network_counters(
+    samples: &Mutex<Option<NetSample>>,
     network: &mut NetworkSnapshot,
     best_iface: String,
     local_ip: String,
@@ -239,7 +240,7 @@ fn apply_network_counters(
     tx_bytes: u64,
 ) {
     let (mut rx_rate, mut tx_rate) = (0.0, 0.0);
-    if let Ok(mut guard) = NET_SAMPLE_STATE.lock() {
+    if let Ok(mut guard) = samples.lock() {
         let now = Instant::now();
         if let Some((prev_time, prev_iface, prev_rx, prev_tx)) = guard.as_ref() {
             let dt = now.duration_since(*prev_time).as_secs_f64();
@@ -264,12 +265,22 @@ fn apply_network_counters(
 }
 
 pub(super) fn sample_network_traffic(net_raw: &str, network: &mut NetworkSnapshot) {
+    sample_netstat(&NET_SAMPLE_STATE, net_raw, network);
+}
+
+fn sample_netstat(
+    samples: &Mutex<Option<NetSample>>,
+    net_raw: &str,
+    network: &mut NetworkSnapshot,
+) {
     if net_raw.trim().is_empty() {
         network.counter_sample = Some(Err(()));
         return;
     }
     let (interface, local_ip, _vpn_active, vpn_ip, rx_bytes, tx_bytes) = parse_netstat_ibn(net_raw);
-    apply_network_counters(network, interface, local_ip, vpn_ip, rx_bytes, tx_bytes);
+    apply_network_counters(
+        samples, network, interface, local_ip, vpn_ip, rx_bytes, tx_bytes,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -372,7 +383,15 @@ pub(super) fn sample_network_traffic_native(network: &mut NetworkSnapshot) -> bo
         .cloned()
         .unwrap_or_else(|| "Offline".into());
     let (rx_bytes, tx_bytes) = link_bytes.get(&best_iface).copied().unwrap_or((0, 0));
-    apply_network_counters(network, best_iface, local_ip, vpn_ip, rx_bytes, tx_bytes);
+    apply_network_counters(
+        &NET_SAMPLE_STATE,
+        network,
+        best_iface,
+        local_ip,
+        vpn_ip,
+        rx_bytes,
+        tx_bytes,
+    );
     true
 }
 
@@ -1038,14 +1057,15 @@ utun6      1280  100.93.250.37 100.93.250.37   100     - 1000        100     - 1
                  {iface} 1500 192.168.1 192.168.1.5 1 - {rx} 1 - {rx} -\n"
             )
         };
+        let samples = Mutex::new(None);
         let mut snap = NetworkSnapshot::default();
-        sample_network_traffic(&table("en0", 1_000), &mut snap);
+        sample_netstat(&samples, &table("en0", 1_000), &mut snap);
         std::thread::sleep(Duration::from_millis(250));
-        sample_network_traffic(&table("en7", 50_000_000_000), &mut snap);
+        sample_netstat(&samples, &table("en7", 50_000_000_000), &mut snap);
         assert_eq!(snap.interface, "en7");
         assert_eq!((snap.rx_bytes_per_sec, snap.tx_bytes_per_sec), (0.0, 0.0));
         std::thread::sleep(Duration::from_millis(250));
-        sample_network_traffic(&table("en7", 50_001_000_000), &mut snap);
+        sample_netstat(&samples, &table("en7", 50_001_000_000), &mut snap);
         assert!(snap.rx_bytes_per_sec > 0.0);
     }
 
