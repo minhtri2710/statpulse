@@ -156,29 +156,10 @@ impl FanHardware for SmcFanHardware {
     }
 
     fn set_power_mode(&mut self, mode: &str) -> Result<(), String> {
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
-        match mode {
-            "low" => {
-                pairs.push(("lowpowermode", "1"));
-            }
-            "auto" => {
-                pairs.push(("lowpowermode", "0"));
-                pairs.push(("powermode", "0"));
-            }
-            "high" => {
-                pairs.push(("lowpowermode", "0"));
-                pairs.push(("powermode", "2"));
-            }
-            _ => return Err("power mode must be 'low', 'auto', or 'high'".into()),
-        }
         let deadline = Instant::now() + TOOL_TIMEOUT;
-        for (key, val) in pairs {
-            let outcome = run_tool("/usr/bin/pmset", &["-a", key, val], deadline)?;
-            if key == "lowpowermode" {
-                outcome?;
-            }
-        }
-        Ok(())
+        apply_power_mode(mode, |key, val| {
+            run_tool("/usr/bin/pmset", &["-a", key, val], deadline)
+        })
     }
 
     fn purge_ram(&mut self) -> Result<(), String> {
@@ -186,10 +167,88 @@ impl FanHardware for SmcFanHardware {
     }
 }
 
+fn apply_power_mode(
+    mode: &str,
+    mut run: impl FnMut(&str, &str) -> Result<Result<(), String>, String>,
+) -> Result<(), String> {
+    // Each entry is (pmset_key, value, required).
+    // - "low": `lowpowermode 1` must succeed.
+    // - "auto": `lowpowermode 0` must succeed; `powermode 0` is best-effort
+    //   because Intel Macs and Macs without High Power Mode do not expose the
+    //   `powermode` key.
+    // - "high": both `lowpowermode 0` and `powermode 2` must succeed so a Mac
+    //   that rejects High Power Mode returns an error instead of false Ok.
+    let pairs: &[(&str, &str, bool)] = match mode {
+        "low" => &[("lowpowermode", "1", true)],
+        "auto" => &[("lowpowermode", "0", true), ("powermode", "0", false)],
+        "high" => &[("lowpowermode", "0", true), ("powermode", "2", true)],
+        _ => return Err("power mode must be 'low', 'auto', or 'high'".into()),
+    };
+    for &(key, val, required) in pairs {
+        let outcome = run(key, val)?;
+        if required {
+            outcome?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_tool;
+    use super::{apply_power_mode, run_tool};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn power_mode_high_propagates_powermode_failure() {
+        let mut calls = Vec::new();
+        let err = apply_power_mode("high", |key, val| {
+            calls.push((key.to_string(), val.to_string()));
+            if key == "powermode" {
+                Ok(Err("powermode is not supported on this Mac".into()))
+            } else {
+                Ok(Ok(()))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            calls,
+            vec![
+                ("lowpowermode".into(), "0".into()),
+                ("powermode".into(), "2".into()),
+            ]
+        );
+        assert!(err.contains("not supported"));
+    }
+
+    #[test]
+    fn power_mode_auto_tolerates_unsupported_powermode_key() {
+        let result = apply_power_mode("auto", |key, _val| {
+            if key == "powermode" {
+                Ok(Err("Error: unsupported key powermode".into()))
+            } else {
+                Ok(Ok(()))
+            }
+        });
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn power_mode_propagates_lowpowermode_and_runner_failures() {
+        let err = apply_power_mode("low", |_key, _val| Ok(Err("denied".into()))).unwrap_err();
+        assert_eq!(err, "denied");
+
+        let err = apply_power_mode("auto", |key, _val| {
+            if key == "powermode" {
+                Err("/usr/bin/pmset timed out".into())
+            } else {
+                Ok(Ok(()))
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("timed out"));
+
+        assert!(apply_power_mode("turbo", |_, _| Ok(Ok(()))).is_err());
+    }
 
     #[test]
     fn hung_tool_is_abandoned_at_the_deadline() {

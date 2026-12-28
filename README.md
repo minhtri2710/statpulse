@@ -93,6 +93,11 @@ Writing fan speed target values (`F*Tg`, `F*Md` / `F*md`, `Ftst`) on modern macO
 
 1. **Temperature & Telemetry Reading**: Runs completely unprivileged in user-space via IOKit.
 2. **Fan Actuation Service**: Prompt for administrator authorization once in **Settings -> Install Helper**. This transactionally installs `/Library/PrivilegedHelperTools/com.statpulse.fan-actuation` and `/Library/LaunchDaemons/com.statpulse.fan-actuation.plist`. The installer removes the retired helper under its original name after activating its replacement. The daemon authorizes only the active console user via `getpeereid(3)`, validates targets against hardware RPM envelopes, and automatically restores **System Auto** if the heartbeat lease expires or communication fails.
+3. **Local MCP Server (`statpulse --mcp`)**: Runs unauthenticated over local `stdio` with the invoking user's privileges. Every tool publishes MCP `readOnlyHint` / `destructiveHint` annotations so clients can gate approvals appropriately:
+   - **Destructive / process-affecting tools**: `kill_port`, `cleanup_orphans`, `set_process_paused`, `clean_stale_caches`, `thin_apfs_snapshots`, `unload_ollama_model`.
+   - **State-changing tools**: `set_thermal_mode`, `set_charge_limit`, `set_audio_device`, `toggle_mic_mute`.
+   - **Read-only tools**: `get_system_status`, `list_ports`, `inspect_process`, `list_containers`, `get_container_logs`, `get_prometheus_metrics`, `probe_http_ports`, `get_devices_health`, `get_ai_token_usage`, `export_telemetry_csv`, `list_audio_devices`.
+4. **Release Signing**: Releases are currently ad-hoc signed rather than Apple-notarized; see [ADR-0007](docs/adr/0007-adhoc-release-signing-and-update-trust.md) for the Gatekeeper and updater trust model.
 
 ---
 

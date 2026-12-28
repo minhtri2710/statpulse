@@ -597,16 +597,19 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "get_system_status",
                         "description": "Get live macOS CPU/GPU temperatures, fan RPM, memory pressure, disk free space, network throughput, active AI coding agents, and orphaned dev servers.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "list_ports",
                         "description": "List all listening TCP ports with PID, process name, project folder (cwd), parent launcher (Claude Code, Cursor, Terminal, Docker), and LAN exposure.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "kill_port",
                         "description": "Terminate the user-owned process listening on a given TCP port.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": { "port": { "type": "integer", "minimum": 1, "maximum": 65535 } },
@@ -616,11 +619,13 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "cleanup_orphans",
                         "description": "Detect and terminate orphaned dev server processes (ppid == 1) such as lingering node, vite, next, or python workers.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "inspect_process",
                         "description": "Deep-inspect a running process by PID (architecture arm64 vs Rosetta, parent process, cwd, code signature, hardened runtime, and open sockets/files).",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": { "pid": { "type": "integer", "minimum": 2 } },
@@ -630,6 +635,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "unload_ollama_model",
                         "description": "Unload a local LLM model from Ollama Unified Memory/VRAM (`ollama stop <name>`) to free RAM.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": { "name": { "type": "string" } },
@@ -639,16 +645,19 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "list_containers",
                         "description": "List running Docker / OrbStack containers with image, status, and mapped ports.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "get_prometheus_metrics",
                         "description": "Return live StatPulse hardware, thermal, memory, disk, network, and AI-agent telemetry formatted as Prometheus / OpenMetrics text.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "probe_http_ports",
                         "description": "Probe listening localhost TCP ports for HTTP status codes and page <title> metadata.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -663,11 +672,13 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "get_devices_health",
                         "description": "Get Bluetooth devices (battery & RSSI), USB tree, AC charger wattage, and battery health vitals.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "set_thermal_mode",
                         "description": "Switch StatPulse Thermal policy between system_auto, quiet, and performance.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -679,16 +690,19 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "get_ai_token_usage",
                         "description": "Get local AI coding agent token usage (5h/24h windows, estimated API cost), active agent sessions, and loaded local LLM models.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "export_telemetry_csv",
                         "description": "Return a CSV snapshot of live hardware temperatures, fan RPM, Apple Silicon power/clock rails, memory, disk, and network rates.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "set_process_paused",
                         "description": "Freeze (SIGSTOP) or resume (SIGCONT) a user-owned process by PID to curb background CPU/heat without losing state.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -701,11 +715,13 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "list_audio_devices",
                         "description": "List available CoreAudio output and input devices with current default flags.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "set_audio_device",
                         "description": "Switch the macOS default CoreAudio output or input device by ID.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -718,11 +734,13 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "toggle_mic_mute",
                         "description": "Toggle the default microphone input mute state.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
                         "name": "clean_stale_caches",
                         "description": "Safely clean rebuildable developer/AI caches older than min_age_days (minimum 7 days).",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -738,6 +756,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "set_charge_limit",
                         "description": "Configure battery hardware charge limit preferences (requires privileged helper for SMC actuation).",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -752,6 +771,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "get_container_logs",
                         "description": "Fetch recent stdout/stderr log lines from a Docker or OrbStack container by ID.",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -764,6 +784,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "thin_apfs_snapshots",
                         "description": "Reclaim purgeable disk space by thinning local Time Machine APFS snapshots.",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     }
                 ]
@@ -1109,6 +1130,45 @@ mod tests {
                 "set_thermal_mode",
                 "thin_apfs_snapshots",
                 "toggle_mic_mute",
+                "unload_ollama_model",
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_tools_declare_readonly_and_destructive_annotations() {
+        let tools = handle_mcp_request(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .expect("tools/list returns tools");
+        let list = tools["result"]["tools"].as_array().unwrap();
+        let mut destructive: Vec<&str> = Vec::new();
+        for tool in list {
+            let name = tool["name"].as_str().unwrap();
+            let ann = tool
+                .get("annotations")
+                .unwrap_or_else(|| panic!("{name} missing annotations"));
+            let read_only = ann["readOnlyHint"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name} missing boolean readOnlyHint"));
+            let is_destructive = ann["destructiveHint"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name} missing boolean destructiveHint"));
+            assert!(
+                !(read_only && is_destructive),
+                "{name} cannot be both read-only and destructive"
+            );
+            if is_destructive {
+                destructive.push(name);
+            }
+        }
+        destructive.sort_unstable();
+        assert_eq!(
+            destructive,
+            [
+                "clean_stale_caches",
+                "cleanup_orphans",
+                "kill_port",
+                "set_process_paused",
+                "thin_apfs_snapshots",
                 "unload_ollama_model",
             ]
         );
