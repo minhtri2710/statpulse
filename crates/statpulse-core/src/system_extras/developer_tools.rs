@@ -679,13 +679,23 @@ fn send_pause_signal(pid: u32, paused: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn cleanup_orphaned_dev_servers() -> Result<u32, String> {
-    let listed_at = std::time::SystemTime::now();
+fn orphans_to_clean() -> Vec<OrphanedProcessItem> {
     let ps_raw =
         cmd_stdout("/bin/ps", &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,comm="]).unwrap_or_default();
-    let orphans = detect_orphaned_dev_servers(&ps_raw, &[]);
+    let mut orphans = detect_orphaned_dev_servers(&ps_raw, &[]);
+    // `ps` names a coding agent only by its interpreter; the app's list does not.
+    #[cfg(target_os = "macos")]
+    orphans.retain(|item| {
+        crate::proc_info::pid_ppid_and_comm(item.pid)
+            .is_some_and(|(_, comm)| is_dev_server_binary(&comm))
+    });
+    orphans
+}
+
+pub fn cleanup_orphaned_dev_servers() -> Result<u32, String> {
+    let listed_at = std::time::SystemTime::now();
     let mut terminated = 0_u32;
-    for item in orphans {
+    for item in orphans_to_clean() {
         if terminate_listed_process(item.pid, listed_at).is_ok() {
             terminated += 1;
         }
@@ -3066,6 +3076,58 @@ mod tests {
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].pid, 9001);
         assert_eq!(orphans[0].port, Some(5173));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_spares_detached_agents_run_by_an_interpreter() {
+        use std::io::BufRead;
+
+        // Two orphans that run until this test closes their stdin: a detached
+        // coding agent and another node process.
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        std::fs::copy(std::env::current_exe().unwrap(), &node).unwrap();
+        let mut shell = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(
+                r#"body="--ignored --exact proc_info::tests::versioned_install_child"
+                exec 3<&0
+                "$0" /x/node_modules/@openai/codex/bin/codex.js $body <&3 >/dev/null 2>&1 &
+                echo $!
+                "$0" $body <&3 >/dev/null 2>&1 &
+                echo $!"#,
+            )
+            .arg(&node)
+            .env("STATPULSE_VERSIONED_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = shell.stdin.take();
+        let pids: Vec<u32> = std::io::BufReader::new(shell.stdout.take().unwrap())
+            .lines()
+            .take(2)
+            .map(|line| line.unwrap().parse().unwrap())
+            .collect();
+        shell.wait().unwrap();
+        let (agent, server) = (pids[0], pids[1]);
+
+        let running = |pid: u32| {
+            crate::proc_info::pid_ppid_and_comm(pid)
+                .is_some_and(|(ppid, comm)| ppid == 1 && !comm.ends_with("bash"))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(running(agent) && running(server)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = running(agent) && running(server);
+        let targets: Vec<u32> = orphans_to_clean().iter().map(|item| item.pid).collect();
+        drop(stdin);
+
+        assert!(started);
+        let cleaned = [targets.contains(&agent), targets.contains(&server)];
+        assert_eq!(cleaned, [false, true], "agent and server would be stopped");
     }
 
     #[test]
