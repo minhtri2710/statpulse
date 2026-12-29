@@ -76,8 +76,27 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         }
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),
         Some(Action::ChargeTopUp) => state.spawn_rt(|rt| rt.charge_top_up()),
-        Some(Action::PowerMode(mode)) => state.spawn_rt(move |rt| rt.change_power_mode(mode)),
+        Some(Action::PowerMode(mode)) => {
+            let show_devices = navigation(state, AppTab::Devices, |_| {});
+            state.spawn_rt(move |rt| {
+                change_power_mode(
+                    || rt.change_power_mode(mode),
+                    || rt.present_deep_link(show_devices),
+                );
+                // A window opened just now has not received the message yet.
+                rt.push_live_to_ui();
+                // After the message: reading the mode is slow if pmset hangs.
+                rt.refresh_devices();
+            });
+        }
         None => (),
+    }
+}
+
+/// The link opens no window by itself, so a failure has to show its message.
+fn change_power_mode(change: impl FnOnce() -> bool, show_message: impl FnOnce()) {
+    if !change() {
+        show_message();
     }
 }
 
@@ -94,18 +113,26 @@ fn only_listener(ports: Vec<ListeningPort>, port: u16) -> Result<ListeningPort, 
     Ok(target)
 }
 
-fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
+fn navigation(
+    state: &AppState,
+    tab: AppTab,
+    action: impl FnOnce(&mut AppState) + Send + 'static,
+) -> impl FnOnce(&mut AppState) + Send + 'static {
     let enabled = state
         .live
         .preferences
         .enabled_features
         .is_tab_enabled(tab.id());
-    let navigate = move |state: &mut AppState| {
+    move |state: &mut AppState| {
         state.set_tab(if enabled { tab } else { AppTab::Home });
         if enabled {
             action(state);
         }
-    };
+    }
+}
+
+fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
+    let navigate = navigation(state, tab, action);
     if let Some(rt) = &state.runtime {
         rt.present_deep_link(navigate);
     } else {
@@ -116,6 +143,15 @@ fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_power_mode_change_shows_its_message() {
+        for changed in [true, false] {
+            let mut shown = false;
+            change_power_mode(|| changed, || shown = true);
+            assert_eq!(shown, !changed);
+        }
+    }
 
     #[test]
     fn kill_port_never_guesses_between_listeners() {
