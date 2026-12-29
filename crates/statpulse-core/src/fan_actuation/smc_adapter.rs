@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 // The daemon serves one command at a time, so a tool that never exits would
 // also stop lease expiry. Stay below the client's 12 s socket timeout.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
-// The part of TOOL_TIMEOUT kept for turning Low Power Mode back on.
+// The part of TOOL_TIMEOUT kept for restoring the earlier power mode.
 const POWER_MODE_UNDO_TIME: Duration = Duration::from_secs(2);
 
 /// Run a system tool until `deadline`, returning its stderr if it failed.
@@ -228,46 +228,58 @@ fn apply_power_mode(
             Ok(_) => continue,
         };
         return Err(match &before {
-            Some(before) if low_power_touched => undo_low_power_off(error, before, run),
+            Some(before) if low_power_touched => undo_power_mode(error, before, run),
             _ => error,
         });
     }
     Ok(())
 }
 
-/// Turn Low Power Mode back on for the power sources that had it on, and add
-/// the outcome to `error`.
-fn undo_low_power_off(
+/// Turn Low and High Power Mode back on for the power sources that had them on,
+/// and add the outcome to `error`.
+fn undo_power_mode(
     mut error: String,
     before: &str,
     mut run: impl FnMut(&str, &str, &str) -> Result<Result<(), String>, String>,
 ) -> String {
-    let sources = low_power_by_source(before);
-    if sources.is_empty() || sources.iter().any(|(_, low_power)| low_power.is_none()) {
+    let sources = power_mode_by_source(before);
+    if sources.is_empty() || sources.iter().any(|(_, mode)| mode.is_none()) {
         error.push_str(
             "; Low Power Mode may have been turned off, its earlier setting could not be read",
         );
     }
-    let mut restored = None;
-    for (source, _) in sources.iter().filter(|(_, on)| *on == Some(true)) {
-        let outcome = run(source, "lowpowermode", "1").and_then(|outcome| outcome);
-        restored = Some(restored.unwrap_or(Ok(())).and(outcome));
-    }
-    match restored {
-        Some(Ok(())) => error.push_str("; Low Power Mode was turned back on"),
-        Some(Err(undo_error)) => error.push_str(&format!(
-            "; Low Power Mode was turned off and could not be turned back on: {undo_error}"
-        )),
-        None => (),
+    for (mode, name, key, val) in [
+        (SourceMode::Low, "Low Power Mode", "lowpowermode", "1"),
+        (SourceMode::High, "High Power Mode", "powermode", "2"),
+    ] {
+        let mut restored = None;
+        for (source, _) in sources.iter().filter(|(_, before)| *before == Some(mode)) {
+            let outcome = run(source, key, val).and_then(|outcome| outcome);
+            restored = Some(restored.unwrap_or(Ok(())).and(outcome));
+        }
+        match restored {
+            Some(Ok(())) => error.push_str(&format!("; {name} was turned back on")),
+            Some(Err(undo_error)) => error.push_str(&format!(
+                "; {name} was turned off and could not be turned back on: {undo_error}"
+            )),
+            None => (),
+        }
     }
     error
 }
 
-/// Read `pmset -g custom`: each power source's flag, and whether Low Power Mode
-/// is on there (`None` if not listed). Macs with High Power Mode list it as
-/// `powermode 1`, others as `lowpowermode 1`.
-fn low_power_by_source(settings: &str) -> Vec<(&'static str, Option<bool>)> {
-    let mut sources: Vec<(&'static str, Option<bool>)> = Vec::new();
+#[derive(Clone, Copy, PartialEq)]
+enum SourceMode {
+    Normal,
+    Low,
+    High,
+}
+
+/// Read `pmset -g custom`: each power source's flag and its mode (`None` if not
+/// listed). Macs with High Power Mode list Low Power Mode as `powermode 1`,
+/// others as `lowpowermode 1`.
+fn power_mode_by_source(settings: &str) -> Vec<(&'static str, Option<SourceMode>)> {
+    let mut sources: Vec<(&'static str, Option<SourceMode>)> = Vec::new();
     for line in settings.lines() {
         let flag = match line.trim() {
             "Battery Power:" => Some("-b"),
@@ -280,10 +292,15 @@ fn low_power_by_source(settings: &str) -> Vec<(&'static str, Option<bool>)> {
             continue;
         }
         let mut words = line.split_whitespace();
-        if let (Some("lowpowermode" | "powermode"), Some(value), Some((_, low_power))) =
+        if let (Some(key @ ("lowpowermode" | "powermode")), Some(value), Some((_, mode))) =
             (words.next(), words.next(), sources.last_mut())
         {
-            *low_power = Some(*low_power == Some(true) || value == "1");
+            match (key, value) {
+                (_, "1") => *mode = Some(SourceMode::Low),
+                ("powermode", "2") => *mode = Some(SourceMode::High),
+                (_, "0") => *mode = mode.or(Some(SourceMode::Normal)),
+                _ => (),
+            }
         }
     }
     sources
@@ -352,6 +369,30 @@ mod tests {
             assert_eq!(calls[2..], restored);
             assert!(err.contains("not supported"), "{err}");
             assert!(err.contains("Low Power Mode was turned back on"), "{err}");
+        }
+    }
+
+    #[test]
+    fn failed_high_power_mode_restores_high_power_where_it_was_on() {
+        for (settings, restored) in [
+            (
+                "Battery Power:\n powermode 0\nAC Power:\n powermode 2\n",
+                vec!["-c powermode 2"],
+            ),
+            (
+                "Battery Power:\n powermode 1\nAC Power:\n lowpowermode 0\n powermode 2\n",
+                vec!["-b lowpowermode 1", "-c powermode 2"],
+            ),
+        ] {
+            let (err, calls) = failed_high(settings, |call| {
+                Ok(if call == "-a powermode 2" {
+                    Err("not supported on battery".into())
+                } else {
+                    Ok(())
+                })
+            });
+            assert_eq!(calls[2..], restored);
+            assert!(err.contains("not supported on battery"), "{err}");
         }
     }
 
