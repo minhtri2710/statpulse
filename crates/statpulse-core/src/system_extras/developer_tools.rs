@@ -2211,10 +2211,25 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<u64> {
 
 pub type JsonlLineUsage = (Option<u64>, u64, u64, u64, Option<String>);
 
+/// Major and minor version from what follows "opus" in a model name, 0 where
+/// there is none. Longer numbers are release dates.
+fn opus_version(name: &str) -> (u32, u32) {
+    let mut parts = name
+        .trim_start_matches(['-', '.', ' '])
+        .split(['-', '.', '@', ':', '['])
+        .map(|part| part.parse().ok().filter(|n| *n < 100).unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
 pub fn model_token_rates_per_million(model: Option<&str>) -> (f64, f64, f64) {
     let lower = model.unwrap_or("").to_ascii_lowercase();
-    if lower.contains("opus") {
-        (15.0, 75.0, 1.50)
+    if let Some((_, version)) = lower.split_once("opus") {
+        // https://platform.claude.com/docs/en/about-claude/pricing
+        match opus_version(version) {
+            (0..=3, _) | (4, 0..=4) => (15.0, 75.0, 1.50),
+            (4, _) | (5, 0..=4) => (5.0, 25.0, 0.50),
+            _ => (4.0, 20.0, 0.20),
+        }
     } else if lower.contains("haiku") || lower.contains("flash") || lower.contains("mini") {
         (0.80, 4.0, 0.08)
     } else if lower.contains("gpt-5") || lower.contains("o3") || lower.contains("codex") {
@@ -3114,6 +3129,41 @@ mod tests {
         assert_eq!(cursor_agents[0].process_count, 2);
         assert_eq!(cursor_agents[0].cpu_percent, 5.0);
         assert_eq!(cursor_agents[0].memory_mb, 300.0);
+    }
+
+    #[test]
+    fn opus_rates_follow_the_model_version() {
+        for (models, rates) in [
+            (
+                &[
+                    "claude-3-opus-20240229",
+                    "claude-opus-4-20250514",
+                    "claude-opus-4@20250514",
+                    "claude-opus-4",
+                    "claude-opus-4-1-20250805",
+                    "anthropic/claude-opus-4.1",
+                    "claude-opus-4-thinking-16k",
+                ][..],
+                (15.0, 75.0, 1.50),
+            ),
+            (
+                &[
+                    "claude-opus-4-5-20251101",
+                    "anthropic/claude-opus-4.6",
+                    "claude-opus-4-8",
+                    "claude-opus-5",
+                    "claude-opus-5-thinking-32k",
+                    "claude-opus-4-5-thinking-32k",
+                    "us.anthropic.claude-opus-4-6-v1:0",
+                ],
+                (5.0, 25.0, 0.50),
+            ),
+            (&["claude-opus-5-5", "claude-opus-5-6"], (4.0, 20.0, 0.20)),
+        ] {
+            for model in models {
+                assert_eq!(model_token_rates_per_million(Some(model)), rates, "{model}");
+            }
+        }
     }
 
     #[test]
