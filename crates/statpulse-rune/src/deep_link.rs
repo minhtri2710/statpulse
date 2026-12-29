@@ -83,6 +83,10 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
                     || rt.change_power_mode(mode),
                     || rt.present_deep_link(show_devices),
                 );
+                // A window opened just now has not received the message yet.
+                rt.push_live_to_ui();
+                // After the message: reading the mode is slow if pmset hangs.
+                rt.refresh_devices();
             });
         }
         None => (),

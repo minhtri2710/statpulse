@@ -3021,7 +3021,7 @@ impl StatPulseRuntime {
         }
     }
 
-    /// Returns whether the change succeeded.
+    /// Returns whether the change succeeded. Does not refresh the shown mode.
     pub fn change_power_mode(&self, mode: &'static str) -> bool {
         let result = client::set_power_mode(mode);
         let changed = result.is_ok();
@@ -3029,8 +3029,7 @@ impl StatPulseRuntime {
             Ok(()) => format!("Power mode set to {mode}"),
             Err(e) => format!("Power mode change failed: {e}"),
         };
-        self.live.lock().unwrap().status_message = Some(message);
-        self.refresh_devices();
+        self.show_status(message);
         changed
     }
 
