@@ -38,9 +38,10 @@ pub enum FanResponse {
     },
 }
 
-// Rejected means input validation failed before any actuation was attempted;
-// Unconfirmed means hardware work was started but its outcome failed, so a
-// fan may have been left under manual control and recovery must be armed.
+// Unconfirmed means fan or charging work was started but its outcome failed, so
+// a fan may have been left under manual control and recovery must be armed.
+// Rejected is any failure that needs no such recovery: usually nothing was
+// attempted, but a failed SetPowerMode or PurgeRam may have had some effect.
 #[derive(Debug)]
 pub enum CommandError {
     Rejected(String),

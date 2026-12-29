@@ -3021,13 +3021,17 @@ impl StatPulseRuntime {
         }
     }
 
-    pub fn change_power_mode(&self, mode: &'static str) {
-        let message = match client::set_power_mode(mode) {
+    /// Returns whether the change succeeded.
+    pub fn change_power_mode(&self, mode: &'static str) -> bool {
+        let result = client::set_power_mode(mode);
+        let changed = result.is_ok();
+        let message = match result {
             Ok(()) => format!("Power mode set to {mode}"),
             Err(e) => format!("Power mode change failed: {e}"),
         };
         self.live.lock().unwrap().status_message = Some(message);
         self.refresh_devices();
+        changed
     }
 
     pub fn set_audio_volume(&self, out: Option<u8>, inp: Option<u8>, muted: Option<bool>) {

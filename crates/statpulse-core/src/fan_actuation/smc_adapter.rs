@@ -11,22 +11,37 @@ use std::time::{Duration, Instant};
 // The daemon serves one command at a time, so a tool that never exits would
 // also stop lease expiry. Stay below the client's 12 s socket timeout.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+// The part of TOOL_TIMEOUT kept for turning Low Power Mode back on.
+const POWER_MODE_UNDO_TIME: Duration = Duration::from_secs(2);
 
 /// Run a system tool until `deadline`, returning its stderr if it failed.
 fn run_tool(program: &str, args: &[&str], deadline: Instant) -> Result<Result<(), String>, String> {
+    Ok(read_tool(program, args, deadline)?.map(|_| ()))
+}
+
+/// Like `run_tool`, returning stdout. Only for tools with little output: it is
+/// read after the tool has exited.
+fn read_tool(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<Result<String, String>, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to run {program}: {error}"))?;
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            if status.success() {
-                return Ok(Ok(()));
-            }
             let mut message = String::new();
+            if status.success() {
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut message);
+                }
+                return Ok(Ok(message));
+            }
             if let Some(mut stderr) = child.stderr.take() {
                 let _ = stderr.read_to_string(&mut message);
             }
@@ -157,9 +172,20 @@ impl FanHardware for SmcFanHardware {
 
     fn set_power_mode(&mut self, mode: &str) -> Result<(), String> {
         let deadline = Instant::now() + TOOL_TIMEOUT;
-        apply_power_mode(mode, |key, val| {
-            run_tool("/usr/bin/pmset", &["-a", key, val], deadline)
-        })
+        let change_deadline = deadline - POWER_MODE_UNDO_TIME;
+        apply_power_mode(
+            mode,
+            || read_tool("/usr/bin/pmset", &["-g", "custom"], change_deadline),
+            |source, key, val| {
+                // Only undoing a change addresses a single power source.
+                let deadline = if source == "-a" {
+                    change_deadline
+                } else {
+                    deadline
+                };
+                run_tool("/usr/bin/pmset", &[source, key, val], deadline)
+            },
+        )
     }
 
     fn purge_ram(&mut self) -> Result<(), String> {
@@ -169,7 +195,8 @@ impl FanHardware for SmcFanHardware {
 
 fn apply_power_mode(
     mode: &str,
-    mut run: impl FnMut(&str, &str) -> Result<Result<(), String>, String>,
+    read_settings: impl FnOnce() -> Result<Result<String, String>, String>,
+    mut run: impl FnMut(&str, &str, &str) -> Result<Result<(), String>, String>,
 ) -> Result<(), String> {
     // Each entry is (pmset_key, value, required).
     // - "low": `lowpowermode 1` must succeed.
@@ -184,13 +211,82 @@ fn apply_power_mode(
         "high" => &[("lowpowermode", "0", true), ("powermode", "2", true)],
         _ => return Err("power mode must be 'low', 'auto', or 'high'".into()),
     };
+    // "high" turns Low Power Mode off before the step that can fail, so it has
+    // to know what to turn back on.
+    let before = match mode {
+        "high" => Some(read_settings()??),
+        _ => None,
+    };
+    let mut low_power_touched = false;
     for &(key, val, required) in pairs {
-        let outcome = run(key, val)?;
-        if required {
-            outcome?;
-        }
+        let outcome = run("-a", key, val);
+        // A write that timed out may still have taken effect.
+        low_power_touched |= key == "lowpowermode" && !matches!(outcome, Ok(Err(_)));
+        let error = match outcome {
+            Err(error) => error,
+            Ok(Err(error)) if required => error,
+            Ok(_) => continue,
+        };
+        return Err(match &before {
+            Some(before) if low_power_touched => undo_low_power_off(error, before, run),
+            _ => error,
+        });
     }
     Ok(())
+}
+
+/// Turn Low Power Mode back on for the power sources that had it on, and add
+/// the outcome to `error`.
+fn undo_low_power_off(
+    mut error: String,
+    before: &str,
+    mut run: impl FnMut(&str, &str, &str) -> Result<Result<(), String>, String>,
+) -> String {
+    let sources = low_power_by_source(before);
+    if sources.is_empty() || sources.iter().any(|(_, low_power)| low_power.is_none()) {
+        error.push_str(
+            "; Low Power Mode may have been turned off, its earlier setting could not be read",
+        );
+    }
+    let mut restored = None;
+    for (source, _) in sources.iter().filter(|(_, on)| *on == Some(true)) {
+        let outcome = run(source, "lowpowermode", "1").and_then(|outcome| outcome);
+        restored = Some(restored.unwrap_or(Ok(())).and(outcome));
+    }
+    match restored {
+        Some(Ok(())) => error.push_str("; Low Power Mode was turned back on"),
+        Some(Err(undo_error)) => error.push_str(&format!(
+            "; Low Power Mode was turned off and could not be turned back on: {undo_error}"
+        )),
+        None => (),
+    }
+    error
+}
+
+/// Read `pmset -g custom`: each power source's flag, and whether Low Power Mode
+/// is on there (`None` if not listed). Macs with High Power Mode list it as
+/// `powermode 1`, others as `lowpowermode 1`.
+fn low_power_by_source(settings: &str) -> Vec<(&'static str, Option<bool>)> {
+    let mut sources: Vec<(&'static str, Option<bool>)> = Vec::new();
+    for line in settings.lines() {
+        let flag = match line.trim() {
+            "Battery Power:" => Some("-b"),
+            "AC Power:" => Some("-c"),
+            "UPS Power:" => Some("-u"),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            sources.push((flag, None));
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        if let (Some("lowpowermode" | "powermode"), Some(value), Some((_, low_power))) =
+            (words.next(), words.next(), sources.last_mut())
+        {
+            *low_power = Some(*low_power == Some(true) || value == "1");
+        }
+    }
+    sources
 }
 
 #[cfg(test)]
@@ -198,31 +294,142 @@ mod tests {
     use super::{apply_power_mode, run_tool};
     use std::time::{Duration, Instant};
 
+    const LOW_POWER_OFF: &str = "Battery Power:\n lowpowermode 0\nAC Power:\n lowpowermode 0\n";
+
+    // Switch to high with `settings` as the state before, answering each write
+    // from `reply`. Returns the error and the writes made.
+    fn failed_high(
+        settings: &str,
+        mut reply: impl FnMut(&str) -> Result<Result<(), String>, String>,
+    ) -> (String, Vec<String>) {
+        let mut calls = Vec::new();
+        let err = apply_power_mode(
+            "high",
+            || Ok(Ok(settings.into())),
+            |source, key, val| {
+                let call = format!("{source} {key} {val}");
+                let outcome = reply(&call);
+                calls.push(call);
+                outcome
+            },
+        )
+        .unwrap_err();
+        (err, calls)
+    }
+
+    fn reject_high(call: &str) -> Result<Result<(), String>, String> {
+        Ok(if call == "-a powermode 2" {
+            Err("powermode is not supported on this Mac".into())
+        } else {
+            Ok(())
+        })
+    }
+
     #[test]
     fn power_mode_high_propagates_powermode_failure() {
-        let mut calls = Vec::new();
-        let err = apply_power_mode("high", |key, val| {
-            calls.push((key.to_string(), val.to_string()));
-            if key == "powermode" {
-                Ok(Err("powermode is not supported on this Mac".into()))
+        let (err, calls) = failed_high(LOW_POWER_OFF, reject_high);
+        assert_eq!(calls, ["-a lowpowermode 0", "-a powermode 2"]);
+        assert_eq!(err, "powermode is not supported on this Mac");
+    }
+
+    #[test]
+    fn failed_high_power_mode_restores_low_power_only_where_it_was_on() {
+        for (settings, restored) in [
+            (
+                "Battery Power:\n lowpowermode 1\n sleep 1\nAC Power:\n lowpowermode 0\n",
+                vec!["-b lowpowermode 1"],
+            ),
+            (
+                "Battery Power:\n powermode            1\nAC Power:\n powermode            1\n",
+                vec!["-b lowpowermode 1", "-c lowpowermode 1"],
+            ),
+            (
+                "AC Power:\n powermode 0\nUPS Power:\n powermode 1\n",
+                vec!["-u lowpowermode 1"],
+            ),
+        ] {
+            let (err, calls) = failed_high(settings, reject_high);
+            assert_eq!(calls[2..], restored);
+            assert!(err.contains("not supported"), "{err}");
+            assert!(err.contains("Low Power Mode was turned back on"), "{err}");
+        }
+    }
+
+    #[test]
+    fn timed_out_high_power_mode_restores_low_power() {
+        for hung in ["-a lowpowermode 0", "-a powermode 2"] {
+            let (err, calls) = failed_high("Battery Power:\n lowpowermode 1\n", |call| {
+                if call == hung {
+                    Err("/usr/bin/pmset timed out".into())
+                } else {
+                    Ok(Ok(()))
+                }
+            });
+            assert_eq!(calls.last().unwrap(), "-b lowpowermode 1");
+            assert!(err.contains("timed out"), "{err}");
+        }
+    }
+
+    #[test]
+    fn low_power_that_cannot_be_restored_is_reported() {
+        let (err, _) = failed_high("Battery Power:\n lowpowermode 1\n", |call| {
+            if call == "-b lowpowermode 1" {
+                Ok(Err("denied".into()))
             } else {
-                Ok(Ok(()))
+                reject_high(call)
             }
-        })
-        .unwrap_err();
-        assert_eq!(
-            calls,
-            vec![
-                ("lowpowermode".into(), "0".into()),
-                ("powermode".into(), "2".into()),
-            ]
-        );
-        assert!(err.contains("not supported"));
+        });
+        assert!(err.contains("not supported"), "{err}");
+        assert!(err.contains("could not be turned back on"), "{err}");
+        assert!(err.contains("denied"), "{err}");
+    }
+
+    #[test]
+    fn unknown_previous_low_power_state_is_reported_and_not_guessed() {
+        for settings in ["", "Battery Power:\n sleep 1\nAC Power:\n lowpowermode 0\n"] {
+            let (err, calls) = failed_high(settings, reject_high);
+            assert_eq!(calls.len(), 2);
+            assert!(
+                err.contains("Low Power Mode may have been turned off"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_power_mode_changes_nothing_when_settings_cannot_be_read() {
+        for reply in [Ok(Err("denied".into())), Err("timed out".into())] {
+            let mut writes = 0;
+            let result = apply_power_mode(
+                "high",
+                || reply,
+                |_, _, _| {
+                    writes += 1;
+                    Ok(Ok(()))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(writes, 0);
+        }
+    }
+
+    #[test]
+    fn rejected_low_power_write_needs_no_restore() {
+        let (err, calls) = failed_high("Battery Power:\n lowpowermode 1\n", |_| {
+            Ok(Err("denied".into()))
+        });
+        assert_eq!(calls, ["-a lowpowermode 0"]);
+        assert_eq!(err, "denied");
+    }
+
+    // Only switching to high needs the previous settings.
+    fn unread() -> Result<Result<String, String>, String> {
+        panic!("settings were read")
     }
 
     #[test]
     fn power_mode_auto_tolerates_unsupported_powermode_key() {
-        let result = apply_power_mode("auto", |key, _val| {
+        let result = apply_power_mode("auto", unread, |_, key, _| {
             if key == "powermode" {
                 Ok(Err("Error: unsupported key powermode".into()))
             } else {
@@ -234,10 +441,10 @@ mod tests {
 
     #[test]
     fn power_mode_propagates_lowpowermode_and_runner_failures() {
-        let err = apply_power_mode("low", |_key, _val| Ok(Err("denied".into()))).unwrap_err();
+        let err = apply_power_mode("low", unread, |_, _, _| Ok(Err("denied".into()))).unwrap_err();
         assert_eq!(err, "denied");
 
-        let err = apply_power_mode("auto", |key, _val| {
+        let err = apply_power_mode("auto", unread, |_, key, _| {
             if key == "powermode" {
                 Err("/usr/bin/pmset timed out".into())
             } else {
@@ -247,7 +454,7 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("timed out"));
 
-        assert!(apply_power_mode("turbo", |_, _| Ok(Ok(()))).is_err());
+        assert!(apply_power_mode("turbo", unread, |_, _, _| Ok(Ok(()))).is_err());
     }
 
     #[test]
