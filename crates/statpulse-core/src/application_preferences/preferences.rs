@@ -85,12 +85,17 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
                             }
                         });
                 let (actual, error) = outcome?;
+                // macOS can take a while to answer; keep what was saved since.
+                if let Ok(Some(stored)) = self.store.load() {
+                    updated = stored;
+                }
                 updated.launch_at_login = actual;
                 self.current = updated.clone();
+                let saved = self.store.save(&updated);
                 if let Some(error) = error {
                     return Err(error);
                 }
-                return Ok(updated);
+                return saved.map(|()| updated);
             }
             ApplicationPreferenceChange::SetMenuBarStyle { value } => {
                 updated.menu_bar_style = value;
@@ -387,6 +392,52 @@ mod tests {
             module(shared).current().temperature_unit,
             TemperatureUnit::Fahrenheit
         );
+    }
+
+    #[test]
+    fn launch_at_login_survives_reload() {
+        let store = MemoryStore::default();
+        module(store.clone())
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
+            .unwrap();
+        assert!(module(store).current().launch_at_login);
+    }
+
+    #[test]
+    fn launch_at_login_keeps_a_change_saved_while_macos_answers() {
+        // Another process saves while the slow login item call runs.
+        struct SlowAutostart(MemoryStore);
+        impl AutostartAdapter for SlowAutostart {
+            fn is_enabled(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn set_enabled(&mut self, _: bool) -> Result<(), String> {
+                self.0.save(&ApplicationPreferences {
+                    telemetry_interval_ms: 2_500,
+                    ..Default::default()
+                })
+            }
+        }
+        let store = MemoryStore::default();
+        ApplicationPreferencesModule::load(store.clone(), SlowAutostart(store.clone()))
+            .unwrap()
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
+            .unwrap();
+        let saved = module(store).current();
+        assert!(saved.launch_at_login);
+        assert_eq!(saved.telemetry_interval_ms, 2_500);
+    }
+
+    #[test]
+    fn launch_at_login_that_cannot_be_saved_still_shows_the_actual_state() {
+        let mut preferences = module(MemoryStore {
+            fail_save: true,
+            ..Default::default()
+        });
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
+            .is_err());
+        assert!(preferences.current().launch_at_login);
     }
 
     #[test]
