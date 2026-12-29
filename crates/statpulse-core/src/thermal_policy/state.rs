@@ -225,6 +225,11 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
             }
             return Err("manual Fan control requires fresh hardware telemetry".into());
         }
+        if self.manual_plan_active && self.applied_targets.keys().ne([&fan_id]) {
+            // An automatic trigger holds every fan. Manual control suspends it,
+            // so the other fans must not keep its last targets.
+            self.force_restore_system_auto()?;
+        }
         match self.fan_actuation.set_target(fan_id, rpm) {
             Ok(()) => {
                 self.direct_fans.insert(fan_id);
@@ -812,6 +817,53 @@ mod tests {
             shared_store,
             shared_fan_actuation,
         )
+    }
+
+    #[test]
+    fn manual_fan_during_an_auto_trigger_releases_the_other_fan() {
+        let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings::default());
+        state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+        let cool = snapshot_two_fans(Some(45.0), 1_000);
+        state.process_snapshot_at(&cool, 1_000).unwrap();
+        assert_eq!(fan_actuation.direct_requests.borrow().len(), 2);
+        let restores = *fan_actuation.restore_count.borrow();
+
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state
+            .direct_actuation_at(target, Some(&cool), 1_000)
+            .unwrap();
+        let hot = snapshot_two_fans(Some(95.0), 2_000);
+        state.process_snapshot_at(&hot, 2_000).unwrap();
+
+        // Fan 1 went back to System Auto before fan 0 was set.
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores + 1);
+        assert_eq!(
+            fan_actuation.direct_requests.borrow()[2..],
+            [DirectFanActuationRequest::Target {
+                fan_id: 0,
+                rpm: 3000
+            }]
+        );
+    }
+
+    #[test]
+    fn manual_control_of_the_only_fan_takes_over_an_auto_trigger_directly() {
+        let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings::default());
+        state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+        let cool = snapshot(Some(45.0), 1_000);
+        state.process_snapshot_at(&cool, 1_000).unwrap();
+        let restores = *fan_actuation.restore_count.borrow();
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state
+            .direct_actuation_at(target, Some(&cool), 1_000)
+            .unwrap();
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores);
     }
 
     #[test]
