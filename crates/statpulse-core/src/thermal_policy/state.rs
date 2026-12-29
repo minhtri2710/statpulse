@@ -326,6 +326,23 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.force_restore_system_auto()
     }
 
+    /// One telemetry tick of the app. `fans_enabled` is the Fans feature switch.
+    pub fn tick(
+        &mut self,
+        fans_enabled: bool,
+        triggers: &crate::application_preferences::contract::AutoThermalTriggers,
+        snapshot: &HardwareTelemetrySnapshot,
+    ) {
+        if fans_enabled {
+            self.apply_auto_thermal_triggers(triggers, snapshot);
+            let _ = self.process_snapshot(snapshot);
+        } else if self.blast.is_none() {
+            // Nothing else ends a hold here: re-asserting a charge hold keeps
+            // the helper's shared lease alive. A Dust Blast ends by itself.
+            let _ = self.restore_system_auto();
+        }
+    }
+
     pub fn process_snapshot(
         &mut self,
         snapshot: &HardwareTelemetrySnapshot,
@@ -812,6 +829,53 @@ mod tests {
             shared_store,
             shared_fan_actuation,
         )
+    }
+
+    #[test]
+    fn turning_the_fans_feature_off_releases_held_fans_once() {
+        let triggers = Default::default();
+        for mode in [
+            ThermalPolicyMode::Performance,
+            ThermalPolicyMode::SystemAuto,
+        ] {
+            let manual = mode == ThermalPolicyMode::SystemAuto;
+            let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings {
+                mode,
+                rules: vec![],
+            });
+            let fresh = snapshot(Some(70.0), crate::clock::now_unix_ms());
+            state.tick(true, &triggers, &fresh);
+            if manual {
+                let target = DirectFanActuationRequest::Target {
+                    fan_id: 0,
+                    rpm: 3000,
+                };
+                state.direct_actuation(target, Some(&fresh)).unwrap();
+            }
+            assert_eq!(fan_actuation.direct_requests.borrow().len(), 1);
+            let restores = *fan_actuation.restore_count.borrow();
+
+            state.tick(false, &triggers, &fresh);
+            state.tick(false, &triggers, &fresh);
+            assert_eq!(*fan_actuation.restore_count.borrow(), restores + 1);
+        }
+    }
+
+    #[test]
+    fn fans_held_when_the_feature_is_turned_off_are_released_until_confirmed() {
+        let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+        let fresh = snapshot(Some(70.0), crate::clock::now_unix_ms());
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state.direct_actuation(target, Some(&fresh)).unwrap();
+        state.fan_actuation.fail_restore = true;
+        state.tick(false, &Default::default(), &fresh);
+        state.fan_actuation.fail_restore = false;
+        state.tick(false, &Default::default(), &fresh);
+        state.tick(false, &Default::default(), &fresh);
+        assert_eq!(*state.fan_actuation.restore_count.borrow(), 2);
     }
 
     #[test]

@@ -1948,11 +1948,11 @@ impl StatPulseRuntime {
         let need_rusage = win_visible && prefs.enabled_features.apps && tab == AppTab::Apps;
 
         let snapshot = statpulse_core::tray_telemetry_snapshot_scoped(need_procs, need_rusage);
-        if prefs.enabled_features.fans {
-            let mut policy = self.policy.lock().unwrap();
-            policy.apply_auto_thermal_triggers(&prefs.auto_thermal, &snapshot);
-            let _ = policy.process_snapshot(&snapshot);
-        }
+        self.policy.lock().unwrap().tick(
+            prefs.enabled_features.fans,
+            &prefs.auto_thermal,
+            &snapshot,
+        );
 
         if let Ok(mut charge) = self.charge_runtime.lock() {
             if !prefs.enabled_features.devices {
