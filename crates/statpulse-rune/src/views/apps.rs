@@ -239,17 +239,20 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                 );
             }
 
+            let pause_chips = pause_actions(p).into_iter().map(|(label, target, pause)| {
+                action_chip(
+                    format!("apps-{}-{idx}", label.to_lowercase()),
+                    label,
+                    !pause,
+                    None,
+                    palette,
+                    move |s| s.set_process_paused(target.0, target.1, pause),
+                )
+            });
             let actions = row()
                 .key(format!("apps-acts-{idx}"))
                 .gap(4.0)
-                .child(action_chip(
-                    format!("apps-pause-{idx}"),
-                    if paused { "Resume" } else { "Pause" },
-                    paused,
-                    None,
-                    palette,
-                    move |s| s.set_process_paused(pid, start_sec, !paused),
-                ))
+                .children(pause_chips)
                 .child(action_chip(
                     format!("apps-insp-{idx}"),
                     "Inspect",
@@ -421,9 +424,35 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
     root
 }
 
+/// The Pause and Resume buttons of a row: label, PID with start time, and
+/// whether it pauses.
+fn pause_actions(p: &ProcessReading) -> Vec<(&'static str, (u32, u64), bool)> {
+    let mut actions = Vec::new();
+    if !p.is_paused {
+        actions.push(("Pause", (p.primary_pid, p.start_sec), true));
+    }
+    if let Some(paused) = p.paused_process {
+        actions.push(("Resume", paused, false));
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_process_can_be_resumed_without_losing_pause_for_the_others() {
+        let mut p = proc_item("node", 90.0, 100.0, None);
+        assert_eq!(pause_actions(&p), [("Pause", (100, 0), true)]);
+        p.paused_process = Some((101, 5));
+        assert_eq!(
+            pause_actions(&p),
+            [("Pause", (100, 0), true), ("Resume", (101, 5), false)]
+        );
+        p.is_paused = true;
+        assert_eq!(pause_actions(&p), [("Resume", (101, 5), false)]);
+    }
 
     fn proc_item(name: &str, cpu: f64, mem: f64, energy: Option<f64>) -> ProcessReading {
         ProcessReading {
@@ -434,6 +463,7 @@ mod tests {
             primary_pid: 100,
             start_sec: 0,
             is_paused: false,
+            paused_process: None,
             energy_mw: energy,
             disk_io_bps: 0.0,
             phys_footprint_mb: Some(mem),

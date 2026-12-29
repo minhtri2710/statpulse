@@ -60,8 +60,12 @@ pub struct ProcessReading {
     /// Identifies the process behind primary_pid; 0 when it is unknown.
     #[serde(skip)]
     pub start_sec: u64,
+    /// Whether every process of the app is paused.
     #[serde(default)]
     pub is_paused: bool,
+    /// PID and start time of a paused process, also while others still run.
+    #[serde(skip)]
+    pub paused_process: Option<(u32, u64)>,
     #[serde(default)]
     pub energy_mw: Option<f64>,
     #[serde(default)]
@@ -137,6 +141,7 @@ impl HardwareTelemetrySnapshot {
                     primary_pid: 4242,
                     start_sec: 0,
                     is_paused: false,
+                    paused_process: None,
                     energy_mw: Some(1250.0),
                     disk_io_bps: 0.0,
                     phys_footprint_mb: Some(1420.0),
