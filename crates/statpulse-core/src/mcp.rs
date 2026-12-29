@@ -597,7 +597,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     {
                         "name": "get_system_status",
                         "description": "Get live macOS CPU/GPU temperatures, fan RPM, memory pressure, disk free space, network throughput, active AI coding agents, and orphaned dev servers.",
-                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
@@ -1141,6 +1141,7 @@ mod tests {
             .expect("tools/list returns tools");
         let list = tools["result"]["tools"].as_array().unwrap();
         let mut destructive: Vec<&str> = Vec::new();
+        let mut open_world: Vec<&str> = Vec::new();
         for tool in list {
             let name = tool["name"].as_str().unwrap();
             let ann = tool
@@ -1159,6 +1160,12 @@ mod tests {
             if is_destructive {
                 destructive.push(name);
             }
+            if ann["openWorldHint"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name} missing boolean openWorldHint"))
+            {
+                open_world.push(name);
+            }
         }
         destructive.sort_unstable();
         assert_eq!(
@@ -1172,5 +1179,7 @@ mod tests {
                 "unload_ollama_model",
             ]
         );
+        // The full status snapshot pings 1.1.1.1 and runs `brew outdated`.
+        assert_eq!(open_world, ["get_system_status"]);
     }
 }
