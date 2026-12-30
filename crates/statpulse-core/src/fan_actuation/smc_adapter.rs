@@ -190,7 +190,7 @@ impl FanHardware for SmcFanHardware {
     }
 
     fn set_power_mode(&mut self, mode: &str) -> Result<(), String> {
-        set_power_mode_with("/usr/bin/pmset", mode, TOOL_TIMEOUT)
+        set_power_mode_with(&["/usr/bin/pmset"], mode, TOOL_TIMEOUT)
     }
 
     fn purge_ram(&mut self) -> Result<(), String> {
@@ -198,12 +198,20 @@ impl FanHardware for SmcFanHardware {
     }
 }
 
-fn set_power_mode_with(pmset: &str, mode: &str, limit: Duration) -> Result<(), String> {
+/// `pmset` is the program and any arguments that come before those of pmset.
+fn set_power_mode_with(pmset: &[&str], mode: &str, limit: Duration) -> Result<(), String> {
+    let (program, first_args) = (pmset[0], &pmset[1..]);
     let deadline = Instant::now() + limit;
     let change_deadline = deadline - 3 * POWER_MODE_UNDO_TIME;
     apply_power_mode(
         mode,
-        || read_tool(pmset, &["-g", "custom"], change_deadline),
+        || {
+            read_tool(
+                program,
+                &[first_args, &["-g", "custom"]].concat(),
+                change_deadline,
+            )
+        },
         |source, key, val| {
             // Only undoing a change addresses a single power source.
             let deadline = if source == "-a" {
@@ -211,7 +219,11 @@ fn set_power_mode_with(pmset: &str, mode: &str, limit: Duration) -> Result<(), S
             } else {
                 deadline.min(Instant::now() + POWER_MODE_UNDO_TIME)
             };
-            run_tool(pmset, &[source, key, val], deadline)
+            run_tool(
+                program,
+                &[first_args, &[source, key, val]].concat(),
+                deadline,
+            )
         },
     )
 }
@@ -512,15 +524,16 @@ mod tests {
     /// Switch to high through a fake pmset, a script run with the arguments of
     /// each call. Returns the result, the calls in order and the time taken.
     fn high_with_fake_pmset(script: &str) -> (Result<(), String>, Vec<String>, Duration) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let pmset = dir.path().join("pmset");
         let log = dir.path().join("log");
-        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display());
+        let script = format!("echo \"$*\" >> '{}'\n{script}\n", log.display());
         std::fs::write(&pmset, script).unwrap();
-        std::fs::set_permissions(&pmset, PermissionsExt::from_mode(0o755)).unwrap();
+        // Not run as an executable itself: macOS checks a new one before it
+        // starts, which can take longer than the time limit.
+        let pmset = ["/bin/sh", pmset.to_str().unwrap()];
         let started = Instant::now();
-        let result = set_power_mode_with(pmset.to_str().unwrap(), "high", Duration::from_secs(6));
+        let result = set_power_mode_with(&pmset, "high", Duration::from_secs(6));
         let calls = std::fs::read_to_string(log).unwrap();
         let calls = calls.lines().map(str::to_string).collect();
         (result, calls, started.elapsed())
