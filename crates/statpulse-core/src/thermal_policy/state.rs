@@ -528,18 +528,16 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.direct_fans.clear();
         self.blast = None;
         self.system_auto_confirmed = result.is_ok();
-        if result.is_ok() {
-            self.manual_plan_active = false;
-        }
+        self.manual_plan_active = result.is_err();
         result
     }
 
     fn recover_from_actuation_failure(&mut self) {
-        let _ = self.fan_actuation.restore_all();
+        // Fans that could not be released count as held until they are.
+        self.manual_plan_active = self.fan_actuation.restore_all().is_err();
         self.applied_targets.clear();
         self.direct_fans.clear();
         self.blast = None;
-        self.manual_plan_active = false;
         self.system_auto_confirmed = false;
     }
 
@@ -911,6 +909,37 @@ mod tests {
                 rpm: 3000
             }]
         );
+    }
+
+    #[test]
+    fn fans_that_could_not_be_released_are_released_before_another_is_set() {
+        for by_trigger in [true, false] {
+            let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+            let cool = snapshot_two_fans(Some(45.0), 1_000);
+            let target = |fan_id| DirectFanActuationRequest::Target { fan_id, rpm: 3000 };
+            if by_trigger {
+                state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+                *state.fan_actuation.fail_heartbeat_once.borrow_mut() = true;
+                state.fan_actuation.fail_restore = true;
+                assert!(state.process_snapshot_at(&cool, 1_000).is_err());
+            } else {
+                state
+                    .direct_actuation_at(target(0), Some(&cool), 1_000)
+                    .unwrap();
+                state.fan_actuation.fail_restore = true;
+                assert!(state.force_restore_system_auto().is_err());
+            }
+            state.fan_actuation.fail_restore = false;
+            let restores = *state.fan_actuation.restore_count.borrow();
+            state
+                .direct_actuation_at(target(1), Some(&cool), 1_000)
+                .unwrap();
+            assert_eq!(
+                *state.fan_actuation.restore_count.borrow(),
+                restores + 1,
+                "by_trigger={by_trigger}"
+            );
+        }
     }
 
     #[test]

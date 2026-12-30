@@ -1,7 +1,11 @@
 use crate::awake;
-use crate::hardware_telemetry::contract::Availability;
+use crate::hardware_telemetry::contract::{Availability, HardwareTelemetrySnapshot};
 use crate::ports;
 use crate::system_extras;
+use crate::thermal_policy::contract::ThermalPolicyMode;
+use crate::thermal_policy::state::{
+    FanActuation, SettingsStore, ThermalPolicyChange, ThermalPolicyState,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -360,20 +364,31 @@ pub fn format_prometheus_metrics() -> String {
 
 fn apply_cli_thermal_mode(mode_raw: &str) -> Result<String, String> {
     use crate::thermal_policy::adapters::ProductionFanActuation;
-    use crate::thermal_policy::contract::ThermalPolicyMode;
-    use crate::thermal_policy::state::{ThermalPolicyChange, ThermalPolicyState};
 
     let mode = ThermalPolicyMode::parse_preset_arg(mode_raw)?;
     let mode_label = format!("{mode:?}");
     let dir = crate::profile_files::default_macos_app_data_dir()?;
     let profile_files = crate::profile_files::ProfileFiles::new(dir);
+    let fans_enabled =
+        crate::application_preferences::preferences::PreferencesStore::load(&profile_files)
+            .is_ok_and(|prefs| prefs.unwrap_or_default().enabled_features.fans);
     let mut state = ThermalPolicyState::load(profile_files, ProductionFanActuation);
-    state.update(ThermalPolicyChange::SelectMode(mode.clone()))?;
-    if mode != ThermalPolicyMode::SystemAuto {
-        let snap = crate::telemetry_snapshot();
-        let _ = state.process_snapshot(&snap);
-    }
+    select_thermal_mode(&mut state, mode, fans_enabled, crate::telemetry_snapshot)?;
     Ok(format!("Thermal policy set to {mode_label}."))
+}
+
+fn select_thermal_mode<S: SettingsStore, F: FanActuation>(
+    state: &mut ThermalPolicyState<S, F>,
+    mode: ThermalPolicyMode,
+    fans_enabled: bool,
+    snapshot: impl FnOnce() -> HardwareTelemetrySnapshot,
+) -> Result<(), String> {
+    state.update(ThermalPolicyChange::SelectMode(mode.clone()))?;
+    // While the Fans feature is off, the app would not release what is set here.
+    if fans_enabled && mode != ThermalPolicyMode::SystemAuto {
+        let _ = state.process_snapshot(&snapshot());
+    }
+    Ok(())
 }
 
 fn format_telemetry_csv() -> String {
@@ -1067,6 +1082,50 @@ mod tests {
             json!(1_u64 << 32),
         ] {
             assert!(min_cache_age_days(&json!({ "min_age_days": bad })).is_err());
+        }
+    }
+
+    fn no_readings() -> HardwareTelemetrySnapshot {
+        HardwareTelemetrySnapshot {
+            captured_at_unix_ms: 0,
+            temperatures: Availability::NotPresent,
+            fans: Availability::NotPresent,
+            battery: Availability::NotPresent,
+            top_processes: Availability::NotPresent,
+            fan_actuation_status:
+                crate::hardware_telemetry::contract::FanActuationStatus::NotRegistered,
+        }
+    }
+
+    #[test]
+    fn thermal_mode_is_saved_but_not_applied_while_the_fans_feature_is_off() {
+        struct NoFans;
+        impl FanActuation for NoFans {
+            fn set_target(&mut self, _: usize, _: i32) -> Result<(), String> {
+                unreachable!()
+            }
+            fn system_auto(&mut self, _: usize) -> Result<(), String> {
+                unreachable!()
+            }
+            fn restore_all(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn heartbeat(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        for fans_enabled in [true, false] {
+            let mut state = ThermalPolicyState::load(files.clone(), NoFans);
+            let mut applied = false;
+            select_thermal_mode(&mut state, ThermalPolicyMode::Quiet, fans_enabled, || {
+                applied = true;
+                no_readings()
+            })
+            .unwrap();
+            assert_eq!(applied, fans_enabled);
+            assert_eq!(state.current().mode, ThermalPolicyMode::Quiet);
         }
     }
 
