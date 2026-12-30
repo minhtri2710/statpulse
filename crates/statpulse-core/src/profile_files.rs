@@ -138,12 +138,20 @@ impl ProfileFiles {
     ) -> Result<Option<T>, String> {
         self.locked(|_| {
             self.assert_idle()?;
-            self.read_document(name)?
-                .and_then(|mut document| document.remove(key))
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|error| format!("{name} key {key} is malformed: {error}"))
+            self.read_key(name, key)
         })
+    }
+
+    fn read_key<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        self.read_document(name)?
+            .and_then(|mut document| document.remove(key))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| format!("{name} key {key} is malformed: {error}"))
     }
 
     fn encode_document<T: Serialize>(
@@ -163,10 +171,14 @@ impl ProfileFiles {
     fn write_key<T: Serialize>(&self, name: &str, key: &str, value: &T) -> Result<(), String> {
         self.locked(|_| {
             self.assert_idle()?;
-            let bytes = self.encode_document(name, key, value)?;
-            write_durable(&self.root.join(name), &bytes)?;
-            sync_dir(&self.root)
+            self.replace_key(name, key, value)
         })
+    }
+
+    fn replace_key<T: Serialize>(&self, name: &str, key: &str, value: &T) -> Result<(), String> {
+        let bytes = self.encode_document(name, key, value)?;
+        write_durable(&self.root.join(name), &bytes)?;
+        sync_dir(&self.root)
     }
 
     fn read_image(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -422,6 +434,18 @@ impl PreferencesStore for ProfileFiles {
     fn save(&mut self, preferences: &ApplicationPreferences) -> Result<(), String> {
         self.write_key(PREFERENCES_FILE, PREFERENCES_KEY, preferences)
     }
+
+    fn modify(
+        &mut self,
+        change: impl FnOnce(Option<ApplicationPreferences>) -> Result<ApplicationPreferences, String>,
+    ) -> Result<ApplicationPreferences, String> {
+        self.locked(|_| {
+            self.assert_idle()?;
+            let next = change(self.read_key(PREFERENCES_FILE, PREFERENCES_KEY)?)?;
+            self.replace_key(PREFERENCES_FILE, PREFERENCES_KEY, &next)?;
+            Ok(next)
+        })
+    }
 }
 
 impl SettingsStore for ProfileFiles {
@@ -496,6 +520,29 @@ mod tests {
 
     fn no_restore() -> Result<(), String> {
         Ok(())
+    }
+
+    #[test]
+    fn modify_lets_no_other_process_save_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = ProfileFiles::new(dir.path().to_path_buf());
+        let mut other = files.clone();
+        let mut saving = None;
+        PreferencesStore::modify(&mut files, |stored| {
+            saving = Some(std::thread::spawn(move || {
+                let changed = ApplicationPreferences {
+                    telemetry_interval_ms: 2_500,
+                    ..Default::default()
+                };
+                PreferencesStore::save(&mut other, &changed).unwrap();
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(stored.unwrap_or_default())
+        })
+        .unwrap();
+        saving.unwrap().join().unwrap();
+        let saved = PreferencesStore::load(&files).unwrap().unwrap();
+        assert_eq!(saved.telemetry_interval_ms, 2_500);
     }
 
     #[test]
