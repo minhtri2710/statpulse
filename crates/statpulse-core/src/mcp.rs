@@ -926,13 +926,18 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                 }
                 "toggle_mic_mute" => system_extras::toggle_mic_mute()
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
-                "clean_stale_caches" => {
-                    min_cache_age_days(&args)
-                        .and_then(system_extras::clean_stale_rebuildable_caches)
-                        .map(|(cleaned_count, remaining)| {
-                            json!({ "cleaned_count": cleaned_count, "remaining": remaining })
-                        })
-                }
+                "clean_stale_caches" => crate::profile_files::default_macos_app_data_dir()
+                    .and_then(|dir| {
+                        clean_stale_caches(
+                            &args,
+                            &crate::profile_files::ProfileFiles::new(dir),
+                            system_extras::set_workspace_roots,
+                            system_extras::clean_stale_rebuildable_caches,
+                        )
+                    })
+                    .map(|(cleaned_count, remaining)| {
+                        json!({ "cleaned_count": cleaned_count, "remaining": remaining })
+                    }),
                 "set_charge_limit" => apply_mcp_charge_limit(&args),
                 "get_container_logs" => {
                     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1009,6 +1014,19 @@ fn min_cache_age_days(args: &Value) -> Result<u32, String> {
         ));
     }
     Ok(days)
+}
+
+fn clean_stale_caches<T>(
+    args: &Value,
+    files: &crate::profile_files::ProfileFiles,
+    set_roots: impl FnOnce(Vec<String>),
+    clean: impl FnOnce(u32) -> Result<T, String>,
+) -> Result<T, String> {
+    let days = min_cache_age_days(args)?;
+    // The app may have saved other roots since this server started.
+    let prefs = crate::application_preferences::preferences::PreferencesStore::load(files)?;
+    set_roots(prefs.unwrap_or_default().workspace_roots);
+    clean(days)
 }
 
 fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
@@ -1127,6 +1145,40 @@ mod tests {
             assert_eq!(applied, fans_enabled);
             assert_eq!(state.current().mode, ThermalPolicyMode::Quiet);
         }
+    }
+
+    #[test]
+    fn cleanup_uses_the_workspace_roots_saved_last() {
+        use crate::application_preferences::contract::ApplicationPreferences;
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let args = json!({ "min_age_days": 30 });
+        for root in ["Work", "Other"] {
+            let prefs = ApplicationPreferences {
+                workspace_roots: vec![root.into()],
+                ..Default::default()
+            };
+            PreferencesStore::save(&mut files, &prefs).unwrap();
+            let roots = std::cell::RefCell::new(vec![]);
+            let cleaned = clean_stale_caches(
+                &args,
+                &files,
+                |saved| *roots.borrow_mut() = saved,
+                |days| Ok((days, roots.borrow().clone())),
+            );
+            assert_eq!(cleaned, Ok((30, vec![root.to_string()])));
+        }
+
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                std::fs::write(path, "not json").unwrap();
+            }
+        }
+        let cleaned = clean_stale_caches(&args, &files, |_| (), |_| Ok(()));
+        assert!(cleaned.is_err(), "cleaned without knowing the roots");
     }
 
     #[test]
