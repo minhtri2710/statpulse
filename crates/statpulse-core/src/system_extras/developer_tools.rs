@@ -3099,9 +3099,10 @@ mod tests {
         use std::io::BufRead;
 
         // Two orphans that run until this test closes their stdin: a detached
-        // coding agent and another node process.
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node");
+        // coding agent and another node process. Their executable is deleted only
+        // once both exited, so not after a failure.
+        let dir = tempfile::tempdir().unwrap().keep();
+        let node = dir.join("node");
         std::fs::copy(std::env::current_exe().unwrap(), &node).unwrap();
         let mut shell = Command::new("/bin/bash")
             .arg("-c")
@@ -3109,15 +3110,16 @@ mod tests {
                 r#"flags="--ignored --exact --nocapture --show-output --quiet --test-threads=1 --color=never"
                 body="proc_info::tests::versioned_install_child"
                 exec 3<&0
-                "$0" $flags /x/node_modules/@openai/codex/bin/codex.js $body <&3 >/dev/null 2>&1 &
+                "$0" $flags /x/node_modules/@openai/codex/bin/codex.js $body <&3 >&2 &
                 echo $!
-                "$0" $flags $body <&3 >/dev/null 2>&1 &
+                "$0" $flags $body <&3 >&2 &
                 echo $!"#,
             )
             .arg(&node)
             .env("STATPULSE_VERSIONED_CHILD", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = shell.stdin.take();
@@ -3128,18 +3130,21 @@ mod tests {
             .collect();
         shell.wait().unwrap();
         let (agent, server) = (pids[0], pids[1]);
+        crate::proc_info::tests::wait_for_versioned_children(shell.stderr.take().unwrap(), 2);
 
         let running = |pid: u32| {
             crate::proc_info::pid_ppid_and_comm(pid)
                 .is_some_and(|(ppid, comm)| ppid == 1 && !comm.ends_with("bash"))
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !(running(agent) && running(server)) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
         let started = running(agent) && running(server);
         let targets: Vec<u32> = orphans_to_clean().iter().map(|item| item.pid).collect();
         drop(stdin);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while running(agent) || running(server) {
+            assert!(std::time::Instant::now() < deadline, "children still run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(dir);
 
         assert!(started);
         let cleaned = [targets.contains(&agent), targets.contains(&server)];
