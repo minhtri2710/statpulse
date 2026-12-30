@@ -92,14 +92,26 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         triggers: &crate::application_preferences::contract::AutoThermalTriggers,
         snapshot: &HardwareTelemetrySnapshot,
     ) {
+        let on_ac = triggers.quiet_on_battery && crate::awake::is_ac_power_connected();
+        self.apply_auto_thermal_triggers_with(triggers, snapshot, on_ac);
+    }
+
+    fn apply_auto_thermal_triggers_with(
+        &mut self,
+        triggers: &crate::application_preferences::contract::AutoThermalTriggers,
+        snapshot: &HardwareTelemetrySnapshot,
+        on_ac: bool,
+    ) {
         let cpu_c = match &snapshot.temperatures {
             Availability::Available { value } => value.cpu_celsius,
             _ => None,
         };
-        let on_battery = match &snapshot.battery {
-            Availability::Available { value } => value.is_charging == Some(false),
-            _ => false,
-        };
+        // A full or held battery does not charge on the power adapter either.
+        let on_battery = !on_ac
+            && match &snapshot.battery {
+                Availability::Available { value } => value.is_charging == Some(false),
+                _ => false,
+            };
         let app_boost = !triggers.performance_apps.is_empty()
             && match &snapshot.top_processes {
                 Availability::Available { value } => value.iter().any(|proc| {
@@ -2156,6 +2168,31 @@ mod tests {
             plan_after,
             super::super::contract::FanPlan::SystemAuto
         ));
+    }
+
+    #[test]
+    fn quiet_on_battery_waits_for_the_power_adapter_to_be_unplugged() {
+        let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+        let triggers = crate::application_preferences::contract::AutoThermalTriggers {
+            performance_on_heavy_load: false,
+            quiet_on_battery: true,
+            performance_apps: vec![],
+        };
+        // Full, or held by the charge limit: not charging, but plugged in.
+        let mut snap = snapshot(Some(50.0), 1_000);
+        snap.battery = Availability::Available {
+            value: crate::hardware_telemetry::contract::BatteryReading {
+                charge_percent: Some(80),
+                temperature_celsius: None,
+                is_charging: Some(false),
+                cycle_count: None,
+                power_watts: None,
+            },
+        };
+        state.apply_auto_thermal_triggers_with(&triggers, &snap, false);
+        assert_eq!(state.runtime_mode_override, Some(ThermalPolicyMode::Quiet));
+        state.apply_auto_thermal_triggers_with(&triggers, &snap, true);
+        assert_eq!(state.runtime_mode_override, None);
     }
 
     #[test]
