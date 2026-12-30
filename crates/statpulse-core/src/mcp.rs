@@ -938,7 +938,9 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     .map(|(cleaned_count, remaining)| {
                         json!({ "cleaned_count": cleaned_count, "remaining": remaining })
                     }),
-                "set_charge_limit" => apply_mcp_charge_limit(&args),
+                "set_charge_limit" => crate::profile_files::default_macos_app_data_dir()
+                    .map(crate::profile_files::ProfileFiles::new)
+                    .and_then(|files| apply_mcp_charge_limit(&args, files)),
                 "get_container_logs" => {
                     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let tail = args
@@ -1029,11 +1031,11 @@ fn clean_stale_caches<T>(
     clean(days)
 }
 
-fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
-    use crate::application_preferences::contract::{
-        ApplicationPreferenceChange, ApplicationPreferences,
-    };
-    use crate::application_preferences::preferences::PreferencesStore;
+fn apply_mcp_charge_limit(
+    args: &Value,
+    mut files: crate::profile_files::ProfileFiles,
+) -> Result<Value, String> {
+    use crate::application_preferences::preferences::{validate, PreferencesStore};
 
     let enabled = args
         .get("enabled")
@@ -1044,27 +1046,21 @@ fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
     })?;
     let sailing = optional_arg(args, "sailing_mode", Value::as_bool)?;
     let heat = optional_arg(args, "heat_protection", Value::as_bool)?;
-    let dir = crate::profile_files::default_macos_app_data_dir()?;
-    let files = crate::profile_files::ProfileFiles::new(dir);
-    let mut current =
-        PreferencesStore::load(&files)?.unwrap_or_else(ApplicationPreferences::default);
-    current.charge_limit.enabled = enabled;
-    if let Some(limit) = limit {
-        current.charge_limit.limit_percent = limit;
-    }
-    if let Some(sailing) = sailing {
-        current.charge_limit.sailing_enabled = sailing;
-    }
-    if let Some(heat) = heat {
-        current.charge_limit.heat_protection_enabled = heat;
-    }
-    let login = crate::application_preferences::adapters::MacLoginItem::running()?;
-    let mut module =
-        crate::application_preferences::preferences::ApplicationPreferencesModule::load(
-            files, login,
-        )?;
-    let updated = module.update(ApplicationPreferenceChange::SetChargeLimit {
-        value: current.charge_limit,
+    // Changes only the charge limit of what is stored: the app may save meanwhile.
+    let updated = files.modify(|stored| {
+        let mut next = stored.unwrap_or_default();
+        next.charge_limit.enabled = enabled;
+        if let Some(limit) = limit {
+            next.charge_limit.limit_percent = limit;
+        }
+        if let Some(sailing) = sailing {
+            next.charge_limit.sailing_enabled = sailing;
+        }
+        if let Some(heat) = heat {
+            next.charge_limit.heat_protection_enabled = heat;
+        }
+        validate(&next)?;
+        Ok(next)
     })?;
     Ok(json!({ "charge_limit": updated.charge_limit }))
 }
@@ -1179,6 +1175,48 @@ mod tests {
         }
         let cleaned = clean_stale_caches(&args, &files, |_| (), |_| Ok(()));
         assert!(cleaned.is_err(), "cleaned without knowing the roots");
+    }
+
+    #[test]
+    fn charge_limit_keeps_the_login_state_the_app_saves_meanwhile() {
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let mut app = files.clone();
+        let app = std::thread::spawn(move || {
+            let mut saved = false;
+            for _ in 0..100 {
+                PreferencesStore::modify(&mut app, |stored| {
+                    let mut next = stored.unwrap_or_default();
+                    assert_eq!(next.launch_at_login, saved, "an older state was saved");
+                    saved = !saved;
+                    next.launch_at_login = saved;
+                    Ok(next)
+                })
+                .unwrap();
+            }
+        });
+        for limit in (60..=90).cycle() {
+            let args = json!({ "enabled": true, "limit_percent": limit });
+            let set = apply_mcp_charge_limit(&args, files.clone()).unwrap();
+            assert_eq!(set["charge_limit"]["limit_percent"], limit);
+            if app.is_finished() {
+                break;
+            }
+        }
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn charge_limit_that_is_invalid_is_not_saved() {
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let args = json!({ "enabled": true, "limit_percent": 45 });
+        assert!(apply_mcp_charge_limit(&args, files.clone()).is_err());
+        assert!(PreferencesStore::load(&files).unwrap().is_none());
     }
 
     #[test]
