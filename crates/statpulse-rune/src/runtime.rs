@@ -4002,6 +4002,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_power_mode_change_shows_its_message_in_a_closed_window() {
+        use rune::{App, AppSpec, Env};
+
+        for changed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+            // Without a background refresh, only the change itself updates the window.
+            assert!(runtime.refresh_gate.claim());
+            let rt = runtime.clone();
+            let size = (460.0, 720.0);
+            let app = App::new(AppSpec::new(
+                "StatPulse",
+                size,
+                || AppState::new(None, headless_fixture(), true),
+                crate::shell::view,
+            ))
+            .init(move || AppState::new(Some(rt), headless_fixture(), true));
+            *runtime.app_slot.lock().unwrap() = Some(app.handle());
+            let mut window = app.headless_runtime(size, Env::default());
+            window.frame(0.0);
+
+            let rt = runtime.clone();
+            std::thread::spawn(move || {
+                crate::deep_link::change_power_mode(
+                    &rt,
+                    |rt| {
+                        rt.show_status("Power mode change failed: test".into());
+                        changed
+                    },
+                    |_| {},
+                );
+            })
+            .join()
+            .unwrap();
+            window.frame(0.1);
+
+            assert_eq!(runtime.window_visible.load(Ordering::SeqCst), !changed);
+            let message = window.state.live.status_message.as_deref();
+            assert_eq!(message == Some("Power mode change failed: test"), !changed);
+        }
+    }
+
+    #[test]
     fn a_profile_import_can_always_take_the_policy_lock() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();

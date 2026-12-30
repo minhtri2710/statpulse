@@ -1,8 +1,10 @@
 use crate::navigation::AppTab;
+use crate::runtime::StatPulseRuntime;
 use crate::shell::AppState;
 use statpulse_core::application_preferences::contract::QuickSwitchId;
 use statpulse_core::ports::{ListeningPort, list_listening_ports_fast};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -79,12 +81,7 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         Some(Action::PowerMode(mode)) => {
             let show_devices = navigation(state, AppTab::Devices, |_| {});
             state.spawn_rt(move |rt| {
-                change_power_mode(
-                    || rt.change_power_mode(mode),
-                    || rt.present_deep_link(show_devices),
-                );
-                // A window opened just now has not received the message yet.
-                rt.push_live_to_ui();
+                change_power_mode(&rt, |rt| rt.change_power_mode(mode), show_devices);
                 // After the message: reading the mode is slow if pmset hangs.
                 rt.refresh_devices();
             });
@@ -94,9 +91,15 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
 }
 
 /// The link opens no window by itself, so a failure has to show its message.
-fn change_power_mode(change: impl FnOnce() -> bool, show_message: impl FnOnce()) {
-    if !change() {
-        show_message();
+pub(crate) fn change_power_mode(
+    rt: &Arc<StatPulseRuntime>,
+    change: impl FnOnce(&StatPulseRuntime) -> bool,
+    navigate: impl FnOnce(&mut AppState) + Send + 'static,
+) {
+    if !change(rt) {
+        rt.present_deep_link(navigate);
+        // A window opened just now has not received the message yet.
+        rt.push_live_to_ui();
     }
 }
 
@@ -143,15 +146,6 @@ fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn failed_power_mode_change_shows_its_message() {
-        for changed in [true, false] {
-            let mut shown = false;
-            change_power_mode(|| changed, || shown = true);
-            assert_eq!(shown, !changed);
-        }
-    }
 
     #[test]
     fn kill_port_never_guesses_between_listeners() {
