@@ -11,6 +11,16 @@ pub trait PreferencesStore {
         operation()
     }
     fn save(&mut self, preferences: &ApplicationPreferences) -> Result<(), String>;
+    // Save what `change` makes of the stored preferences and return it;
+    // file-backed stores let no other process save in between.
+    fn modify(
+        &mut self,
+        change: impl FnOnce(Option<ApplicationPreferences>) -> Result<ApplicationPreferences, String>,
+    ) -> Result<ApplicationPreferences, String> {
+        let next = change(self.load()?)?;
+        self.save(&next)?;
+        Ok(next)
+    }
 }
 
 pub trait AutostartAdapter {
@@ -85,17 +95,21 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
                             }
                         });
                 let (actual, error) = outcome?;
-                // macOS can take a while to answer; keep what was saved since.
-                if let Ok(Some(stored)) = self.store.load() {
-                    updated = stored;
-                }
-                updated.launch_at_login = actual;
-                self.current = updated.clone();
-                let saved = self.store.save(&updated);
+                self.current.launch_at_login = actual;
+                // Another process may have saved while macOS answered. After an
+                // error its change stays out of `current`: the app then adopts
+                // it from the store like any change made elsewhere.
+                let saved = self.store.modify(|stored| {
+                    let mut next = stored.unwrap_or_else(|| self.current.clone());
+                    next.launch_at_login = actual;
+                    validate(&next)?;
+                    Ok(next)
+                });
                 if let Some(error) = error {
                     return Err(error);
                 }
-                return saved.map(|()| updated);
+                self.current = saved?;
+                return Ok(self.current.clone());
             }
             ApplicationPreferenceChange::SetMenuBarStyle { value } => {
                 updated.menu_bar_style = value;
@@ -403,29 +417,92 @@ mod tests {
         assert!(module(store).current().launch_at_login);
     }
 
+    /// Another process saves this interval while the slow login item call runs.
+    struct SlowAutostart {
+        store: MemoryStore,
+        interval_ms: u32,
+        fail_set: bool,
+    }
+
+    impl AutostartAdapter for SlowAutostart {
+        fn is_enabled(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn set_enabled(&mut self, _: bool) -> Result<(), String> {
+            self.store.save(&ApplicationPreferences {
+                telemetry_interval_ms: self.interval_ms,
+                ..Default::default()
+            })?;
+            if self.fail_set {
+                return Err("autostart failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn slow_module(
+        store: &MemoryStore,
+        interval_ms: u32,
+        fail_set: bool,
+    ) -> ApplicationPreferencesModule<MemoryStore, SlowAutostart> {
+        let autostart = SlowAutostart {
+            store: store.clone(),
+            interval_ms,
+            fail_set,
+        };
+        ApplicationPreferencesModule::load(store.clone(), autostart).unwrap()
+    }
+
     #[test]
     fn launch_at_login_keeps_a_change_saved_while_macos_answers() {
-        // Another process saves while the slow login item call runs.
-        struct SlowAutostart(MemoryStore);
-        impl AutostartAdapter for SlowAutostart {
-            fn is_enabled(&self) -> Result<bool, String> {
-                Ok(true)
-            }
-            fn set_enabled(&mut self, _: bool) -> Result<(), String> {
-                self.0.save(&ApplicationPreferences {
-                    telemetry_interval_ms: 2_500,
-                    ..Default::default()
-                })
-            }
-        }
         let store = MemoryStore::default();
-        ApplicationPreferencesModule::load(store.clone(), SlowAutostart(store.clone()))
-            .unwrap()
+        slow_module(&store, 2_500, false)
             .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
             .unwrap();
         let saved = module(store).current();
         assert!(saved.launch_at_login);
         assert_eq!(saved.telemetry_interval_ms, 2_500);
+    }
+
+    #[test]
+    fn launch_at_login_that_fails_leaves_a_change_saved_meanwhile_to_be_adopted() {
+        let store = MemoryStore::default();
+        let mut preferences = slow_module(&store, 2_500, true);
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: false })
+            .is_err());
+        // The app applies a stored change only while it differs from this.
+        assert_eq!(preferences.current().telemetry_interval_ms, 1_500);
+        assert!(preferences.current().launch_at_login);
+        let saved = module(store).current();
+        assert_eq!(saved.telemetry_interval_ms, 2_500);
+        assert!(saved.launch_at_login);
+    }
+
+    #[test]
+    fn launch_at_login_that_fails_leaves_an_earlier_change_to_be_adopted() {
+        let store = MemoryStore::default();
+        let mut preferences = slow_module(&store, 2_500, true);
+        // Saved by another process before the switch starts.
+        *store.value.borrow_mut() = Some(ApplicationPreferences {
+            telemetry_interval_ms: 2_500,
+            ..Default::default()
+        });
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: false })
+            .is_err());
+        assert_eq!(preferences.current().telemetry_interval_ms, 1_500);
+    }
+
+    #[test]
+    fn launch_at_login_does_not_take_over_invalid_stored_preferences() {
+        let mut preferences = slow_module(&MemoryStore::default(), 9_999, false);
+        assert!(preferences
+            .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
+            .is_err());
+        assert_eq!(preferences.current().telemetry_interval_ms, 1_500);
+        assert!(preferences.current().launch_at_login);
     }
 
     #[test]
