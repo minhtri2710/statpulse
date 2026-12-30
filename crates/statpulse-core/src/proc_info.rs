@@ -543,7 +543,7 @@ fn resolve_interpreter_agent_comm(pid: u32, comm: String) -> (String, bool) {
     if !is_script_interpreter(&comm) {
         return (comm, false);
     }
-    if let Some(argv) = read_pid_procargs2_argv(pid, 8) {
+    if let Some(argv) = read_pid_procargs2_argv(pid, 64) {
         if let Some(agent_comm) = resolve_agent_comm_from_argv(&argv) {
             return (agent_comm, true);
         }

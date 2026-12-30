@@ -3091,11 +3091,12 @@ mod tests {
         let mut shell = Command::new("/bin/bash")
             .arg("-c")
             .arg(
-                r#"body="--ignored --exact proc_info::tests::versioned_install_child"
+                r#"flags="--ignored --exact --nocapture --show-output --quiet --test-threads=1 --color=never"
+                body="proc_info::tests::versioned_install_child"
                 exec 3<&0
-                "$0" /x/node_modules/@openai/codex/bin/codex.js $body <&3 >/dev/null 2>&1 &
+                "$0" $flags /x/node_modules/@openai/codex/bin/codex.js $body <&3 >/dev/null 2>&1 &
                 echo $!
-                "$0" $body <&3 >/dev/null 2>&1 &
+                "$0" $flags $body <&3 >/dev/null 2>&1 &
                 echo $!"#,
             )
             .arg(&node)
