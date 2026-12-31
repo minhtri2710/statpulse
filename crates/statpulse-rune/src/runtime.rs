@@ -2233,7 +2233,18 @@ impl StatPulseRuntime {
         let adopted_window = self.adopt_external_preferences(&_pub_guard);
         let (previous, next) = {
             let mut preferences = self.preferences.lock().unwrap();
-            (preferences.current(), preferences.update(change)?)
+            let previous = preferences.current();
+            match preferences.update(change) {
+                Ok(next) => (previous, next),
+                Err(error) => {
+                    // The window already shows the change: take it back.
+                    let current = preferences.current();
+                    drop(preferences);
+                    self.live.lock().unwrap().preferences = current;
+                    self.show_status(format!("Setting not saved: {error}"));
+                    return Err(error);
+                }
+            }
         };
         let show_window = self.publish_preferences(previous, next);
         drop(_pub_guard);
@@ -3995,6 +4006,45 @@ mod tests {
         PreferencesStore::save(&mut files, &current).unwrap();
         assert_eq!(check(&current), (None, 1));
         assert_eq!(check(&current), (None, 0));
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_reported_and_taken_back_in_the_window() {
+        use rune::{App, AppSpec, Env};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        // Without a background refresh, only the change itself updates the window.
+        assert!(runtime.refresh_gate.claim());
+        runtime.window_visible.store(true, Ordering::SeqCst);
+        let rt = runtime.clone();
+        let size = (460.0, 720.0);
+        let app = App::new(AppSpec::new(
+            "StatPulse",
+            size,
+            || AppState::new(None, headless_fixture(), true),
+            crate::shell::view,
+        ))
+        .init(move || {
+            let mut state = AppState::new(Some(rt), headless_fixture(), true);
+            // What the window shows from the click until the change is saved.
+            state.live.preferences.traffic_light_menu_bar = true;
+            state
+        });
+        *runtime.app_slot.lock().unwrap() = Some(app.handle());
+        let mut window = app.headless_runtime(size, Env::default());
+        window.frame(0.0);
+        let path = dir.path().join(profile_files::PREFERENCES_FILE);
+        std::fs::write(&path, "not json").unwrap();
+
+        let change = ApplicationPreferenceChange::SetTrafficLightMenuBar { value: true };
+        assert!(runtime.apply_preference(change).is_err());
+        window.frame(0.1);
+
+        assert!(!window.state.live.preferences.traffic_light_menu_bar);
+        let message = window.state.live.status_message.as_deref();
+        assert!(message.is_some_and(|message| message.starts_with("Setting not saved: ")));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

@@ -60,125 +60,125 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
         &mut self,
         change: ApplicationPreferenceChange,
     ) -> Result<ApplicationPreferences, String> {
-        // The CLI and MCP server save to the same file, so build on what is
-        // stored. An unreadable store is left for `save` to report.
-        let mut updated = match self.store.load() {
-            Ok(Some(stored)) => ApplicationPreferences {
-                // Confirmed against the OS by this process, maybe not saved yet.
-                launch_at_login: self.current.launch_at_login,
-                ..stored
-            },
-            _ => self.current.clone(),
-        };
-        match change {
-            ApplicationPreferenceChange::SetTemperatureUnit { value } => {
-                updated.temperature_unit = value;
-            }
-            ApplicationPreferenceChange::SetTelemetryIntervalMs { value } => {
-                updated.telemetry_interval_ms = value;
-            }
-            ApplicationPreferenceChange::SetLaunchAtLogin { value } => {
-                let outcome =
-                    self.store
-                        .with_writable(|| match self.autostart.set_enabled(value) {
-                            Ok(()) => self.autostart.is_enabled().map(|actual| (actual, None)),
-                            Err(error) => {
-                                let actual = self.autostart.is_enabled().map_err(|read| {
-                                    format!(
-                                        "{error}; actual launch-at-login state is unknown: {read}"
-                                    )
-                                })?;
-                                Ok((
-                                    actual,
-                                    Some(format!("{error}; launch at login remains {actual}")),
-                                ))
-                            }
-                        });
-                let (actual, error) = outcome?;
-                self.current.launch_at_login = actual;
-                // Another process may have saved while macOS answered. After an
-                // error its change stays out of `current`: the app then adopts
-                // it from the store like any change made elsewhere.
-                let saved = self.store.modify(|stored| {
-                    let mut next = stored.unwrap_or_else(|| self.current.clone());
-                    next.launch_at_login = actual;
-                    validate(&next)?;
-                    Ok(next)
+        if let ApplicationPreferenceChange::SetLaunchAtLogin { value } = change {
+            let outcome = self
+                .store
+                .with_writable(|| match self.autostart.set_enabled(value) {
+                    Ok(()) => self.autostart.is_enabled().map(|actual| (actual, None)),
+                    Err(error) => {
+                        let actual = self.autostart.is_enabled().map_err(|read| {
+                            format!("{error}; actual launch-at-login state is unknown: {read}")
+                        })?;
+                        Ok((
+                            actual,
+                            Some(format!("{error}; launch at login remains {actual}")),
+                        ))
+                    }
                 });
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                self.current = saved?;
-                return Ok(self.current.clone());
+            let (actual, error) = outcome?;
+            self.current.launch_at_login = actual;
+            // Another process may have saved while macOS answered. After an
+            // error its change stays out of `current`: the app then adopts
+            // it from the store like any change made elsewhere.
+            let saved = self.store.modify(|stored| {
+                let mut next = stored.unwrap_or_else(|| self.current.clone());
+                next.launch_at_login = actual;
+                validate(&next)?;
+                Ok(next)
+            });
+            if let Some(error) = error {
+                return Err(error);
             }
-            ApplicationPreferenceChange::SetMenuBarStyle { value } => {
-                updated.menu_bar_style = value;
-            }
-            ApplicationPreferenceChange::SetTrafficLightMenuBar { value } => {
-                updated.traffic_light_menu_bar = value;
-            }
-            ApplicationPreferenceChange::SetPopoverLook { value } => {
-                updated.popover_look = value;
-            }
-            ApplicationPreferenceChange::SetLayoutDensity { value } => {
-                updated.layout_density = value;
-            }
-            ApplicationPreferenceChange::SetDynamicIslandDisplay { value } => {
-                updated.dynamic_island_display = value;
-            }
-            ApplicationPreferenceChange::SetChartPalette { value } => {
-                updated.chart_palette = value;
-            }
-            ApplicationPreferenceChange::SetKeepAwakeRules { value } => {
-                updated.keep_awake_rules = value;
-            }
-            ApplicationPreferenceChange::SetGlobalShortcut { value } => {
-                updated.global_shortcut = value;
-            }
-            ApplicationPreferenceChange::SetGlobalShortcutCustom { value } => {
-                if value.is_some() {
-                    updated.global_shortcut = GlobalShortcutPreset::Custom;
-                } else if updated.global_shortcut == GlobalShortcutPreset::Custom {
-                    updated.global_shortcut = GlobalShortcutPreset::CmdShiftS;
-                }
-                updated.global_shortcut_custom = value;
-            }
-            ApplicationPreferenceChange::SetAlerts { value } => {
-                updated.alerts = value;
-            }
-            ApplicationPreferenceChange::SetAutoThermal { value } => {
-                updated.auto_thermal = value;
-            }
-            ApplicationPreferenceChange::SetMicMuteShortcut { value } => {
-                updated.mic_mute_shortcut = value;
-            }
-            ApplicationPreferenceChange::SetMicMuteShortcutCustom { value } => {
-                if value.is_some() {
-                    updated.mic_mute_shortcut = true;
-                }
-                updated.mic_mute_shortcut_custom = value;
-            }
-            ApplicationPreferenceChange::SetWorkspaceRoots { value } => {
-                updated.workspace_roots = value;
-            }
-            ApplicationPreferenceChange::SetChargeLimit { value } => {
-                updated.charge_limit = value;
-            }
-            ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
-                updated.auto_duck_media_on_call = value;
-            }
-            ApplicationPreferenceChange::SetPrometheusExporter { enabled, port } => {
-                updated.prometheus_exporter_enabled = enabled;
-                updated.prometheus_exporter_port = port;
-            }
-            ApplicationPreferenceChange::SetEnabledFeatures { value } => {
-                updated.enabled_features = value;
-            }
+            self.current = saved?;
+            return Ok(self.current.clone());
         }
-        validate(&updated)?;
-        self.store.save(&updated)?;
-        self.current = updated.clone();
-        Ok(updated)
+        // The CLI and MCP server save to the same file, so change what is
+        // stored, under one lock. An unreadable store is an error, not replaced.
+        self.current = self.store.modify(|stored| {
+            let mut updated = match stored {
+                Some(stored) => ApplicationPreferences {
+                    // Confirmed against the OS by this process, maybe not saved yet.
+                    launch_at_login: self.current.launch_at_login,
+                    ..stored
+                },
+                None => self.current.clone(),
+            };
+            match change {
+                ApplicationPreferenceChange::SetLaunchAtLogin { .. } => unreachable!(),
+                ApplicationPreferenceChange::SetTemperatureUnit { value } => {
+                    updated.temperature_unit = value;
+                }
+                ApplicationPreferenceChange::SetTelemetryIntervalMs { value } => {
+                    updated.telemetry_interval_ms = value;
+                }
+                ApplicationPreferenceChange::SetMenuBarStyle { value } => {
+                    updated.menu_bar_style = value;
+                }
+                ApplicationPreferenceChange::SetTrafficLightMenuBar { value } => {
+                    updated.traffic_light_menu_bar = value;
+                }
+                ApplicationPreferenceChange::SetPopoverLook { value } => {
+                    updated.popover_look = value;
+                }
+                ApplicationPreferenceChange::SetLayoutDensity { value } => {
+                    updated.layout_density = value;
+                }
+                ApplicationPreferenceChange::SetDynamicIslandDisplay { value } => {
+                    updated.dynamic_island_display = value;
+                }
+                ApplicationPreferenceChange::SetChartPalette { value } => {
+                    updated.chart_palette = value;
+                }
+                ApplicationPreferenceChange::SetKeepAwakeRules { value } => {
+                    updated.keep_awake_rules = value;
+                }
+                ApplicationPreferenceChange::SetGlobalShortcut { value } => {
+                    updated.global_shortcut = value;
+                }
+                ApplicationPreferenceChange::SetGlobalShortcutCustom { value } => {
+                    if value.is_some() {
+                        updated.global_shortcut = GlobalShortcutPreset::Custom;
+                    } else if updated.global_shortcut == GlobalShortcutPreset::Custom {
+                        updated.global_shortcut = GlobalShortcutPreset::CmdShiftS;
+                    }
+                    updated.global_shortcut_custom = value;
+                }
+                ApplicationPreferenceChange::SetAlerts { value } => {
+                    updated.alerts = value;
+                }
+                ApplicationPreferenceChange::SetAutoThermal { value } => {
+                    updated.auto_thermal = value;
+                }
+                ApplicationPreferenceChange::SetMicMuteShortcut { value } => {
+                    updated.mic_mute_shortcut = value;
+                }
+                ApplicationPreferenceChange::SetMicMuteShortcutCustom { value } => {
+                    if value.is_some() {
+                        updated.mic_mute_shortcut = true;
+                    }
+                    updated.mic_mute_shortcut_custom = value;
+                }
+                ApplicationPreferenceChange::SetWorkspaceRoots { value } => {
+                    updated.workspace_roots = value;
+                }
+                ApplicationPreferenceChange::SetChargeLimit { value } => {
+                    updated.charge_limit = value;
+                }
+                ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
+                    updated.auto_duck_media_on_call = value;
+                }
+                ApplicationPreferenceChange::SetPrometheusExporter { enabled, port } => {
+                    updated.prometheus_exporter_enabled = enabled;
+                    updated.prometheus_exporter_port = port;
+                }
+                ApplicationPreferenceChange::SetEnabledFeatures { value } => {
+                    updated.enabled_features = value;
+                }
+            }
+            validate(&updated)?;
+            Ok(updated)
+        })?;
+        Ok(self.current.clone())
     }
 
     pub fn accept_import(&mut self, next: ApplicationPreferences) {
@@ -515,6 +515,240 @@ mod tests {
             .update(ApplicationPreferenceChange::SetLaunchAtLogin { value: true })
             .is_err());
         assert!(preferences.current().launch_at_login);
+    }
+
+    #[test]
+    fn a_change_keeps_a_charge_limit_saved_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let mut mcp = files.clone();
+        let mcp = std::thread::spawn(move || {
+            let mut saved = ApplicationPreferences::default().charge_limit.limit_percent;
+            for limit in (60..=90).cycle().take(100) {
+                PreferencesStore::modify(&mut mcp, |stored| {
+                    let mut next = stored.unwrap_or_default();
+                    assert_eq!(
+                        next.charge_limit.limit_percent, saved,
+                        "an older limit was saved"
+                    );
+                    next.charge_limit.limit_percent = limit;
+                    saved = limit;
+                    Ok(next)
+                })
+                .unwrap();
+            }
+        });
+        let autostart = MemoryAutostart {
+            enabled: false,
+            fail_set: false,
+        };
+        let mut app = ApplicationPreferencesModule::load(files, autostart).unwrap();
+        for value in [true, false].into_iter().cycle() {
+            app.update(ApplicationPreferenceChange::SetTrafficLightMenuBar { value })
+                .unwrap();
+            if mcp.is_finished() {
+                break;
+            }
+        }
+        mcp.join().unwrap();
+    }
+
+    #[test]
+    fn other_changes_keep_a_charge_limit_another_process_stored() {
+        use crate::application_preferences::contract::*;
+        use ApplicationPreferenceChange as Change;
+
+        type Expect = fn(&mut ApplicationPreferences);
+        let defaults = ApplicationPreferences::default();
+        let shortcut = |key_code| CustomShortcutBinding {
+            key_code,
+            modifiers: 1 | 4,
+            label: "test".into(),
+        };
+        let changes: Vec<(Change, Expect)> = vec![
+            (
+                Change::SetTemperatureUnit {
+                    value: TemperatureUnit::Fahrenheit,
+                },
+                |p| p.temperature_unit = TemperatureUnit::Fahrenheit,
+            ),
+            (Change::SetTelemetryIntervalMs { value: 2_500 }, |p| {
+                p.telemetry_interval_ms = 2_500
+            }),
+            (
+                Change::SetMenuBarStyle {
+                    value: MenuBarStyle::Ring,
+                },
+                |p| p.menu_bar_style = MenuBarStyle::Ring,
+            ),
+            (
+                Change::SetTrafficLightMenuBar {
+                    value: !defaults.traffic_light_menu_bar,
+                },
+                |p| p.traffic_light_menu_bar = !p.traffic_light_menu_bar,
+            ),
+            (
+                Change::SetPopoverLook {
+                    value: PopoverLook::Nord,
+                },
+                |p| p.popover_look = PopoverLook::Nord,
+            ),
+            (
+                Change::SetLayoutDensity {
+                    value: LayoutDensity::Compact,
+                },
+                |p| p.layout_density = LayoutDensity::Compact,
+            ),
+            (
+                Change::SetDynamicIslandDisplay {
+                    value: DynamicIslandDisplayMode::AllDisplays,
+                },
+                |p| p.dynamic_island_display = DynamicIslandDisplayMode::AllDisplays,
+            ),
+            (
+                Change::SetChartPalette {
+                    value: ChartPalette::Monochrome,
+                },
+                |p| p.chart_palette = ChartPalette::Monochrome,
+            ),
+            (
+                Change::SetKeepAwakeRules {
+                    value: KeepAwakeRules {
+                        while_on_ac: true,
+                        ..Default::default()
+                    },
+                },
+                |p| p.keep_awake_rules.while_on_ac = true,
+            ),
+            (
+                Change::SetGlobalShortcut {
+                    value: GlobalShortcutPreset::OptSpace,
+                },
+                |p| p.global_shortcut = GlobalShortcutPreset::OptSpace,
+            ),
+            (
+                Change::SetGlobalShortcutCustom {
+                    value: Some(shortcut(0x11)),
+                },
+                |p| {
+                    p.global_shortcut = GlobalShortcutPreset::Custom;
+                    p.global_shortcut_custom = Some(CustomShortcutBinding {
+                        key_code: 0x11,
+                        modifiers: 1 | 4,
+                        label: "test".into(),
+                    });
+                },
+            ),
+            (
+                Change::SetAlerts {
+                    value: AlertPreferences {
+                        high_cpu_celsius: 77,
+                        ..defaults.alerts
+                    },
+                },
+                |p| p.alerts.high_cpu_celsius = 77,
+            ),
+            (
+                Change::SetAutoThermal {
+                    value: AutoThermalTriggers {
+                        quiet_on_battery: true,
+                        ..Default::default()
+                    },
+                },
+                |p| p.auto_thermal.quiet_on_battery = true,
+            ),
+            (
+                Change::SetMicMuteShortcut {
+                    value: !defaults.mic_mute_shortcut,
+                },
+                |p| p.mic_mute_shortcut = !p.mic_mute_shortcut,
+            ),
+            (
+                Change::SetMicMuteShortcutCustom {
+                    value: Some(shortcut(0x10)),
+                },
+                |p| {
+                    p.mic_mute_shortcut = true;
+                    p.mic_mute_shortcut_custom = Some(CustomShortcutBinding {
+                        key_code: 0x10,
+                        modifiers: 1 | 4,
+                        label: "test".into(),
+                    });
+                },
+            ),
+            (
+                Change::SetWorkspaceRoots {
+                    value: vec!["Elsewhere".into()],
+                },
+                |p| p.workspace_roots = vec!["Elsewhere".into()],
+            ),
+            (
+                Change::SetAutoDuckMediaOnCall {
+                    value: !defaults.auto_duck_media_on_call,
+                },
+                |p| p.auto_duck_media_on_call = !p.auto_duck_media_on_call,
+            ),
+            (
+                Change::SetPrometheusExporter {
+                    enabled: true,
+                    port: 9_999,
+                },
+                |p| {
+                    p.prometheus_exporter_enabled = true;
+                    p.prometheus_exporter_port = 9_999;
+                },
+            ),
+            (
+                Change::SetEnabledFeatures {
+                    value: EnabledFeatures {
+                        design: !defaults.enabled_features.design,
+                        ..defaults.enabled_features
+                    },
+                },
+                |p| p.enabled_features.design = !p.enabled_features.design,
+            ),
+        ];
+        for (change, expect) in changes {
+            let store = MemoryStore::default();
+            let mut app = module(store.clone());
+            // Saved by the MCP server after the app started.
+            let mut expected = defaults.clone();
+            expected.charge_limit.enabled = true;
+            expected.charge_limit.limit_percent = 65;
+            *store.value.borrow_mut() = Some(expected.clone());
+            expect(&mut expected);
+            assert_ne!(expected, *store.value.borrow().as_ref().unwrap());
+
+            let label = format!("{change:?}");
+            assert_eq!(app.update(change), Ok(expected.clone()), "{label}");
+            assert_eq!(app.current(), expected, "{label}");
+            assert_eq!(*store.value.borrow(), Some(expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn unreadable_preferences_are_neither_replaced_nor_shown_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let autostart = MemoryAutostart {
+            enabled: false,
+            fail_set: false,
+        };
+        let mut app = ApplicationPreferencesModule::load(files, autostart).unwrap();
+        let change = |value| ApplicationPreferenceChange::SetTrafficLightMenuBar { value };
+        app.update(change(true)).unwrap();
+        let before = app.current();
+        let path = dir.path().join(crate::profile_files::PREFERENCES_FILE);
+        // The second one is a JSON object whose preferences cannot be read.
+        for broken in [
+            "not json",
+            r#"{"preferences": {"telemetry_interval_ms": "fast"}}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(app.update(change(false)).is_err(), "{broken}");
+            assert_eq!(app.current(), before);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
     }
 
     #[test]
