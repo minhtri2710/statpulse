@@ -153,6 +153,7 @@ mod tests {
         restored: Vec<usize>,
         auto_failures: BTreeSet<usize>,
         target_failures: BTreeSet<usize>,
+        power_mode_attempts: usize,
     }
 
     impl FixtureHardware {
@@ -201,6 +202,33 @@ mod tests {
             }
             Ok(())
         }
+
+        fn set_power_mode(&mut self, _mode: &str) -> Result<(), String> {
+            self.power_mode_attempts += 1;
+            Err("pmset failed".into())
+        }
+    }
+
+    #[test]
+    fn failed_power_mode_change_leaves_fan_control_alone() {
+        let started = Instant::now();
+        let mut lease = ActuationLease::new(Duration::from_secs(5), started);
+        let mut hardware = FixtureHardware::default().with_fan(0, 1200, 6000);
+        let target = FanCommand::SetTarget {
+            fan_id: 0,
+            rpm: 3200,
+        };
+        lease.execute(target, &mut hardware, || started);
+
+        let mode = "high".into();
+        let response = lease.execute(FanCommand::SetPowerMode { mode }, &mut hardware, || started);
+        assert!(matches!(response, FanResponse::Error { .. }));
+        assert_eq!(hardware.power_mode_attempts, 1);
+
+        assert!(!lease.should_restore(started + Duration::from_secs(4)));
+        let response = lease.execute(FanCommand::Heartbeat, &mut hardware, || started);
+        assert_eq!(response, FanResponse::Ok);
+        assert!(hardware.restored.is_empty());
     }
 
     #[test]

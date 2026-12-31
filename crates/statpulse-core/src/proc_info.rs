@@ -543,7 +543,7 @@ fn resolve_interpreter_agent_comm(pid: u32, comm: String) -> (String, bool) {
     if !is_script_interpreter(&comm) {
         return (comm, false);
     }
-    if let Some(argv) = read_pid_procargs2_argv(pid, 8) {
+    if let Some(argv) = read_pid_procargs2_argv(pid, 64) {
         if let Some(agent_comm) = resolve_agent_comm_from_argv(&argv) {
             return (agent_comm, true);
         }
@@ -961,7 +961,7 @@ pub(crate) fn pid_ppid_and_comm(pid: u32) -> Option<(u32, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         classify_ai_agent, is_script_interpreter, parse_procargs2_argv,
         resolve_agent_comm_from_argv,
@@ -1169,8 +1169,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn libproc_names_resolve_versioned_installs() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let dir = root.path().join("claude/versions");
+        // Deleted only once the child exited, so not after a failure.
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        let dir = root.join("claude/versions");
         std::fs::create_dir_all(&dir).expect("create versions dir");
         let exe = dir.join("2.1.357");
         std::fs::copy(std::env::current_exe().expect("test exe"), &exe).expect("copy test exe");
@@ -1178,13 +1179,15 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
+                "--nocapture",
                 "proc_info::tests::versioned_install_child",
             ])
             .env("STATPULSE_VERSIONED_CHILD", "1")
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("spawn versioned binary");
+        wait_for_versioned_children(child.stdout.take().expect("child stdout"), 1);
         let pid = child.id();
         let short = pid_short_name(pid);
         let port_name = super::pid_short_name_and_system(pid).0;
@@ -1196,11 +1199,34 @@ mod tests {
         let parent = pid_ppid_and_comm(pid).and_then(|(_, comm)| classify_ai_agent(&comm));
         drop(child.stdin.take());
         let _ = child.kill();
-        let _ = child.wait();
+        child.wait().expect("child exit");
+        let _ = std::fs::remove_dir_all(root);
         assert_eq!(short.as_deref(), Some("claude"));
         assert_eq!(port_name.as_deref(), Some("claude"));
         assert_eq!(sampled, Some("Claude Code"));
         assert_eq!(parent, Some("Claude Code"));
+    }
+
+    /// Waits until that many `versioned_install_child` processes run. macOS
+    /// still checks a new executable while it starts, and its syspolicyd crashed
+    /// when the file was deleted right after the start.
+    pub(crate) fn wait_for_versioned_children(
+        output: impl std::io::Read + Send + 'static,
+        count: usize,
+    ) {
+        let (started, starts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(output)) {
+                if line.is_ok_and(|line| line.contains("versioned child runs")) {
+                    let _ = started.send(());
+                }
+            }
+        });
+        for _ in 0..count {
+            starts
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("child started");
+        }
     }
 
     #[test]
@@ -1209,6 +1235,7 @@ mod tests {
         if std::env::var_os("STATPULSE_VERSIONED_CHILD").is_none() {
             return;
         }
+        println!("versioned child runs");
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0_u8; 1]);
     }
 

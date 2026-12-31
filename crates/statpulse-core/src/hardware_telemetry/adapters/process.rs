@@ -198,6 +198,7 @@ struct AppAccumulator {
     rss_kb_sum: u64,
     process_count: u32,
     paused_count: u32,
+    paused_process: Option<(u32, u64)>,
     best_cpu_for_pid: f64,
     primary_pid: u32,
     primary_start_sec: u64,
@@ -223,6 +224,7 @@ fn collect_grouped_apps<'a>(
         entry.process_count = entry.process_count.saturating_add(1);
         if sample.is_paused {
             entry.paused_count = entry.paused_count.saturating_add(1);
+            entry.paused_process = Some((sample.pid, sample.start_sec));
         }
         if sample.pid > 0 {
             entry.pids.push((sample.pid, sample.pcpu, sample.rss_kb));
@@ -256,7 +258,7 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
         .filter_map(|(name, acc)| {
             let cpu_percent = round1(acc.cpu_sum);
             let is_paused = acc.paused_count > 0 && acc.paused_count == acc.process_count;
-            if cpu_percent < 0.1 && !is_paused {
+            if cpu_percent < 0.1 && acc.paused_process.is_none() {
                 return None;
             }
             let memory_mb = round1(acc.rss_kb_sum as f64 / 1024.0);
@@ -268,6 +270,7 @@ pub fn aggregate_ps_output(raw: &str, max_items: usize) -> Vec<ProcessReading> {
                 primary_pid: acc.primary_pid,
                 start_sec: acc.primary_start_sec,
                 is_paused,
+                paused_process: acc.paused_process,
                 energy_mw: None,
                 disk_io_bps: 0.0,
                 phys_footprint_mb: None,
@@ -298,7 +301,7 @@ fn select_top_multi(
             let cpu_percent = round1(acc.cpu_sum);
             let memory_mb = round1(acc.rss_kb_sum as f64 / 1024.0);
             let is_paused = acc.paused_count > 0 && acc.paused_count == acc.process_count;
-            if cpu_percent < 0.1 && memory_mb < 32.0 && !is_paused {
+            if cpu_percent < 0.1 && memory_mb < 32.0 && acc.paused_process.is_none() {
                 return None;
             }
             Some(ProcessReading {
@@ -309,6 +312,7 @@ fn select_top_multi(
                 primary_pid: acc.primary_pid,
                 start_sec: acc.primary_start_sec,
                 is_paused,
+                paused_process: acc.paused_process,
                 energy_mw: None,
                 disk_io_bps: 0.0,
                 phys_footprint_mb: None,
@@ -503,6 +507,7 @@ mod tests {
                 primary_pid: 1002,
                 start_sec: 0,
                 is_paused: false,
+                paused_process: None,
                 energy_mw: None,
                 disk_io_bps: 0.0,
                 phys_footprint_mb: None,
@@ -518,6 +523,7 @@ mod tests {
                 primary_pid: 2001,
                 start_sec: 0,
                 is_paused: false,
+                paused_process: None,
                 energy_mw: None,
                 disk_io_bps: 0.0,
                 phys_footprint_mb: None,
@@ -553,6 +559,20 @@ mod tests {
         assert!(safari.is_paused);
         let node = top.iter().find(|p| p.name == "node").unwrap();
         assert!(!node.is_paused);
+    }
+
+    #[test]
+    fn paused_process_of_a_running_app_stays_reachable() {
+        let sample = "100 T 0.0 1024 /usr/local/bin/node\n101 S 0.0 1024 /usr/local/bin/node\n";
+        for top in [
+            aggregate_ps_output(sample, 8),
+            aggregate_ps_output_multi(sample, 8),
+        ] {
+            assert_eq!(top.len(), 1);
+            assert_eq!(top[0].primary_pid, 101);
+            assert!(!top[0].is_paused);
+            assert_eq!(top[0].paused_process, Some((100, 0)));
+        }
     }
 
     #[test]

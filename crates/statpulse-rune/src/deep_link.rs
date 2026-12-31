@@ -1,8 +1,10 @@
 use crate::navigation::AppTab;
+use crate::runtime::StatPulseRuntime;
 use crate::shell::AppState;
 use statpulse_core::application_preferences::contract::QuickSwitchId;
 use statpulse_core::ports::{ListeningPort, list_listening_ports_fast};
 use statpulse_core::thermal_policy::contract::ThermalPolicyMode;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -76,8 +78,28 @@ pub fn open(state: &mut AppState, url: &str, _: &mut rune::Tx) {
         }
         Some(Action::QuickSwitch(id)) => state.execute_quick_switch(id),
         Some(Action::ChargeTopUp) => state.spawn_rt(|rt| rt.charge_top_up()),
-        Some(Action::PowerMode(mode)) => state.spawn_rt(move |rt| rt.change_power_mode(mode)),
+        Some(Action::PowerMode(mode)) => {
+            let show_devices = navigation(state, AppTab::Devices, |_| {});
+            state.spawn_rt(move |rt| {
+                change_power_mode(&rt, |rt| rt.change_power_mode(mode), show_devices);
+                // After the message: reading the mode is slow if pmset hangs.
+                rt.refresh_devices();
+            });
+        }
         None => (),
+    }
+}
+
+/// The link opens no window by itself, so a failure has to show its message.
+pub(crate) fn change_power_mode(
+    rt: &Arc<StatPulseRuntime>,
+    change: impl FnOnce(&StatPulseRuntime) -> bool,
+    navigate: impl FnOnce(&mut AppState) + Send + 'static,
+) {
+    if !change(rt) {
+        rt.present_deep_link(navigate);
+        // A window opened just now has not received the message yet.
+        rt.push_live_to_ui();
     }
 }
 
@@ -94,18 +116,26 @@ fn only_listener(ports: Vec<ListeningPort>, port: u16) -> Result<ListeningPort, 
     Ok(target)
 }
 
-fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
+fn navigation(
+    state: &AppState,
+    tab: AppTab,
+    action: impl FnOnce(&mut AppState) + Send + 'static,
+) -> impl FnOnce(&mut AppState) + Send + 'static {
     let enabled = state
         .live
         .preferences
         .enabled_features
         .is_tab_enabled(tab.id());
-    let navigate = move |state: &mut AppState| {
+    move |state: &mut AppState| {
         state.set_tab(if enabled { tab } else { AppTab::Home });
         if enabled {
             action(state);
         }
-    };
+    }
+}
+
+fn present(state: &mut AppState, tab: AppTab, action: impl FnOnce(&mut AppState) + Send + 'static) {
+    let navigate = navigation(state, tab, action);
     if let Some(rt) = &state.runtime {
         rt.present_deep_link(navigate);
     } else {

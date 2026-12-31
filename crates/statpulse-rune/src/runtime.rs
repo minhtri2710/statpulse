@@ -834,6 +834,7 @@ pub fn headless_fixture() -> LiveData {
                     primary_pid: 4102,
                     start_sec: 0,
                     is_paused: false,
+                    paused_process: None,
                     energy_mw: Some(4200.0),
                     disk_io_bps: 0.0,
                     phys_footprint_mb: Some(1310.0),
@@ -846,6 +847,7 @@ pub fn headless_fixture() -> LiveData {
                     primary_pid: 3180,
                     start_sec: 0,
                     is_paused: true,
+                    paused_process: Some((3180, 0)),
                     energy_mw: Some(1150.0),
                     disk_io_bps: 98_765_432.0,
                     phys_footprint_mb: Some(920.0),
@@ -858,6 +860,7 @@ pub fn headless_fixture() -> LiveData {
                     primary_pid: 184,
                     start_sec: 0,
                     is_paused: false,
+                    paused_process: None,
                     energy_mw: None,
                     disk_io_bps: 0.0,
                     phys_footprint_mb: None,
@@ -870,6 +873,7 @@ pub fn headless_fixture() -> LiveData {
                     primary_pid: 2210,
                     start_sec: 0,
                     is_paused: false,
+                    paused_process: None,
                     energy_mw: None,
                     disk_io_bps: 0.0,
                     phys_footprint_mb: None,
@@ -1948,11 +1952,11 @@ impl StatPulseRuntime {
         let need_rusage = win_visible && prefs.enabled_features.apps && tab == AppTab::Apps;
 
         let snapshot = statpulse_core::tray_telemetry_snapshot_scoped(need_procs, need_rusage);
-        if prefs.enabled_features.fans {
-            let mut policy = self.policy.lock().unwrap();
-            policy.apply_auto_thermal_triggers(&prefs.auto_thermal, &snapshot);
-            let _ = policy.process_snapshot(&snapshot);
-        }
+        self.policy.lock().unwrap().tick(
+            prefs.enabled_features.fans,
+            &prefs.auto_thermal,
+            &snapshot,
+        );
 
         if let Ok(mut charge) = self.charge_runtime.lock() {
             if !prefs.enabled_features.devices {
@@ -3021,13 +3025,16 @@ impl StatPulseRuntime {
         }
     }
 
-    pub fn change_power_mode(&self, mode: &'static str) {
-        let message = match client::set_power_mode(mode) {
+    /// Returns whether the change succeeded. Does not refresh the shown mode.
+    pub fn change_power_mode(&self, mode: &'static str) -> bool {
+        let result = client::set_power_mode(mode);
+        let changed = result.is_ok();
+        let message = match result {
             Ok(()) => format!("Power mode set to {mode}"),
             Err(e) => format!("Power mode change failed: {e}"),
         };
-        self.live.lock().unwrap().status_message = Some(message);
-        self.refresh_devices();
+        self.show_status(message);
+        changed
     }
 
     pub fn set_audio_volume(&self, out: Option<u8>, inp: Option<u8>, muted: Option<bool>) {
@@ -3995,6 +4002,49 @@ mod tests {
         while !done() {
             assert!(Instant::now() < deadline, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn failed_power_mode_change_shows_its_message_in_a_closed_window() {
+        use rune::{App, AppSpec, Env};
+
+        for changed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+            // Without a background refresh, only the change itself updates the window.
+            assert!(runtime.refresh_gate.claim());
+            let rt = runtime.clone();
+            let size = (460.0, 720.0);
+            let app = App::new(AppSpec::new(
+                "StatPulse",
+                size,
+                || AppState::new(None, headless_fixture(), true),
+                crate::shell::view,
+            ))
+            .init(move || AppState::new(Some(rt), headless_fixture(), true));
+            *runtime.app_slot.lock().unwrap() = Some(app.handle());
+            let mut window = app.headless_runtime(size, Env::default());
+            window.frame(0.0);
+
+            let rt = runtime.clone();
+            std::thread::spawn(move || {
+                crate::deep_link::change_power_mode(
+                    &rt,
+                    |rt| {
+                        rt.show_status("Power mode change failed: test".into());
+                        changed
+                    },
+                    |_| {},
+                );
+            })
+            .join()
+            .unwrap();
+            window.frame(0.1);
+
+            assert_eq!(runtime.window_visible.load(Ordering::SeqCst), !changed);
+            let message = window.state.live.status_message.as_deref();
+            assert_eq!(message == Some("Power mode change failed: test"), !changed);
         }
     }
 

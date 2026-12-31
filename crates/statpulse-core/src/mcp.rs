@@ -1,7 +1,11 @@
 use crate::awake;
-use crate::hardware_telemetry::contract::Availability;
+use crate::hardware_telemetry::contract::{Availability, HardwareTelemetrySnapshot};
 use crate::ports;
 use crate::system_extras;
+use crate::thermal_policy::contract::ThermalPolicyMode;
+use crate::thermal_policy::state::{
+    FanActuation, SettingsStore, ThermalPolicyChange, ThermalPolicyState,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -360,20 +364,31 @@ pub fn format_prometheus_metrics() -> String {
 
 fn apply_cli_thermal_mode(mode_raw: &str) -> Result<String, String> {
     use crate::thermal_policy::adapters::ProductionFanActuation;
-    use crate::thermal_policy::contract::ThermalPolicyMode;
-    use crate::thermal_policy::state::{ThermalPolicyChange, ThermalPolicyState};
 
     let mode = ThermalPolicyMode::parse_preset_arg(mode_raw)?;
     let mode_label = format!("{mode:?}");
     let dir = crate::profile_files::default_macos_app_data_dir()?;
     let profile_files = crate::profile_files::ProfileFiles::new(dir);
+    let fans_enabled =
+        crate::application_preferences::preferences::PreferencesStore::load(&profile_files)
+            .is_ok_and(|prefs| prefs.unwrap_or_default().enabled_features.fans);
     let mut state = ThermalPolicyState::load(profile_files, ProductionFanActuation);
-    state.update(ThermalPolicyChange::SelectMode(mode.clone()))?;
-    if mode != ThermalPolicyMode::SystemAuto {
-        let snap = crate::telemetry_snapshot();
-        let _ = state.process_snapshot(&snap);
-    }
+    select_thermal_mode(&mut state, mode, fans_enabled, crate::telemetry_snapshot)?;
     Ok(format!("Thermal policy set to {mode_label}."))
+}
+
+fn select_thermal_mode<S: SettingsStore, F: FanActuation>(
+    state: &mut ThermalPolicyState<S, F>,
+    mode: ThermalPolicyMode,
+    fans_enabled: bool,
+    snapshot: impl FnOnce() -> HardwareTelemetrySnapshot,
+) -> Result<(), String> {
+    state.update(ThermalPolicyChange::SelectMode(mode.clone()))?;
+    // While the Fans feature is off, the app would not release what is set here.
+    if fans_enabled && mode != ThermalPolicyMode::SystemAuto {
+        let _ = state.process_snapshot(&snapshot());
+    }
+    Ok(())
 }
 
 fn format_telemetry_csv() -> String {
@@ -911,14 +926,21 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                 }
                 "toggle_mic_mute" => system_extras::toggle_mic_mute()
                     .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
-                "clean_stale_caches" => {
-                    min_cache_age_days(&args)
-                        .and_then(system_extras::clean_stale_rebuildable_caches)
-                        .map(|(cleaned_count, remaining)| {
-                            json!({ "cleaned_count": cleaned_count, "remaining": remaining })
-                        })
-                }
-                "set_charge_limit" => apply_mcp_charge_limit(&args),
+                "clean_stale_caches" => crate::profile_files::default_macos_app_data_dir()
+                    .and_then(|dir| {
+                        clean_stale_caches(
+                            &args,
+                            &crate::profile_files::ProfileFiles::new(dir),
+                            system_extras::set_workspace_roots,
+                            system_extras::clean_stale_rebuildable_caches,
+                        )
+                    })
+                    .map(|(cleaned_count, remaining)| {
+                        json!({ "cleaned_count": cleaned_count, "remaining": remaining })
+                    }),
+                "set_charge_limit" => crate::profile_files::default_macos_app_data_dir()
+                    .map(crate::profile_files::ProfileFiles::new)
+                    .and_then(|files| apply_mcp_charge_limit(&args, files)),
                 "get_container_logs" => {
                     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let tail = args
@@ -996,11 +1018,24 @@ fn min_cache_age_days(args: &Value) -> Result<u32, String> {
     Ok(days)
 }
 
-fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
-    use crate::application_preferences::contract::{
-        ApplicationPreferenceChange, ApplicationPreferences,
-    };
-    use crate::application_preferences::preferences::PreferencesStore;
+fn clean_stale_caches<T>(
+    args: &Value,
+    files: &crate::profile_files::ProfileFiles,
+    set_roots: impl FnOnce(Vec<String>),
+    clean: impl FnOnce(u32) -> Result<T, String>,
+) -> Result<T, String> {
+    let days = min_cache_age_days(args)?;
+    // The app may have saved other roots since this server started.
+    let prefs = crate::application_preferences::preferences::PreferencesStore::load(files)?;
+    set_roots(prefs.unwrap_or_default().workspace_roots);
+    clean(days)
+}
+
+fn apply_mcp_charge_limit(
+    args: &Value,
+    mut files: crate::profile_files::ProfileFiles,
+) -> Result<Value, String> {
+    use crate::application_preferences::preferences::{validate, PreferencesStore};
 
     let enabled = args
         .get("enabled")
@@ -1011,27 +1046,21 @@ fn apply_mcp_charge_limit(args: &Value) -> Result<Value, String> {
     })?;
     let sailing = optional_arg(args, "sailing_mode", Value::as_bool)?;
     let heat = optional_arg(args, "heat_protection", Value::as_bool)?;
-    let dir = crate::profile_files::default_macos_app_data_dir()?;
-    let files = crate::profile_files::ProfileFiles::new(dir);
-    let mut current =
-        PreferencesStore::load(&files)?.unwrap_or_else(ApplicationPreferences::default);
-    current.charge_limit.enabled = enabled;
-    if let Some(limit) = limit {
-        current.charge_limit.limit_percent = limit;
-    }
-    if let Some(sailing) = sailing {
-        current.charge_limit.sailing_enabled = sailing;
-    }
-    if let Some(heat) = heat {
-        current.charge_limit.heat_protection_enabled = heat;
-    }
-    let login = crate::application_preferences::adapters::MacLoginItem::running()?;
-    let mut module =
-        crate::application_preferences::preferences::ApplicationPreferencesModule::load(
-            files, login,
-        )?;
-    let updated = module.update(ApplicationPreferenceChange::SetChargeLimit {
-        value: current.charge_limit,
+    // Changes only the charge limit of what is stored: the app may save meanwhile.
+    let updated = files.modify(|stored| {
+        let mut next = stored.unwrap_or_default();
+        next.charge_limit.enabled = enabled;
+        if let Some(limit) = limit {
+            next.charge_limit.limit_percent = limit;
+        }
+        if let Some(sailing) = sailing {
+            next.charge_limit.sailing_enabled = sailing;
+        }
+        if let Some(heat) = heat {
+            next.charge_limit.heat_protection_enabled = heat;
+        }
+        validate(&next)?;
+        Ok(next)
     })?;
     Ok(json!({ "charge_limit": updated.charge_limit }))
 }
@@ -1068,6 +1097,126 @@ mod tests {
         ] {
             assert!(min_cache_age_days(&json!({ "min_age_days": bad })).is_err());
         }
+    }
+
+    fn no_readings() -> HardwareTelemetrySnapshot {
+        HardwareTelemetrySnapshot {
+            captured_at_unix_ms: 0,
+            temperatures: Availability::NotPresent,
+            fans: Availability::NotPresent,
+            battery: Availability::NotPresent,
+            top_processes: Availability::NotPresent,
+            fan_actuation_status:
+                crate::hardware_telemetry::contract::FanActuationStatus::NotRegistered,
+        }
+    }
+
+    #[test]
+    fn thermal_mode_is_saved_but_not_applied_while_the_fans_feature_is_off() {
+        struct NoFans;
+        impl FanActuation for NoFans {
+            fn set_target(&mut self, _: usize, _: i32) -> Result<(), String> {
+                unreachable!()
+            }
+            fn system_auto(&mut self, _: usize) -> Result<(), String> {
+                unreachable!()
+            }
+            fn restore_all(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn heartbeat(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        for fans_enabled in [true, false] {
+            let mut state = ThermalPolicyState::load(files.clone(), NoFans);
+            let mut applied = false;
+            select_thermal_mode(&mut state, ThermalPolicyMode::Quiet, fans_enabled, || {
+                applied = true;
+                no_readings()
+            })
+            .unwrap();
+            assert_eq!(applied, fans_enabled);
+            assert_eq!(state.current().mode, ThermalPolicyMode::Quiet);
+        }
+    }
+
+    #[test]
+    fn cleanup_uses_the_workspace_roots_saved_last() {
+        use crate::application_preferences::contract::ApplicationPreferences;
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let args = json!({ "min_age_days": 30 });
+        for root in ["Work", "Other"] {
+            let prefs = ApplicationPreferences {
+                workspace_roots: vec![root.into()],
+                ..Default::default()
+            };
+            PreferencesStore::save(&mut files, &prefs).unwrap();
+            let roots = std::cell::RefCell::new(vec![]);
+            let cleaned = clean_stale_caches(
+                &args,
+                &files,
+                |saved| *roots.borrow_mut() = saved,
+                |days| Ok((days, roots.borrow().clone())),
+            );
+            assert_eq!(cleaned, Ok((30, vec![root.to_string()])));
+        }
+
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                std::fs::write(path, "not json").unwrap();
+            }
+        }
+        let cleaned = clean_stale_caches(&args, &files, |_| (), |_| Ok(()));
+        assert!(cleaned.is_err(), "cleaned without knowing the roots");
+    }
+
+    #[test]
+    fn charge_limit_keeps_the_login_state_the_app_saves_meanwhile() {
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let mut app = files.clone();
+        let app = std::thread::spawn(move || {
+            let mut saved = false;
+            for _ in 0..100 {
+                PreferencesStore::modify(&mut app, |stored| {
+                    let mut next = stored.unwrap_or_default();
+                    assert_eq!(next.launch_at_login, saved, "an older state was saved");
+                    saved = !saved;
+                    next.launch_at_login = saved;
+                    Ok(next)
+                })
+                .unwrap();
+            }
+        });
+        for limit in (60..=90).cycle() {
+            let args = json!({ "enabled": true, "limit_percent": limit });
+            let set = apply_mcp_charge_limit(&args, files.clone()).unwrap();
+            assert_eq!(set["charge_limit"]["limit_percent"], limit);
+            if app.is_finished() {
+                break;
+            }
+        }
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn charge_limit_that_is_invalid_is_not_saved() {
+        use crate::application_preferences::preferences::PreferencesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::profile_files::ProfileFiles::new(dir.path().to_path_buf());
+        let args = json!({ "enabled": true, "limit_percent": 45 });
+        assert!(apply_mcp_charge_limit(&args, files.clone()).is_err());
+        assert!(PreferencesStore::load(&files).unwrap().is_none());
     }
 
     #[test]

@@ -92,14 +92,26 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         triggers: &crate::application_preferences::contract::AutoThermalTriggers,
         snapshot: &HardwareTelemetrySnapshot,
     ) {
+        let on_ac = triggers.quiet_on_battery && crate::awake::is_ac_power_connected();
+        self.apply_auto_thermal_triggers_with(triggers, snapshot, on_ac);
+    }
+
+    fn apply_auto_thermal_triggers_with(
+        &mut self,
+        triggers: &crate::application_preferences::contract::AutoThermalTriggers,
+        snapshot: &HardwareTelemetrySnapshot,
+        on_ac: bool,
+    ) {
         let cpu_c = match &snapshot.temperatures {
             Availability::Available { value } => value.cpu_celsius,
             _ => None,
         };
-        let on_battery = match &snapshot.battery {
-            Availability::Available { value } => value.is_charging == Some(false),
-            _ => false,
-        };
+        // A full or held battery does not charge on the power adapter either.
+        let on_battery = !on_ac
+            && match &snapshot.battery {
+                Availability::Available { value } => value.is_charging == Some(false),
+                _ => false,
+            };
         let app_boost = !triggers.performance_apps.is_empty()
             && match &snapshot.top_processes {
                 Availability::Available { value } => value.iter().any(|proc| {
@@ -225,6 +237,11 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
             }
             return Err("manual Fan control requires fresh hardware telemetry".into());
         }
+        if self.manual_plan_active && self.applied_targets.keys().ne([&fan_id]) {
+            // An automatic trigger holds every fan. Manual control suspends it,
+            // so the other fans must not keep its last targets.
+            self.force_restore_system_auto()?;
+        }
         match self.fan_actuation.set_target(fan_id, rpm) {
             Ok(()) => {
                 self.direct_fans.insert(fan_id);
@@ -324,6 +341,23 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         }
         self.blast = None;
         self.force_restore_system_auto()
+    }
+
+    /// One telemetry tick of the app. `fans_enabled` is the Fans feature switch.
+    pub fn tick(
+        &mut self,
+        fans_enabled: bool,
+        triggers: &crate::application_preferences::contract::AutoThermalTriggers,
+        snapshot: &HardwareTelemetrySnapshot,
+    ) {
+        if fans_enabled {
+            self.apply_auto_thermal_triggers(triggers, snapshot);
+            let _ = self.process_snapshot(snapshot);
+        } else if self.blast.is_none() {
+            // Nothing else ends a hold here: re-asserting a charge hold keeps
+            // the helper's shared lease alive. A Dust Blast ends by itself.
+            let _ = self.restore_system_auto();
+        }
     }
 
     pub fn process_snapshot(
@@ -506,18 +540,16 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         self.direct_fans.clear();
         self.blast = None;
         self.system_auto_confirmed = result.is_ok();
-        if result.is_ok() {
-            self.manual_plan_active = false;
-        }
+        self.manual_plan_active = result.is_err();
         result
     }
 
     fn recover_from_actuation_failure(&mut self) {
-        let _ = self.fan_actuation.restore_all();
+        // Fans that could not be released count as held until they are.
+        self.manual_plan_active = self.fan_actuation.restore_all().is_err();
         self.applied_targets.clear();
         self.direct_fans.clear();
         self.blast = None;
-        self.manual_plan_active = false;
         self.system_auto_confirmed = false;
     }
 
@@ -812,6 +844,131 @@ mod tests {
             shared_store,
             shared_fan_actuation,
         )
+    }
+
+    #[test]
+    fn turning_the_fans_feature_off_releases_held_fans_once() {
+        let triggers = Default::default();
+        for mode in [
+            ThermalPolicyMode::Performance,
+            ThermalPolicyMode::SystemAuto,
+        ] {
+            let manual = mode == ThermalPolicyMode::SystemAuto;
+            let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings {
+                mode,
+                rules: vec![],
+            });
+            let fresh = snapshot(Some(70.0), crate::clock::now_unix_ms());
+            state.tick(true, &triggers, &fresh);
+            if manual {
+                let target = DirectFanActuationRequest::Target {
+                    fan_id: 0,
+                    rpm: 3000,
+                };
+                state.direct_actuation(target, Some(&fresh)).unwrap();
+            }
+            assert_eq!(fan_actuation.direct_requests.borrow().len(), 1);
+            let restores = *fan_actuation.restore_count.borrow();
+
+            state.tick(false, &triggers, &fresh);
+            state.tick(false, &triggers, &fresh);
+            assert_eq!(*fan_actuation.restore_count.borrow(), restores + 1);
+        }
+    }
+
+    #[test]
+    fn fans_held_when_the_feature_is_turned_off_are_released_until_confirmed() {
+        let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+        let fresh = snapshot(Some(70.0), crate::clock::now_unix_ms());
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state.direct_actuation(target, Some(&fresh)).unwrap();
+        state.fan_actuation.fail_restore = true;
+        state.tick(false, &Default::default(), &fresh);
+        state.fan_actuation.fail_restore = false;
+        state.tick(false, &Default::default(), &fresh);
+        state.tick(false, &Default::default(), &fresh);
+        assert_eq!(*state.fan_actuation.restore_count.borrow(), 2);
+    }
+
+    #[test]
+    fn manual_fan_during_an_auto_trigger_releases_the_other_fan() {
+        let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings::default());
+        state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+        let cool = snapshot_two_fans(Some(45.0), 1_000);
+        state.process_snapshot_at(&cool, 1_000).unwrap();
+        assert_eq!(fan_actuation.direct_requests.borrow().len(), 2);
+        let restores = *fan_actuation.restore_count.borrow();
+
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state
+            .direct_actuation_at(target, Some(&cool), 1_000)
+            .unwrap();
+        let hot = snapshot_two_fans(Some(95.0), 2_000);
+        state.process_snapshot_at(&hot, 2_000).unwrap();
+
+        // Fan 1 went back to System Auto before fan 0 was set.
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores + 1);
+        assert_eq!(
+            fan_actuation.direct_requests.borrow()[2..],
+            [DirectFanActuationRequest::Target {
+                fan_id: 0,
+                rpm: 3000
+            }]
+        );
+    }
+
+    #[test]
+    fn fans_that_could_not_be_released_are_released_before_another_is_set() {
+        for by_trigger in [true, false] {
+            let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+            let cool = snapshot_two_fans(Some(45.0), 1_000);
+            let target = |fan_id| DirectFanActuationRequest::Target { fan_id, rpm: 3000 };
+            if by_trigger {
+                state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+                *state.fan_actuation.fail_heartbeat_once.borrow_mut() = true;
+                state.fan_actuation.fail_restore = true;
+                assert!(state.process_snapshot_at(&cool, 1_000).is_err());
+            } else {
+                state
+                    .direct_actuation_at(target(0), Some(&cool), 1_000)
+                    .unwrap();
+                state.fan_actuation.fail_restore = true;
+                assert!(state.force_restore_system_auto().is_err());
+            }
+            state.fan_actuation.fail_restore = false;
+            let restores = *state.fan_actuation.restore_count.borrow();
+            state
+                .direct_actuation_at(target(1), Some(&cool), 1_000)
+                .unwrap();
+            assert_eq!(
+                *state.fan_actuation.restore_count.borrow(),
+                restores + 1,
+                "by_trigger={by_trigger}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_control_of_the_only_fan_takes_over_an_auto_trigger_directly() {
+        let (mut state, _, fan_actuation) = loaded(ThermalPolicySettings::default());
+        state.set_runtime_mode_override(Some(ThermalPolicyMode::Quiet));
+        let cool = snapshot(Some(45.0), 1_000);
+        state.process_snapshot_at(&cool, 1_000).unwrap();
+        let restores = *fan_actuation.restore_count.borrow();
+        let target = DirectFanActuationRequest::Target {
+            fan_id: 0,
+            rpm: 3000,
+        };
+        state
+            .direct_actuation_at(target, Some(&cool), 1_000)
+            .unwrap();
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores);
     }
 
     #[test]
@@ -2014,6 +2171,31 @@ mod tests {
     }
 
     #[test]
+    fn quiet_on_battery_waits_for_the_power_adapter_to_be_unplugged() {
+        let (mut state, _, _) = loaded(ThermalPolicySettings::default());
+        let triggers = crate::application_preferences::contract::AutoThermalTriggers {
+            performance_on_heavy_load: false,
+            quiet_on_battery: true,
+            performance_apps: vec![],
+        };
+        // Full, or held by the charge limit: not charging, but plugged in.
+        let mut snap = snapshot(Some(50.0), 1_000);
+        snap.battery = Availability::Available {
+            value: crate::hardware_telemetry::contract::BatteryReading {
+                charge_percent: Some(80),
+                temperature_celsius: None,
+                is_charging: Some(false),
+                cycle_count: None,
+                power_watts: None,
+            },
+        };
+        state.apply_auto_thermal_triggers_with(&triggers, &snap, false);
+        assert_eq!(state.runtime_mode_override, Some(ThermalPolicyMode::Quiet));
+        state.apply_auto_thermal_triggers_with(&triggers, &snap, true);
+        assert_eq!(state.runtime_mode_override, None);
+    }
+
+    #[test]
     fn performance_apps_trigger_boosts_without_persisting_and_clears_when_idle() {
         let (mut state, store, _fan_actuation) = loaded(ThermalPolicySettings {
             mode: ThermalPolicyMode::SystemAuto,
@@ -2034,6 +2216,7 @@ mod tests {
                 primary_pid: 999,
                 start_sec: 0,
                 is_paused: false,
+                paused_process: None,
                 energy_mw: None,
                 disk_io_bps: 0.0,
                 phys_footprint_mb: None,
