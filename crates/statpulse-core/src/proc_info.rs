@@ -339,6 +339,9 @@ pub(crate) fn classify_coding_agent(comm: &str) -> Option<&'static str> {
         || canonical.eq_ignore_ascii_case("pi-coding-agent")
     {
         Some("Pi")
+    } else if canonical == "gemini" {
+        // Exact case: `Gemini.app` is not the CLI.
+        Some("Gemini CLI")
     } else {
         None
     }
@@ -433,6 +436,9 @@ fn classify_coding_agent_from_script_path(path: &str) -> Option<&'static str> {
             if pkg_name.eq_ignore_ascii_case("codex") {
                 return Some("Codex");
             }
+            if pkg_name.eq_ignore_ascii_case("gemini-cli") {
+                return Some("Gemini CLI");
+            }
         }
     }
     None
@@ -492,6 +498,7 @@ pub(crate) fn resolve_agent_comm_from_argv(argv: &[String]) -> Option<String> {
                 "Pi" => Some("pi-coding-agent".to_string()),
                 "Claude Code" => Some("claude".to_string()),
                 "Codex" => Some("codex".to_string()),
+                "Gemini CLI" => Some("gemini".to_string()),
                 _ => Some(arg.to_string()),
             };
         }
@@ -1127,6 +1134,18 @@ pub(crate) mod tests {
                 Some("Pi"),
             ),
             (vec!["python3", "-m", "aider"], Some("Aider")),
+            (
+                vec!["node", "--no-warnings=DEP0040", "/opt/homebrew/bin/gemini"],
+                Some("Gemini CLI"),
+            ),
+            (
+                vec![
+                    "/opt/homebrew/bin/node",
+                    "--max-old-space-size=8192",
+                    "/opt/homebrew/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+                ],
+                Some("Gemini CLI"),
+            ),
         ];
         for (argv, expected) in cases {
             let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
@@ -1140,6 +1159,7 @@ pub(crate) mod tests {
             vec!["node", "-e", "pi"],
             vec!["node", "/Users/dev/claude-code/server.js"],
             vec!["python3", "-c", "print('aider')"],
+            vec!["node", "/Users/dev/gemini-cli/server.js"],
         ];
         for argv in negatives {
             let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();

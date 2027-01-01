@@ -3098,9 +3098,9 @@ mod tests {
     fn cleanup_spares_detached_agents_run_by_an_interpreter() {
         use std::io::BufRead;
 
-        // Two orphans that run until this test closes their stdin: a detached
-        // coding agent and another node process. Their executable is deleted only
-        // once both exited, so not after a failure.
+        // Orphans that run until this test closes their stdin: detached coding
+        // agents and another node process. Their executable is deleted only
+        // once all exited, so not after a failure.
         let dir = tempfile::tempdir().unwrap().keep();
         let node = dir.join("node");
         std::fs::copy(std::env::current_exe().unwrap(), &node).unwrap();
@@ -3111,6 +3111,8 @@ mod tests {
                 body="proc_info::tests::versioned_install_child"
                 exec 3<&0
                 "$0" $flags /x/node_modules/@openai/codex/bin/codex.js $body <&3 >&2 &
+                echo $!
+                "$0" $flags /x/node_modules/@google/gemini-cli/bundle/gemini.js $body <&3 >&2 &
                 echo $!
                 "$0" $flags $body <&3 >&2 &
                 echo $!"#,
@@ -3125,30 +3127,33 @@ mod tests {
         let stdin = shell.stdin.take();
         let pids: Vec<u32> = std::io::BufReader::new(shell.stdout.take().unwrap())
             .lines()
-            .take(2)
+            .take(3)
             .map(|line| line.unwrap().parse().unwrap())
             .collect();
         shell.wait().unwrap();
-        let (agent, server) = (pids[0], pids[1]);
-        crate::proc_info::tests::wait_for_versioned_children(shell.stderr.take().unwrap(), 2);
+        crate::proc_info::tests::wait_for_versioned_children(shell.stderr.take().unwrap(), 3);
 
         let running = |pid: u32| {
             crate::proc_info::pid_ppid_and_comm(pid)
                 .is_some_and(|(ppid, comm)| ppid == 1 && !comm.ends_with("bash"))
         };
-        let started = running(agent) && running(server);
+        let started = pids.iter().all(|pid| running(*pid));
         let targets: Vec<u32> = orphans_to_clean().iter().map(|item| item.pid).collect();
         drop(stdin);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while running(agent) || running(server) {
+        while pids.iter().any(|pid| running(*pid)) {
             assert!(std::time::Instant::now() < deadline, "children still run");
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(dir);
 
         assert!(started);
-        let cleaned = [targets.contains(&agent), targets.contains(&server)];
-        assert_eq!(cleaned, [false, true], "agent and server would be stopped");
+        let cleaned: Vec<bool> = pids.iter().map(|pid| targets.contains(pid)).collect();
+        assert_eq!(
+            cleaned,
+            [false, false, true],
+            "Codex, Gemini CLI, server would be stopped"
+        );
     }
 
     #[test]
