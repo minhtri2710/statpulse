@@ -1,3 +1,4 @@
+use super::model_pricing::{cost_usd, Tokens};
 use super::{cmd_stdout, parse_ps_rows, split_token, PsRow, SwrCache};
 use crate::application_preferences::contract::QuickSwitchId;
 use crate::ports::{self, ListeningPort};
@@ -110,14 +111,20 @@ pub struct OllamaModelItem {
 pub struct AiModelUsageBreakdown {
     pub model: String,
     pub tokens_24h: u64,
-    pub cost_usd_24h: f64,
+    /// `None` when no part of the cost is known.
+    pub cost_usd_24h: Option<f64>,
+    /// Tokens the cost leaves out because their price is not known.
+    #[serde(default)]
+    pub unpriced_tokens_24h: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiProjectUsageBreakdown {
     pub project: String,
     pub tokens_24h: u64,
-    pub cost_usd_24h: f64,
+    pub cost_usd_24h: Option<f64>,
+    #[serde(default)]
+    pub unpriced_tokens_24h: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -133,11 +140,20 @@ pub struct AiTokenUsageSummary {
     pub cache_read_tokens_24h: u64,
     #[serde(default)]
     pub cache_write_tokens_24h: u64,
+    /// Each cost is `None` when no part of it is known, and leaves out the
+    /// unpriced tokens of its window.
     #[serde(default)]
-    pub estimated_cost_usd_1h: f64,
-    pub estimated_cost_usd_24h: f64,
+    pub estimated_cost_usd_1h: Option<f64>,
     #[serde(default)]
-    pub estimated_cost_usd_7d: f64,
+    pub estimated_cost_usd_24h: Option<f64>,
+    #[serde(default)]
+    pub estimated_cost_usd_7d: Option<f64>,
+    #[serde(default)]
+    pub unpriced_tokens_1h: u64,
+    #[serde(default)]
+    pub unpriced_tokens_24h: u64,
+    #[serde(default)]
+    pub unpriced_tokens_7d: u64,
     #[serde(default)]
     pub window_5h_reset_in_secs: Option<u64>,
     pub active_sessions_24h: u32,
@@ -595,7 +611,7 @@ impl ProcessTarget {
     }
 
     /// Runs `check` on the PID and confirms that it still names this process.
-    fn verify_with(self, check: impl FnOnce(u32) -> Result<(), String>) -> Result<(), String> {
+    fn verify_with<T>(self, check: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
         let result = check(self.pid);
         if Self::read(self.pid) != Some(self) {
             return Err(format!(
@@ -614,6 +630,10 @@ impl ProcessTarget {
     pub fn set_paused(self, paused: bool) -> Result<(), String> {
         self.verify_with(verify_user_owned_target_pid)?;
         send_pause_signal(self.pid, paused)
+    }
+
+    pub fn inspect(self) -> Result<ProcessInspection, String> {
+        self.verify_with(read_process_details)
     }
 }
 
@@ -640,11 +660,6 @@ fn terminate_listed_process(pid: u32, listed_at: std::time::SystemTime) -> Resul
         ));
     }
     target.terminate()
-}
-
-pub fn terminate_user_process(pid: u32) -> Result<(), String> {
-    verify_signal_target(pid)?;
-    send_termination_signal(pid)
 }
 
 fn send_termination_signal(pid: u32) -> Result<(), String> {
@@ -753,6 +768,15 @@ pub fn parse_codesign_output(raw: &str) -> ParsedCodeSign {
 }
 
 pub fn inspect_process_details(pid: u32) -> Result<ProcessInspection, String> {
+    match ProcessTarget::capture(pid) {
+        Ok(target) => target.inspect(),
+        // macOS hides the start time of other users' processes.
+        Err(_) => read_process_details(pid),
+    }
+}
+
+/// Reads the details with several commands, each of which only knows the PID.
+fn read_process_details(pid: u32) -> Result<ProcessInspection, String> {
     if pid == 0 {
         return Err("Invalid PID 0".into());
     }
@@ -2221,36 +2245,6 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<u64> {
 
 pub type JsonlLineUsage = (Option<u64>, u64, u64, u64, Option<String>);
 
-/// Major and minor version from what follows "opus" in a model name, 0 where
-/// there is none. Longer numbers are release dates.
-fn opus_version(name: &str) -> (u32, u32) {
-    let mut parts = name
-        .trim_start_matches(['-', '.', ' '])
-        .split(['-', '.', '@', ':', '['])
-        .map(|part| part.parse().ok().filter(|n| *n < 100).unwrap_or(0));
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
-}
-
-pub fn model_token_rates_per_million(model: Option<&str>) -> (f64, f64, f64) {
-    let lower = model.unwrap_or("").to_ascii_lowercase();
-    if let Some((_, version)) = lower.split_once("opus") {
-        // https://platform.claude.com/docs/en/about-claude/pricing
-        match opus_version(version) {
-            (0..=3, _) | (4, 0..=4) => (15.0, 75.0, 1.50),
-            (4, _) | (5, 0..=4) => (5.0, 25.0, 0.50),
-            _ => (4.0, 20.0, 0.20),
-        }
-    } else if lower.contains("haiku") || lower.contains("flash") || lower.contains("mini") {
-        (0.80, 4.0, 0.08)
-    } else if lower.contains("gpt-5") || lower.contains("o3") || lower.contains("codex") {
-        (2.0, 8.0, 0.50)
-    } else if lower.contains("gemini") {
-        (1.25, 10.0, 0.30)
-    } else {
-        (3.0, 15.0, 0.30)
-    }
-}
-
 struct ParsedJsonlLine {
     /// Hash of the message and request ids. Claude Code writes one line per
     /// content block and repeats the message's usage on each of them.
@@ -2261,7 +2255,36 @@ struct ParsedJsonlLine {
     cache_read: u64,
     cache_write: u64,
     model: Option<String>,
-    reported_cost: Option<f64>,
+    /// What the agent reports, or else the published price.
+    cost: Option<f64>,
+}
+
+/// What a line's billing options multiply the standard price by, or `None` when
+/// that is not known.
+fn billing_factor(usage: &serde_json::Value) -> Option<f64> {
+    // OpenAI counts cached tokens as input too, and their price differs.
+    let cached_within_input = [
+        "prompt_tokens",
+        "cached_tokens",
+        "cached_input_tokens",
+        "input_tokens_details",
+    ];
+    if cached_within_input
+        .iter()
+        .any(|key| usage.get(key).is_some())
+    {
+        return None;
+    }
+    let standard = |key: &str| matches!(usage[key].as_str(), None | Some("" | "standard"));
+    if !standard("speed") || !standard("service_tier") {
+        return None;
+    }
+    // https://platform.claude.com/docs/en/about-claude/pricing#data-residency-pricing
+    match usage["inference_geo"].as_str() {
+        None | Some("" | "global" | "not_available") => Some(1.0),
+        Some("us") => Some(1.1),
+        Some(_) => None,
+    }
 }
 
 fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
@@ -2341,6 +2364,30 @@ fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
         .then(|| usage.get("cost").and_then(|c| c["total"].as_f64()))
         .flatten()
         .filter(|c| c.is_finite() && *c > 0.0);
+    let cost = reported_cost.or_else(|| {
+        let written = &usage["cache_creation"];
+        let cache_write_1h = written["ephemeral_1h_input_tokens"]
+            .as_u64()
+            .filter(|hour| {
+                written["ephemeral_5m_input_tokens"]
+                    .as_u64()
+                    .and_then(|short| short.checked_add(*hour))
+                    == Some(cache_write)
+            });
+        let tokens = Tokens {
+            input: inp,
+            output: out,
+            cache_read,
+            cache_write,
+            cache_write_1h,
+        };
+        let searches = usage["server_tool_use"]["web_search_requests"]
+            .as_u64()
+            .unwrap_or(0);
+        // https://platform.claude.com/docs/en/about-claude/pricing#web-search-tool
+        let search_cost = searches as f64 * 0.01;
+        Some(cost_usd(model.as_deref()?, &tokens, ts_ms)? * billing_factor(usage)? + search_cost)
+    });
     Some(ParsedJsonlLine {
         message_key,
         ts_ms,
@@ -2349,7 +2396,7 @@ fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
         cache_read,
         cache_write,
         model,
-        reported_cost,
+        cost,
     })
 }
 
@@ -2363,7 +2410,7 @@ fn parse_agent_jsonl_usage_line_with_cost(line: &str) -> Option<(JsonlLineUsage,
             parsed.cache_read,
             parsed.model,
         ),
-        parsed.reported_cost,
+        parsed.cost,
     ))
 }
 
@@ -2503,7 +2550,7 @@ struct CachedUsageLine {
     out: u64,
     cache_read: u64,
     cache_write: u64,
-    line_cost: f64,
+    cost: Option<f64>,
     model: Option<String>,
 }
 
@@ -2595,16 +2642,6 @@ fn parse_jsonl_file_usage(
         let Some(parsed) = parse_agent_jsonl_usage_full(line) else {
             continue;
         };
-        let line_cost = parsed.reported_cost.unwrap_or_else(|| {
-            let (in_rate, out_rate, cache_rate) =
-                model_token_rates_per_million(parsed.model.as_deref());
-            let write_rate = in_rate * 1.25;
-            (parsed.inp as f64 * in_rate
-                + parsed.out as f64 * out_rate
-                + parsed.cache_read as f64 * cache_rate
-                + parsed.cache_write as f64 * write_rate)
-                / 1_000_000.0
-        });
         let entry = CachedUsageLine {
             offset: line_start,
             message_key: parsed.message_key,
@@ -2613,7 +2650,7 @@ fn parse_jsonl_file_usage(
             out: parsed.out,
             cache_read: parsed.cache_read,
             cache_write: parsed.cache_write,
-            line_cost,
+            cost: parsed.cost,
             model: parsed.model,
         };
         match entry.message_key.and_then(|key| line_by_key.get(&key)) {
@@ -2667,6 +2704,29 @@ fn extract_project_label(path: &Path) -> String {
     }
 }
 
+/// Adds up requests, some of which have no known cost.
+#[derive(Default)]
+struct UsageSum {
+    tokens: u64,
+    unpriced_tokens: u64,
+    usd: Option<f64>,
+}
+
+impl UsageSum {
+    fn add(&mut self, tokens: u64, cost: Option<f64>) {
+        self.tokens = self.tokens.saturating_add(tokens);
+        match cost {
+            Some(cost) => *self.usd.get_or_insert(0.0) += cost,
+            None => self.unpriced_tokens = self.unpriced_tokens.saturating_add(tokens),
+        }
+    }
+
+    /// Nothing used costs nothing; something used at no known price is unknown.
+    fn usd(&self) -> Option<f64> {
+        self.usd.or((self.tokens == 0).then_some(0.0)).map(round2)
+    }
+}
+
 fn aggregate_ai_token_usage_with_lens(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFileUsage>>,
     files: &[UsageLog],
@@ -2685,14 +2745,14 @@ fn aggregate_ai_token_usage_with_lens(
         active_sessions_24h,
         ..Default::default()
     };
-    let mut cost_1h = 0.0_f64;
-    let mut cost_24h = 0.0_f64;
-    let mut cost_7d = 0.0_f64;
+    let mut sum_1h = UsageSum::default();
+    let mut sum_24h = UsageSum::default();
+    let mut sum_7d = UsageSum::default();
     let mut latest_model_ts = 0_u64;
     let mut latest_model: Option<String> = None;
     let mut earliest_5h_ts: Option<u64> = None;
-    let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
-    let mut project_map: HashMap<String, (u64, f64)> = HashMap::new();
+    let mut model_map: HashMap<String, UsageSum> = HashMap::new();
+    let mut project_map: HashMap<String, UsageSum> = HashMap::new();
 
     let active_paths: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
     let misses: Vec<(&UsageLog, Option<CachedJsonlFileUsage>)> = if let Ok(mut guard) = cache.lock()
@@ -2742,11 +2802,10 @@ fn aggregate_ai_token_usage_with_lens(
                     .saturating_add(entry.out)
                     .saturating_add(entry.cache_read)
                     .saturating_add(entry.cache_write);
-                summary.window_7d_tokens = summary.window_7d_tokens.saturating_add(total);
-                cost_7d += entry.line_cost;
+                sum_7d.add(total, entry.cost);
 
                 if ts_ms >= cutoff_24h {
-                    summary.window_24h_tokens = summary.window_24h_tokens.saturating_add(total);
+                    sum_24h.add(total, entry.cost);
                     summary.input_tokens_24h = summary.input_tokens_24h.saturating_add(entry.inp);
                     summary.output_tokens_24h = summary.output_tokens_24h.saturating_add(entry.out);
                     summary.cache_read_tokens_24h = summary
@@ -2755,21 +2814,19 @@ fn aggregate_ai_token_usage_with_lens(
                     summary.cache_write_tokens_24h = summary
                         .cache_write_tokens_24h
                         .saturating_add(entry.cache_write);
-                    cost_24h += entry.line_cost;
 
                     let model_key = entry.model.as_deref().unwrap_or("unknown");
-                    if let Some(m_slot) = model_map.get_mut(model_key) {
-                        m_slot.0 = m_slot.0.saturating_add(total);
-                        m_slot.1 += entry.line_cost;
-                    } else {
-                        model_map.insert(model_key.to_string(), (total, entry.line_cost));
-                    }
-
-                    if let Some(p_slot) = project_map.get_mut(project_label.as_str()) {
-                        p_slot.0 = p_slot.0.saturating_add(total);
-                        p_slot.1 += entry.line_cost;
-                    } else {
-                        project_map.insert(project_label.clone(), (total, entry.line_cost));
+                    for (map, key) in [
+                        (&mut model_map, model_key),
+                        (&mut project_map, project_label.as_str()),
+                    ] {
+                        match map.get_mut(key) {
+                            Some(sum) => sum.add(total, entry.cost),
+                            None => map
+                                .entry(key.to_string())
+                                .or_default()
+                                .add(total, entry.cost),
+                        }
                     }
                 }
                 if ts_ms >= cutoff_5h {
@@ -2777,8 +2834,7 @@ fn aggregate_ai_token_usage_with_lens(
                     earliest_5h_ts = Some(earliest_5h_ts.map_or(ts_ms, |e| e.min(ts_ms)));
                 }
                 if ts_ms >= cutoff_1h {
-                    summary.window_1h_tokens = summary.window_1h_tokens.saturating_add(total);
-                    cost_1h += entry.line_cost;
+                    sum_1h.add(total, entry.cost);
                 }
                 if ts_ms >= latest_model_ts && entry.model.is_some() {
                     latest_model_ts = ts_ms;
@@ -2789,25 +2845,33 @@ fn aggregate_ai_token_usage_with_lens(
     }
     summary.latest_model = latest_model;
 
-    summary.estimated_cost_usd_1h = round2(cost_1h);
-    summary.estimated_cost_usd_24h = round2(cost_24h);
-    summary.estimated_cost_usd_7d = round2(cost_7d);
+    summary.window_1h_tokens = sum_1h.tokens;
+    summary.window_24h_tokens = sum_24h.tokens;
+    summary.window_7d_tokens = sum_7d.tokens;
+    summary.estimated_cost_usd_1h = sum_1h.usd();
+    summary.estimated_cost_usd_24h = sum_24h.usd();
+    summary.estimated_cost_usd_7d = sum_7d.usd();
+    summary.unpriced_tokens_1h = sum_1h.unpriced_tokens;
+    summary.unpriced_tokens_24h = sum_24h.unpriced_tokens;
+    summary.unpriced_tokens_7d = sum_7d.unpriced_tokens;
     summary.window_5h_reset_in_secs = earliest_5h_ts
         .filter(|_| summary.window_5h_tokens > 0)
         .map(|ts| ts.saturating_add(5 * 3_600 * 1_000).saturating_sub(now_ms) / 1_000);
 
     let mut by_model: Vec<AiModelUsageBreakdown> = model_map
         .into_iter()
-        .map(|(model, (tokens_24h, cost))| AiModelUsageBreakdown {
+        .map(|(model, sum)| AiModelUsageBreakdown {
             model,
-            tokens_24h,
-            cost_usd_24h: round2(cost),
+            tokens_24h: sum.tokens,
+            cost_usd_24h: sum.usd(),
+            unpriced_tokens_24h: sum.unpriced_tokens,
         })
         .collect();
     // Map order is random; ties need a fixed order or rows swap on refresh.
     by_model.sort_by(|a, b| {
         b.cost_usd_24h
-            .total_cmp(&a.cost_usd_24h)
+            .unwrap_or(0.0)
+            .total_cmp(&a.cost_usd_24h.unwrap_or(0.0))
             .then(b.tokens_24h.cmp(&a.tokens_24h))
             .then_with(|| a.model.cmp(&b.model))
     });
@@ -2816,15 +2880,17 @@ fn aggregate_ai_token_usage_with_lens(
 
     let mut by_project: Vec<AiProjectUsageBreakdown> = project_map
         .into_iter()
-        .map(|(project, (tokens_24h, cost))| AiProjectUsageBreakdown {
+        .map(|(project, sum)| AiProjectUsageBreakdown {
             project,
-            tokens_24h,
-            cost_usd_24h: round2(cost),
+            tokens_24h: sum.tokens,
+            cost_usd_24h: sum.usd(),
+            unpriced_tokens_24h: sum.unpriced_tokens,
         })
         .collect();
     by_project.sort_by(|a, b| {
         b.cost_usd_24h
-            .total_cmp(&a.cost_usd_24h)
+            .unwrap_or(0.0)
+            .total_cmp(&a.cost_usd_24h.unwrap_or(0.0))
             .then(b.tokens_24h.cmp(&a.tokens_24h))
             .then_with(|| a.project.cmp(&b.project))
     });
@@ -2899,6 +2965,22 @@ mod tests {
         let (result, observed_exit) = outcome.unwrap();
         assert!(result.unwrap_err().contains("changed or exited"));
         assert!(observed_exit.unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspect_reports_only_the_process_it_was_asked_about() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let outcome = ProcessTarget::capture(child.id()).map(|target| {
+            let mut reused = target;
+            reused.start.1 ^= 1;
+            (target.inspect(), reused.inspect())
+        });
+        let _ = child.kill();
+        child.wait().unwrap();
+        let (same, reused) = outcome.unwrap();
+        assert_eq!(same.unwrap().name, "sleep");
+        assert!(reused.unwrap_err().contains("changed or exited"));
     }
     use crate::ports::ListeningPort;
 
@@ -3098,9 +3180,9 @@ mod tests {
     fn cleanup_spares_detached_agents_run_by_an_interpreter() {
         use std::io::BufRead;
 
-        // Two orphans that run until this test closes their stdin: a detached
-        // coding agent and another node process. Their executable is deleted only
-        // once both exited, so not after a failure.
+        // Orphans that run until this test closes their stdin: detached coding
+        // agents and another node process. Their executable is deleted only
+        // once all exited, so not after a failure.
         let dir = tempfile::tempdir().unwrap().keep();
         let node = dir.join("node");
         std::fs::copy(std::env::current_exe().unwrap(), &node).unwrap();
@@ -3111,6 +3193,8 @@ mod tests {
                 body="proc_info::tests::versioned_install_child"
                 exec 3<&0
                 "$0" $flags /x/node_modules/@openai/codex/bin/codex.js $body <&3 >&2 &
+                echo $!
+                "$0" $flags /x/node_modules/@google/gemini-cli/bundle/gemini.js $body <&3 >&2 &
                 echo $!
                 "$0" $flags $body <&3 >&2 &
                 echo $!"#,
@@ -3125,30 +3209,33 @@ mod tests {
         let stdin = shell.stdin.take();
         let pids: Vec<u32> = std::io::BufReader::new(shell.stdout.take().unwrap())
             .lines()
-            .take(2)
+            .take(3)
             .map(|line| line.unwrap().parse().unwrap())
             .collect();
         shell.wait().unwrap();
-        let (agent, server) = (pids[0], pids[1]);
-        crate::proc_info::tests::wait_for_versioned_children(shell.stderr.take().unwrap(), 2);
+        crate::proc_info::tests::wait_for_versioned_children(shell.stderr.take().unwrap(), 3);
 
         let running = |pid: u32| {
             crate::proc_info::pid_ppid_and_comm(pid)
                 .is_some_and(|(ppid, comm)| ppid == 1 && !comm.ends_with("bash"))
         };
-        let started = running(agent) && running(server);
+        let started = pids.iter().all(|pid| running(*pid));
         let targets: Vec<u32> = orphans_to_clean().iter().map(|item| item.pid).collect();
         drop(stdin);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while running(agent) || running(server) {
+        while pids.iter().any(|pid| running(*pid)) {
             assert!(std::time::Instant::now() < deadline, "children still run");
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(dir);
 
         assert!(started);
-        let cleaned = [targets.contains(&agent), targets.contains(&server)];
-        assert_eq!(cleaned, [false, true], "agent and server would be stopped");
+        let cleaned: Vec<bool> = pids.iter().map(|pid| targets.contains(pid)).collect();
+        assert_eq!(
+            cleaned,
+            [false, false, true],
+            "Codex, Gemini CLI, server would be stopped"
+        );
     }
 
     #[test]
@@ -3200,42 +3287,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_rates_follow_the_model_version() {
-        for (models, rates) in [
-            (
-                &[
-                    "claude-3-opus-20240229",
-                    "claude-opus-4-20250514",
-                    "claude-opus-4@20250514",
-                    "claude-opus-4",
-                    "claude-opus-4-1-20250805",
-                    "anthropic/claude-opus-4.1",
-                    "claude-opus-4-thinking-16k",
-                ][..],
-                (15.0, 75.0, 1.50),
-            ),
-            (
-                &[
-                    "claude-opus-4-5-20251101",
-                    "anthropic/claude-opus-4.6",
-                    "claude-opus-4-8",
-                    "claude-opus-5",
-                    "claude-opus-5-thinking-32k",
-                    "claude-opus-4-5-thinking-32k",
-                    "us.anthropic.claude-opus-4-6-v1:0",
-                ],
-                (5.0, 25.0, 0.50),
-            ),
-            (&["claude-opus-5-5", "claude-opus-5-6"], (4.0, 20.0, 0.20)),
-        ] {
-            for model in models {
-                assert_eq!(model_token_rates_per_million(Some(model)), rates, "{model}");
-            }
-        }
-    }
-
-    #[test]
-    fn parses_antigravity_transcript_and_model_rates() {
+    fn parses_antigravity_transcripts() {
         let agy_line = r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T11:09:51Z","model":"gemini-4-carbon-low","input_tokens":11850,"cache_read_tokens":2000,"output_tokens":167}"#;
         let parsed = parse_agent_jsonl_usage_line(agy_line).unwrap();
         assert!(parsed.0.is_some());
@@ -3243,14 +3295,6 @@ mod tests {
         assert_eq!(parsed.2, 167);
         assert_eq!(parsed.3, 2000);
         assert_eq!(parsed.4.as_deref(), Some("gemini-4-carbon-low"));
-        assert_eq!(
-            model_token_rates_per_million(Some("claude-opus-4-1")),
-            (15.0, 75.0, 1.50)
-        );
-        assert_eq!(
-            model_token_rates_per_million(Some("gemini-2.5-flash")),
-            (0.80, 4.0, 0.08)
-        );
 
         let agy_dir = tempfile::tempdir().unwrap();
         let logs_dir = agy_dir.path().join("conv-1/.system_generated/logs");
@@ -3308,6 +3352,78 @@ mod tests {
         let empty = aggregate_ai_token_usage(&cache, &[], now_ms);
         assert_eq!(empty.active_sessions_24h, 0);
         assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_without_a_known_price_is_counted_apart_from_the_cost() {
+        let line = |model: &str, usage: &str| {
+            format!(
+                r#"{{"timestamp":"2026-11-27T08:00:00Z","message":{{"model":"{model}","usage":{{"input_tokens":1000000{usage}}}}}}}"#
+            )
+        };
+        let now_ms = parse_iso8601_utc_ms("2026-11-27T08:05:00Z").unwrap();
+        let summarize = |lines: &[String]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.jsonl");
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            aggregate_ai_token_usage(&Mutex::new(HashMap::new()), &[(1, path)], now_ms)
+        };
+
+        let mixed = summarize(&[
+            line("claude-opus-5-6", ""),
+            line("jev-latest", ""),
+            line("claude-opus-9", ""),
+        ]);
+        for (usd, unpriced) in [
+            (mixed.estimated_cost_usd_1h, mixed.unpriced_tokens_1h),
+            (mixed.estimated_cost_usd_24h, mixed.unpriced_tokens_24h),
+            (mixed.estimated_cost_usd_7d, mixed.unpriced_tokens_7d),
+            (
+                mixed.by_project[0].cost_usd_24h,
+                mixed.by_project[0].unpriced_tokens_24h,
+            ),
+        ] {
+            assert_eq!((usd, unpriced), (Some(4.0), 2_000_000));
+        }
+        let models: Vec<_> = mixed
+            .by_model
+            .iter()
+            .map(|m| (m.model.as_str(), m.cost_usd_24h, m.unpriced_tokens_24h))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("claude-opus-5-6", Some(4.0), 0),
+                ("claude-opus-9", None, 1_000_000),
+                ("jev-latest", None, 1_000_000),
+            ]
+        );
+
+        assert_eq!(
+            summarize(&[line("jev-latest", "")]).estimated_cost_usd_24h,
+            None
+        );
+        assert_eq!(summarize(&[]).estimated_cost_usd_24h, Some(0.0));
+
+        for (usage, usd) in [
+            (r#","inference_geo":"us""#, Some(4.4)),
+            (r#","inference_geo":"global","speed":"standard""#, Some(4.0)),
+            (
+                r#","server_tool_use":{"web_search_requests":50}"#,
+                Some(4.5),
+            ),
+            (r#","speed":"fast""#, None),
+            (r#","service_tier":"batch""#, None),
+            (r#","cached_tokens":5"#, None),
+            (r#","cache_creation_input_tokens":1000000"#, None),
+            (
+                r#","cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000000}"#,
+                Some(12.0),
+            ),
+        ] {
+            let summary = summarize(&[line("claude-opus-5-6", usage)]);
+            assert_eq!(summary.estimated_cost_usd_24h, usd, "{usage}");
+        }
     }
 
     #[test]
@@ -3554,7 +3670,7 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
         let pi_zero_cost = r#"{"type":"message","timestamp":"2026-11-27T08:01:00Z","message":{"role":"assistant","model":"glm-5.4","usage":{"input":1000,"output":200,"cacheRead":0,"cost":{"total":0}}}}"#;
         let (usage2, cost2) = parse_agent_jsonl_usage_line_with_cost(pi_zero_cost).unwrap();
         assert_eq!(usage2.1, 1000);
-        assert_eq!(cost2, None);
+        assert_eq!(cost2, Some(0.00228));
 
         // Top-level `input` without an explicit `usage` object must be ignored.
         let false_positive = r#"{"input":100,"output":20,"note":"usage"}"#;
@@ -3575,7 +3691,9 @@ qwen2.5-coder:14b       abc123def       9.0 GB    100% GPU           8192       
         assert_eq!(summary.input_tokens_24h, 12719);
         assert_eq!(summary.output_tokens_24h, 300);
         assert_eq!(summary.cache_read_tokens_24h, 64);
-        assert!(summary.estimated_cost_usd_24h >= 0.04);
+        // glm-5.4 reports no cost: 1,000 in and 200 out at its published price.
+        assert_eq!(summary.estimated_cost_usd_24h, Some(0.04));
+        assert_eq!(summary.unpriced_tokens_24h, 0);
     }
 
     #[cfg(target_os = "macos")]

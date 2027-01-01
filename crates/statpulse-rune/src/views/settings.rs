@@ -6,8 +6,8 @@ use crate::workspace;
 use rune::{El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, Kit, Switch, TextInput};
 use statpulse_core::application_preferences::contract::{
-    ApplicationPreferenceChange, DynamicIslandDisplayMode, GlobalShortcutPreset, LayoutDensity,
-    SUPPORTED_TELEMETRY_INTERVALS_MS,
+    ApplicationPreferenceChange, ChargeLimitChange, DynamicIslandDisplayMode, GlobalShortcutPreset,
+    LayoutDensity, SUPPORTED_TELEMETRY_INTERVALS_MS,
 };
 
 fn switch_row(
@@ -286,21 +286,20 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
 
     // 3. Charge Limit Policy
     let cl = prefs.charge_limit;
-    let mut cl_toggle = cl;
-    cl_toggle.enabled = !cl_toggle.enabled;
-    let mut cl_sail = cl;
-    cl_sail.sailing_enabled = !cl_sail.sailing_enabled;
-    let mut cl_heat = cl;
-    cl_heat.heat_protection_enabled = !cl_heat.heat_protection_enabled;
-    let mut cl_dn = cl;
-    cl_dn.limit_percent = cl_dn.limit_percent.saturating_sub(5).max(50);
-    let mut cl_up = cl;
-    cl_up.limit_percent = (cl_up.limit_percent + 5).min(100);
-    let mut cl_heat_dn = cl;
-    cl_heat_dn.heat_protection_celsius =
-        cl_heat_dn.heat_protection_celsius.saturating_sub(2).max(30);
-    let mut cl_heat_up = cl;
-    cl_heat_up.heat_protection_celsius = (cl_heat_up.heat_protection_celsius + 2).min(45);
+    let step_limit = |percent| ChargeLimitChange::StepLimit {
+        percent,
+        enable: false,
+    };
+    let (cl_dn, cl_up) = (step_limit(-5), step_limit(5));
+    let cl_toggle = ChargeLimitChange::Enabled { value: !cl.enabled };
+    let cl_sail = ChargeLimitChange::Sailing {
+        value: !cl.sailing_enabled,
+    };
+    let cl_heat = ChargeLimitChange::HeatProtection {
+        value: !cl.heat_protection_enabled,
+    };
+    let cl_heat_dn = ChargeLimitChange::StepHeat { celsius: -2 };
+    let cl_heat_up = ChargeLimitChange::StepHeat { celsius: 2 };
 
     let charge_card = card("set-charge-card", palette)
         .child(section_head(

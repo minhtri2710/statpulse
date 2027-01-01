@@ -5,17 +5,17 @@ use crate::theme::LookPalette;
 use crate::views::{action_chip, card, kv_row, page, section_head, text_style};
 use rune::{El, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Kit, Progress};
-use statpulse_core::application_preferences::contract::ApplicationPreferenceChange;
+use statpulse_core::application_preferences::contract::{
+    ApplicationPreferenceChange, ChargeLimitChange,
+};
 
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let mut root = page("devices-root");
 
     // 1. Battery Health & Power Adapter
-    let mut charge_limit = data.preferences.charge_limit;
-    let charge_toggle_next = {
-        let mut next = charge_limit;
-        next.enabled = !next.enabled;
-        next
+    let charge_limit = data.preferences.charge_limit;
+    let charge_toggle_next = ChargeLimitChange::Enabled {
+        value: !charge_limit.enabled,
     };
 
     let mut power_card = card("dev-power-card", palette)
@@ -171,11 +171,11 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
     }
 
     // Also allow quick limit adjusters when enabled
-    charge_limit.enabled = true;
-    let mut down_cap = charge_limit;
-    down_cap.limit_percent = down_cap.limit_percent.saturating_sub(5).max(50);
-    let mut up_cap = charge_limit;
-    up_cap.limit_percent = (up_cap.limit_percent + 5).min(100);
+    let step_cap = |percent| ChargeLimitChange::StepLimit {
+        percent,
+        enable: true,
+    };
+    let (down_cap, up_cap) = (step_cap(-5), step_cap(5));
     power_card = power_card.child(
         row()
             .key("dev-charge-steppers")

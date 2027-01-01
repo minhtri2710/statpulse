@@ -431,14 +431,17 @@ pub fn list_listening_ports() -> Result<Vec<ListeningPort>, String> {
 }
 
 pub fn kill_listening_port(port: u16) -> Result<String, String> {
-    let list = list_listening_ports()?;
+    stop_listeners(port, list_listening_ports()?)
+}
+
+fn stop_listeners(port: u16, list: Vec<ListeningPort>) -> Result<String, String> {
     let targets: Vec<_> = list.into_iter().filter(|p| p.port == port).collect();
     if targets.is_empty() {
         return Err(format!("No listening TCP process found on port {port}."));
     }
     let mut terminated = Vec::new();
     for item in targets {
-        crate::system_extras::terminate_user_process(item.pid)?;
+        crate::system_extras::ProcessTarget::listed(item.pid, item.start_sec)?.terminate()?;
         terminated.push(format!("{} (PID {})", item.process_name, item.pid));
     }
     Ok(format!(
@@ -847,6 +850,40 @@ pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_port_listed_for_an_exited_process_does_not_stop_its_successor() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let listed = |start_sec| ListeningPort {
+            port: 5173,
+            pid,
+            start_sec,
+            process_name: "node".into(),
+            bind_address: "127.0.0.1".into(),
+            is_exposed: false,
+            is_system: false,
+            project_path: None,
+            launcher: None,
+            container_name: None,
+        };
+        let start = crate::system_extras::process_start_sec(pid);
+        let refused = stop_listeners(5173, vec![listed(start - 1)]);
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = child.try_wait().unwrap().is_none();
+        let stopped = stop_listeners(5173, vec![listed(start)]);
+        if stopped.is_err() {
+            let _ = child.kill();
+        }
+        child.wait().unwrap();
+        assert!(alive, "another process was stopped");
+        assert!(refused.unwrap_err().contains("changed or exited"));
+        assert!(stopped.is_ok());
+    }
 
     #[test]
     fn parses_and_deduplicates_listening_ports_flagging_exposed_binds() {

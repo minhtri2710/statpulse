@@ -353,9 +353,13 @@ impl<S: SettingsStore, F: FanActuation> ThermalPolicyState<S, F> {
         if fans_enabled {
             self.apply_auto_thermal_triggers(triggers, snapshot);
             let _ = self.process_snapshot(snapshot);
-        } else if self.blast.is_none() {
+        } else if self.blast.is_some() {
+            // A Dust Blast runs without the feature too, and the helper drops
+            // targets that get no heartbeat.
+            let _ = self.process_snapshot(snapshot);
+        } else {
             // Nothing else ends a hold here: re-asserting a charge hold keeps
-            // the helper's shared lease alive. A Dust Blast ends by itself.
+            // the helper's shared lease alive.
             let _ = self.restore_system_auto();
         }
     }
@@ -1718,6 +1722,38 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn dust_blast_keeps_the_helper_lease_alive_while_the_fans_feature_is_off() {
+        let triggers = Default::default();
+        let (mut state, store, fan_actuation) = loaded(ThermalPolicySettings::default());
+        let fresh = || snapshot(Some(70.0), crate::clock::now_unix_ms());
+        let heartbeats = || {
+            let events = store.events.borrow();
+            events.iter().filter(|event| **event == "heartbeat").count()
+        };
+        let id = state.start_dust_blast(&fresh()).unwrap();
+        let restores = *fan_actuation.restore_count.borrow();
+
+        state.tick(false, &triggers, &fresh());
+        state.tick(false, &triggers, &fresh());
+        assert_eq!(heartbeats(), 2);
+        assert!(state.dust_blast_is_active(id));
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores);
+
+        // Without fresh telemetry the fans go back to macOS.
+        state.tick(false, &triggers, &snapshot(Some(70.0), 1_000));
+        assert!(!state.has_active_blast());
+        assert_eq!(heartbeats(), 2);
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores + 1);
+
+        // So they do when the helper refuses the heartbeat.
+        state.start_dust_blast(&fresh()).unwrap();
+        *state.fan_actuation.fail_heartbeat_once.borrow_mut() = true;
+        state.tick(false, &triggers, &fresh());
+        assert!(!state.has_active_blast());
+        assert_eq!(*fan_actuation.restore_count.borrow(), restores + 2);
     }
 
     #[test]

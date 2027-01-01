@@ -719,9 +719,12 @@ pub fn headless_fixture() -> LiveData {
         output_tokens_24h: 490_000,
         cache_read_tokens_24h: 1_310_000,
         cache_write_tokens_24h: 210_000,
-        estimated_cost_usd_1h: 0.92,
-        estimated_cost_usd_24h: 11.45,
-        estimated_cost_usd_7d: 44.10,
+        estimated_cost_usd_1h: Some(0.92),
+        estimated_cost_usd_24h: Some(11.45),
+        estimated_cost_usd_7d: Some(44.10),
+        unpriced_tokens_1h: 0,
+        unpriced_tokens_24h: 0,
+        unpriced_tokens_7d: 0,
         window_5h_reset_in_secs: Some(5400),
         active_sessions_24h: 4,
         latest_model: Some("claude-sonnet-4-5".into()),
@@ -729,24 +732,28 @@ pub fn headless_fixture() -> LiveData {
             AiModelUsageBreakdown {
                 model: "claude-sonnet-4-5".into(),
                 tokens_24h: 1_650_000,
-                cost_usd_24h: 8.20,
+                cost_usd_24h: Some(8.20),
+                unpriced_tokens_24h: 0,
             },
             AiModelUsageBreakdown {
                 model: "gpt-5".into(),
                 tokens_24h: 760_000,
-                cost_usd_24h: 3.25,
+                cost_usd_24h: Some(3.25),
+                unpriced_tokens_24h: 0,
             },
         ],
         by_project: vec![
             AiProjectUsageBreakdown {
                 project: "statpulse".into(),
                 tokens_24h: 1_980_000,
-                cost_usd_24h: 9.40,
+                cost_usd_24h: Some(9.40),
+                unpriced_tokens_24h: 0,
             },
             AiProjectUsageBreakdown {
                 project: "rune-experiments".into(),
                 tokens_24h: 430_000,
-                cost_usd_24h: 2.05,
+                cost_usd_24h: Some(2.05),
+                unpriced_tokens_24h: 0,
             },
         ],
     };
@@ -1373,6 +1380,8 @@ pub struct StatPulseRuntime {
     island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
     preferences_seen: Mutex<Option<FileVersion>>,
+    /// The message about the last change, if it could not be saved.
+    save_error: Mutex<Option<String>>,
     policy_seen: Mutex<Option<FileVersion>>,
 }
 
@@ -1543,6 +1552,7 @@ impl StatPulseRuntime {
             island_update: PendingUpdate::default(),
             app_data_dir,
             preferences_seen: Mutex::new(None),
+            save_error: Mutex::new(None),
             policy_seen: Mutex::new(None),
         }))
     }
@@ -2241,11 +2251,19 @@ impl StatPulseRuntime {
                     let current = preferences.current();
                     drop(preferences);
                     self.live.lock().unwrap().preferences = current;
-                    self.show_status(format!("Setting not saved: {error}"));
+                    let message = format!("Setting not saved: {error}");
+                    *self.save_error.lock().unwrap() = Some(message.clone());
+                    self.show_status(message);
                     return Err(error);
                 }
             }
         };
+        if let Some(message) = self.save_error.lock().unwrap().take() {
+            let mut live = self.live.lock().unwrap();
+            if live.status_message.as_ref() == Some(&message) {
+                live.status_message = None;
+            }
+        }
         let show_window = self.publish_preferences(previous, next);
         drop(_pub_guard);
         if show_window || adopted_window {
@@ -2736,8 +2754,8 @@ impl StatPulseRuntime {
         self.refresh_now();
     }
 
-    pub fn inspect_process(&self, pid: u32) {
-        match system_extras::inspect_process_details(pid) {
+    pub fn inspect_process(&self, target: system_extras::ProcessTarget) {
+        match target.inspect() {
             Ok(details) => {
                 self.live.lock().unwrap().inspected_process = Some(details);
             }
@@ -4044,7 +4062,100 @@ mod tests {
         assert!(!window.state.live.preferences.traffic_light_menu_bar);
         let message = window.state.live.status_message.as_deref();
         assert!(message.is_some_and(|message| message.starts_with("Setting not saved: ")));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+
+        // The next change that is saved takes the message back, and no other one.
+        std::fs::remove_file(path).unwrap();
+        let change = |value| ApplicationPreferenceChange::SetTrafficLightMenuBar { value };
+        runtime.apply_preference(change(true)).unwrap();
+        window.frame(0.2);
+        assert_eq!(window.state.live.status_message, None);
+        runtime.show_status("Cache cleaned".into());
+        runtime.apply_preference(change(false)).unwrap();
+        window.frame(0.3);
+        let message = window.state.live.status_message.as_deref();
+        assert_eq!(message, Some("Cache cleaned"));
+    }
+
+    #[test]
+    fn charge_limit_buttons_keep_what_the_mcp_server_saved_meanwhile() {
+        use rune::{App, AppSpec, Env};
+
+        // Tab, button, and what the click changes in the limit that is stored.
+        type Expect = fn(&mut ChargeLimitPreferences);
+        let buttons: [(AppTab, &str, Expect); 5] = [
+            (AppTab::Settings, "set-cl-up", |c| c.limit_percent = 65),
+            (AppTab::Settings, "set-cl-h-dn", |c| {
+                c.heat_protection_celsius = 40
+            }),
+            (AppTab::Settings, "set-cl-h-tog", |c| {
+                c.heat_protection_enabled = false
+            }),
+            (AppTab::Devices, "dev-cap-dn", |c| c.limit_percent = 55),
+            (AppTab::Devices, "dev-charge-limit-btn", |_| {}),
+        ];
+        let mut wrong = Vec::new();
+        for (tab, button, expect) in buttons {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(profile_files::PREFERENCES_FILE);
+            let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+            assert!(runtime.refresh_gate.claim());
+            let rt = runtime.clone();
+            let size = (460.0, 2_400.0);
+            let app = App::new(AppSpec::new(
+                "StatPulse",
+                size,
+                || AppState::new(None, headless_fixture(), true),
+                crate::shell::view,
+            ))
+            .init(move || {
+                let mut state = AppState::new(Some(rt), headless_fixture(), true);
+                state.active_tab = tab;
+                state.live.preferences = ApplicationPreferences::default();
+                state
+            });
+            let mut window = app.headless_runtime(size, Env::default());
+            window.frame(0.0);
+
+            // Saved after the window was drawn.
+            let mut files = ProfileFiles::new(dir.path().to_path_buf());
+            let mut stored = ApplicationPreferences::default();
+            stored.charge_limit.enabled = true;
+            stored.charge_limit.limit_percent = 60;
+            stored.charge_limit.heat_protection_celsius = 42;
+            PreferencesStore::save(&mut files, &stored).unwrap();
+            let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+            let (x, y) = window.find(button).expect(button);
+            window.pointer_move(x, y);
+            window.pointer_down(x, y);
+            window.pointer_up(x, y);
+            window.frame(0.02);
+            wait_until(button, || {
+                std::fs::metadata(&path)
+                    .and_then(|file| file.modified())
+                    .is_ok_and(|at| at != saved)
+            });
+
+            expect(&mut stored.charge_limit);
+            let saved = PreferencesStore::load(&files).unwrap().unwrap();
+            if saved.charge_limit != stored.charge_limit {
+                wrong.push((button, saved.charge_limit));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspect_refuses_a_row_whose_pid_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let mut state = AppState::new(Some(runtime), headless_fixture(), true);
+        state.live.status_message = None;
+        state.inspect_process(std::process::id(), 1);
+        let message = state.live.status_message.as_deref();
+        assert!(message.is_some_and(|message| message.contains("changed or exited")));
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

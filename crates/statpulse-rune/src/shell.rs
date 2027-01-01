@@ -403,8 +403,13 @@ impl AppState {
         }
     }
 
-    pub fn inspect_process(&mut self, pid: u32) {
-        self.spawn_rt(move |rt| rt.inspect_process(pid));
+    pub fn inspect_process(&mut self, pid: u32, start_sec: u64) {
+        match ProcessTarget::listed(pid, start_sec) {
+            Ok(target) => self.spawn_rt(move |rt| rt.inspect_process(target)),
+            Err(err) => {
+                self.live.status_message = Some(format!("{err} Refresh before trying again."));
+            }
+        }
     }
 
     pub fn clear_inspected_process(&mut self) {
@@ -477,7 +482,7 @@ impl AppState {
             ApplicationPreferenceChange::SetWorkspaceRoots { value } => {
                 p.workspace_roots = value.clone()
             }
-            ApplicationPreferenceChange::SetChargeLimit { value } => p.charge_limit = *value,
+            ApplicationPreferenceChange::SetChargeLimit { value } => p.charge_limit.apply(*value),
             ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
                 p.auto_duck_media_on_call = *value
             }

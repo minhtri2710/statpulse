@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 
 pub const SUPPORTED_TELEMETRY_INTERVALS_MS: [u32; 3] = [1_000, 1_500, 2_500];
 
@@ -194,6 +195,44 @@ impl Default for ChargeLimitPreferences {
             sailing_delta_percent: 5,
             heat_protection_enabled: true,
             heat_protection_celsius: 38,
+        }
+    }
+}
+
+/// One change to the charge limit. It applies to what is stored when it is
+/// saved, which can be newer than what the button that made it showed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "field", rename_all = "snake_case")]
+pub enum ChargeLimitChange {
+    Enabled { value: bool },
+    StepLimit { percent: i8, enable: bool },
+    Sailing { value: bool },
+    HeatProtection { value: bool },
+    StepHeat { celsius: i8 },
+}
+
+impl ChargeLimitPreferences {
+    pub const LIMIT_PERCENT: RangeInclusive<u8> = 50..=100;
+    pub const HEAT_CELSIUS: RangeInclusive<u8> = 34..=45;
+
+    pub fn apply(&mut self, change: ChargeLimitChange) {
+        let step = |value: u8, by: i8, range: RangeInclusive<u8>| {
+            value
+                .saturating_add_signed(by)
+                .clamp(*range.start(), *range.end())
+        };
+        match change {
+            ChargeLimitChange::Enabled { value } => self.enabled = value,
+            ChargeLimitChange::StepLimit { percent, enable } => {
+                self.limit_percent = step(self.limit_percent, percent, Self::LIMIT_PERCENT);
+                self.enabled |= enable;
+            }
+            ChargeLimitChange::Sailing { value } => self.sailing_enabled = value,
+            ChargeLimitChange::HeatProtection { value } => self.heat_protection_enabled = value,
+            ChargeLimitChange::StepHeat { celsius } => {
+                self.heat_protection_celsius =
+                    step(self.heat_protection_celsius, celsius, Self::HEAT_CELSIUS);
+            }
         }
     }
 }
@@ -472,7 +511,7 @@ pub enum ApplicationPreferenceChange {
         value: Vec<String>,
     },
     SetChargeLimit {
-        value: ChargeLimitPreferences,
+        value: ChargeLimitChange,
     },
     SetAutoDuckMediaOnCall {
         value: bool,

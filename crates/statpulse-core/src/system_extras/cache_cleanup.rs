@@ -963,6 +963,9 @@ mod tests {
             let mut sparse = std::fs::File::create(npm.join("sparse.bin")).unwrap();
             sparse.seek(SeekFrom::Start(4 * 1024 * 1024 - 1)).unwrap();
             sparse.write_all(&[0]).unwrap();
+            // APFS settles the size on disk when the last descriptor closes. A
+            // child another test is starting can hold a copy past this block.
+            sparse.sync_all().unwrap();
         }
         let outside = tmp.path().join("outside.txt");
         make_file(&outside, 4);

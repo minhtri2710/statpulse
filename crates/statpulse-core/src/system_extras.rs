@@ -4,6 +4,7 @@ mod cache_cleanup;
 mod cache_cost_fixture;
 mod developer_tools;
 mod devices;
+mod model_pricing;
 mod network;
 mod storage;
 
@@ -29,11 +30,10 @@ pub use developer_tools::{
     collect_containers, control_container, detect_ai_agents_fast, fetch_container_logs,
     inspect_process_details, list_user_scripts, open_in_editor, parse_container_port_map,
     reveal_in_finder, run_maintenance_action, run_quick_switch, run_user_script,
-    set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
-    unload_ollama_model, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown,
-    AiTokenUsageSummary, ContainerItem, GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult,
-    OllamaModelItem, OrphanedProcessItem, ProcessInspection, ProcessTarget, QuickSwitchState,
-    UserScriptCommand,
+    set_process_paused, stop_local_llm, toggle_launch_agent, unload_ollama_model, AgentSessionItem,
+    AiModelUsageBreakdown, AiProjectUsageBreakdown, AiTokenUsageSummary, ContainerItem,
+    GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult, OllamaModelItem, OrphanedProcessItem,
+    ProcessInspection, ProcessTarget, QuickSwitchState, UserScriptCommand,
 };
 pub use devices::{
     collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,
@@ -1925,11 +1925,12 @@ Pages occupied by compressor:                 131072.
             last_tool: None,
         });
         snap.ai_token_usage.window_5h_tokens = 150_000;
-        snap.ai_token_usage.estimated_cost_usd_1h = 1.25;
+        snap.ai_token_usage.estimated_cost_usd_1h = Some(1.25);
         snap.ai_token_usage.by_model.push(AiModelUsageBreakdown {
             model: "sonnet".into(),
             tokens_24h: 150_000,
-            cost_usd_24h: 1.25,
+            cost_usd_24h: Some(1.25),
+            unpriced_tokens_24h: 0,
         });
 
         let mut keep_alerts = snap.clone();
@@ -1943,7 +1944,7 @@ Pages occupied by compressor:                 131072.
         assert!(keep_alerts.audio.camera_in_use);
         assert_eq!(keep_alerts.agents.len(), 1);
         assert_eq!(keep_alerts.ai_token_usage.window_5h_tokens, 150_000);
-        assert_eq!(keep_alerts.ai_token_usage.estimated_cost_usd_1h, 1.25);
+        assert_eq!(keep_alerts.ai_token_usage.estimated_cost_usd_1h, Some(1.25));
         assert!(keep_alerts.caches.is_empty());
         assert!(keep_alerts.containers.is_empty());
         assert!(keep_alerts.ai_token_usage.by_model.is_empty());
