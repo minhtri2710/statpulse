@@ -2381,7 +2381,12 @@ fn parse_agent_jsonl_usage_full(line: &str) -> Option<ParsedJsonlLine> {
             cache_write,
             cache_write_1h,
         };
-        Some(cost_usd(model.as_deref()?, &tokens, ts_ms)? * billing_factor(usage)?)
+        let searches = usage["server_tool_use"]["web_search_requests"]
+            .as_u64()
+            .unwrap_or(0);
+        // https://platform.claude.com/docs/en/about-claude/pricing#web-search-tool
+        let search_cost = searches as f64 * 0.01;
+        Some(cost_usd(model.as_deref()?, &tokens, ts_ms)? * billing_factor(usage)? + search_cost)
     });
     Some(ParsedJsonlLine {
         message_key,
@@ -3403,6 +3408,10 @@ mod tests {
         for (usage, usd) in [
             (r#","inference_geo":"us""#, Some(4.4)),
             (r#","inference_geo":"global","speed":"standard""#, Some(4.0)),
+            (
+                r#","server_tool_use":{"web_search_requests":50}"#,
+                Some(4.5),
+            ),
             (r#","speed":"fast""#, None),
             (r#","service_tier":"batch""#, None),
             (r#","cached_tokens":5"#, None),

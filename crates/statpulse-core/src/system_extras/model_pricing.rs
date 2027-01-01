@@ -5,9 +5,10 @@
 //! - <https://ai.google.dev/gemini-api/docs/pricing>
 //! - <https://docs.z.ai/guides/overview/pricing>
 //!
-//! A model, kind of token or date without a published price has no cost here:
-//! unknown is neither zero nor the price of a similar name. Models whose price
-//! depends on something the logs leave out, like audio input, are left out.
+//! A model, kind of token or date that is not listed here has no cost: unknown is
+//! neither zero nor the price of a similar name. Prices that depend on something
+//! the logs leave out, like audio input or how long OpenAI keeps a cache write,
+//! are left out.
 
 #[derive(Clone, Copy)]
 struct Rates {
@@ -178,7 +179,14 @@ const PRICES: &[Price] = &[
     price("glm-5.1", rates(1.4, 4.4, 0.26)),
     price("glm-5", rates(1.0, 3.2, 0.20)),
     price("glm-4.7", rates(0.6, 2.2, 0.11)),
+    price("glm-4.7-flashx", rates(0.07, 0.4, 0.01)),
+    price("glm-4.7-flash", rates(0.0, 0.0, 0.0)),
     price("glm-4.6", rates(0.6, 2.2, 0.11)),
+    price("glm-4.5", rates(0.6, 2.2, 0.11)),
+    price("glm-4.5-x", rates(2.2, 8.9, 0.45)),
+    price("glm-4.5-air", rates(0.2, 1.1, 0.03)),
+    price("glm-4.5-airx", rates(1.1, 4.5, 0.22)),
+    price("glm-4.5-flash", rates(0.0, 0.0, 0.0)),
 ];
 
 /// The tokens of one request.
@@ -342,6 +350,8 @@ mod tests {
             ("gemini-4-neon-high", (3.0, 15.0)),
             ("gemini-helium-high", (1.50, 7.50)),
             ("glm-5.4", (1.4, 4.4)),
+            ("glm-4.5-air", (0.2, 1.1)),
+            ("glm-4.7-flash", (0.0, 0.0)),
         ] {
             assert_eq!(rates_of(model), Some(rates), "{model}");
         }
@@ -388,7 +398,7 @@ mod tests {
         assert_eq!(cost("claude-opus-5-6", Some(0)), Some(5.0));
         assert_eq!(cost("claude-opus-5-6", Some(M)), Some(8.0));
         assert_eq!(cost("claude-opus-5-6", Some(M / 2)), Some(6.5));
-        // The log does not tell which one, or the maker lists no such price.
+        // The log does not tell which lifetime, or the table has no such price.
         assert_eq!(cost("claude-opus-5-6", None), None);
         assert_eq!(cost("claude-opus-5-6", Some(M + 1)), None);
         assert_eq!(cost("gpt-6-sol", Some(0)), None);

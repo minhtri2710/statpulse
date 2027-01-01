@@ -704,7 +704,7 @@ pub fn handle_mcp_request(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "get_ai_token_usage",
-                        "description": "Get local AI coding agent token usage (5h/24h windows, estimated API cost), active agent sessions, and loaded local LLM models. A cost of null is unknown, not zero; each cost leaves out the unpriced_tokens of its window, whose price is not published.",
+                        "description": "Get local AI coding agent token usage (5h/24h windows, estimated API cost), active agent sessions, and loaded local LLM models. A cost of null is unknown, not zero; each cost leaves out the unpriced_tokens of its window, whose price StatPulse cannot tell.",
                         "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
