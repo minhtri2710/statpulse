@@ -2747,8 +2747,8 @@ impl StatPulseRuntime {
         self.refresh_now();
     }
 
-    pub fn inspect_process(&self, pid: u32) {
-        match system_extras::inspect_process_details(pid) {
+    pub fn inspect_process(&self, target: system_extras::ProcessTarget) {
+        match target.inspect() {
             Ok(details) => {
                 self.live.lock().unwrap().inspected_process = Some(details);
             }
@@ -4068,6 +4068,18 @@ mod tests {
         window.frame(0.3);
         let message = window.state.live.status_message.as_deref();
         assert_eq!(message, Some("Cache cleaned"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspect_refuses_a_row_whose_pid_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+        let mut state = AppState::new(Some(runtime), headless_fixture(), true);
+        state.live.status_message = None;
+        state.inspect_process(std::process::id(), 1);
+        let message = state.live.status_message.as_deref();
+        assert!(message.is_some_and(|message| message.contains("changed or exited")));
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

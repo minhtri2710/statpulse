@@ -595,7 +595,7 @@ impl ProcessTarget {
     }
 
     /// Runs `check` on the PID and confirms that it still names this process.
-    fn verify_with(self, check: impl FnOnce(u32) -> Result<(), String>) -> Result<(), String> {
+    fn verify_with<T>(self, check: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
         let result = check(self.pid);
         if Self::read(self.pid) != Some(self) {
             return Err(format!(
@@ -614,6 +614,10 @@ impl ProcessTarget {
     pub fn set_paused(self, paused: bool) -> Result<(), String> {
         self.verify_with(verify_user_owned_target_pid)?;
         send_pause_signal(self.pid, paused)
+    }
+
+    pub fn inspect(self) -> Result<ProcessInspection, String> {
+        self.verify_with(read_process_details)
     }
 }
 
@@ -640,11 +644,6 @@ fn terminate_listed_process(pid: u32, listed_at: std::time::SystemTime) -> Resul
         ));
     }
     target.terminate()
-}
-
-pub fn terminate_user_process(pid: u32) -> Result<(), String> {
-    verify_signal_target(pid)?;
-    send_termination_signal(pid)
 }
 
 fn send_termination_signal(pid: u32) -> Result<(), String> {
@@ -753,6 +752,15 @@ pub fn parse_codesign_output(raw: &str) -> ParsedCodeSign {
 }
 
 pub fn inspect_process_details(pid: u32) -> Result<ProcessInspection, String> {
+    match ProcessTarget::capture(pid) {
+        Ok(target) => target.inspect(),
+        // macOS hides the start time of other users' processes.
+        Err(_) => read_process_details(pid),
+    }
+}
+
+/// Reads the details with several commands, each of which only knows the PID.
+fn read_process_details(pid: u32) -> Result<ProcessInspection, String> {
     if pid == 0 {
         return Err("Invalid PID 0".into());
     }
@@ -2899,6 +2907,22 @@ mod tests {
         let (result, observed_exit) = outcome.unwrap();
         assert!(result.unwrap_err().contains("changed or exited"));
         assert!(observed_exit.unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspect_reports_only_the_process_it_was_asked_about() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let outcome = ProcessTarget::capture(child.id()).map(|target| {
+            let mut reused = target;
+            reused.start.1 ^= 1;
+            (target.inspect(), reused.inspect())
+        });
+        let _ = child.kill();
+        child.wait().unwrap();
+        let (same, reused) = outcome.unwrap();
+        assert_eq!(same.unwrap().name, "sleep");
+        assert!(reused.unwrap_err().contains("changed or exited"));
     }
     use crate::ports::ListeningPort;
 

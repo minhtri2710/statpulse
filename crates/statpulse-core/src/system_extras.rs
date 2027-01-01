@@ -29,11 +29,10 @@ pub use developer_tools::{
     collect_containers, control_container, detect_ai_agents_fast, fetch_container_logs,
     inspect_process_details, list_user_scripts, open_in_editor, parse_container_port_map,
     reveal_in_finder, run_maintenance_action, run_quick_switch, run_user_script,
-    set_process_paused, stop_local_llm, terminate_user_process, toggle_launch_agent,
-    unload_ollama_model, AgentSessionItem, AiModelUsageBreakdown, AiProjectUsageBreakdown,
-    AiTokenUsageSummary, ContainerItem, GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult,
-    OllamaModelItem, OrphanedProcessItem, ProcessInspection, ProcessTarget, QuickSwitchState,
-    UserScriptCommand,
+    set_process_paused, stop_local_llm, toggle_launch_agent, unload_ollama_model, AgentSessionItem,
+    AiModelUsageBreakdown, AiProjectUsageBreakdown, AiTokenUsageSummary, ContainerItem,
+    GitWorktreeItem, LaunchAgentItem, LlmBenchmarkResult, OllamaModelItem, OrphanedProcessItem,
+    ProcessInspection, ProcessTarget, QuickSwitchState, UserScriptCommand,
 };
 pub use devices::{
     collect_bluetooth_devices, collect_devices_snapshot, read_macos_power_mode,

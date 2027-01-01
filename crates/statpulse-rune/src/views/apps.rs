@@ -259,7 +259,7 @@ pub fn render(s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -
                     data.inspected_process.as_ref().map(|d| d.pid) == Some(pid),
                     Some(palette.accent),
                     palette,
-                    move |s| s.inspect_process(pid),
+                    move |s| s.inspect_process(pid, start_sec),
                 ))
                 .child(action_chip(
                     format!("apps-quit-{idx}"),
