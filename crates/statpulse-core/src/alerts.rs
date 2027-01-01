@@ -188,17 +188,20 @@ impl AlertEvaluator {
                     }
                 }
 
+                // The known part alone can be above the budget.
+                let burn_rate = ex.ai_token_usage.estimated_cost_usd_1h.unwrap_or(0.0);
                 if prefs.ai_burn_rate_usd_per_hour > 0
-                    && ex.ai_token_usage.estimated_cost_usd_1h
-                        >= f64::from(prefs.ai_burn_rate_usd_per_hour)
+                    && burn_rate >= f64::from(prefs.ai_burn_rate_usd_per_hour)
                     && cooldown_ready(self.last_burn_rate_ms, now_ms, 1_800_000)
                 {
+                    let at_least = if ex.ai_token_usage.unpriced_tokens_1h > 0 {
+                        "≥ "
+                    } else {
+                        ""
+                    };
                     self.last_burn_rate_ms = Some(now_ms);
                     fired.push(FiredAlert {
-                        title: format!(
-                            "AI Burn Rate · ${:.2}/hr",
-                            ex.ai_token_usage.estimated_cost_usd_1h
-                        ),
+                        title: format!("AI Burn Rate · {at_least}${burn_rate:.2}/hr"),
                         detail: Some(format!(
                             "Above ${}/hr budget",
                             prefs.ai_burn_rate_usd_per_hour
@@ -336,7 +339,8 @@ mod tests {
         };
         let cool_snap = snap_with(55.0, 50, false, 30.0);
         let mut extras = crate::system_extras::SystemExtrasSnapshot::default();
-        extras.ai_token_usage.estimated_cost_usd_1h = 12.50;
+        extras.ai_token_usage.estimated_cost_usd_1h = Some(12.50);
+        extras.ai_token_usage.unpriced_tokens_1h = 1;
         extras.agents = vec![crate::system_extras::AgentSessionItem {
             agent_name: "Claude Code".into(),
             primary_pid: 4242,
@@ -352,7 +356,9 @@ mod tests {
 
         let all_on = EnabledFeatures::default();
         let first = eval.evaluate(1_000_000, &prefs, &all_on, &cool_snap, Some(&extras));
-        assert!(first.iter().any(|a| a.title.contains("AI Burn Rate")));
+        assert!(first
+            .iter()
+            .any(|a| a.title == "AI Burn Rate · ≥ $12.50/hr"));
         assert!(!first.iter().any(|a| a.title.contains("Runaway Agent")));
 
         // Switching to a different worktree session of the same agent resets the 10m timer.
@@ -394,7 +400,7 @@ mod tests {
         let hot = snap_with(92.0, 85, true, 40.0);
         let mut extras = crate::system_extras::SystemExtrasSnapshot::default();
         extras.memory.swap_used_mb = 5000.0;
-        extras.ai_token_usage.estimated_cost_usd_1h = 15.0;
+        extras.ai_token_usage.estimated_cost_usd_1h = Some(15.0);
 
         let fired = eval.evaluate(500_000, &prefs, &features, &hot, Some(&extras));
         assert_eq!(fired.len(), 1);

@@ -18,6 +18,15 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+/// A cost next to the tokens it leaves out because their price is not known.
+fn format_cost(usd: Option<f64>, unpriced_tokens: u64) -> String {
+    match usd {
+        None => "unknown".into(),
+        Some(usd) if unpriced_tokens > 0 => format!("≥ ${usd:.2}"),
+        Some(usd) => format!("${usd:.2}"),
+    }
+}
+
 pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) -> El {
     let mut root = page("agents-root");
     let hooks = &data.agent_hooks;
@@ -186,19 +195,37 @@ pub fn render(_s: &AppState, data: &LiveData, palette: &LookPalette, kit: &Kit) 
             "agents-usage-cost",
             "Est. Spend (1h / 24h / 7d)",
             format!(
-                "${:.2} / ${:.2} / ${:.2}",
-                usage.estimated_cost_usd_1h,
-                usage.estimated_cost_usd_24h,
-                usage.estimated_cost_usd_7d
+                "{} / {} / {}",
+                format_cost(usage.estimated_cost_usd_1h, usage.unpriced_tokens_1h),
+                format_cost(usage.estimated_cost_usd_24h, usage.unpriced_tokens_24h),
+                format_cost(usage.estimated_cost_usd_7d, usage.unpriced_tokens_7d)
             ),
             palette.good,
             palette,
         ));
+    if usage.unpriced_tokens_7d > 0 {
+        usage_card = usage_card.child(kv_row(
+            "agents-usage-unpriced",
+            "Not in spend: no known price",
+            format!(
+                "{} / {} / {}",
+                format_tokens(usage.unpriced_tokens_1h),
+                format_tokens(usage.unpriced_tokens_24h),
+                format_tokens(usage.unpriced_tokens_7d)
+            ),
+            palette.text_secondary,
+            palette,
+        ));
+    }
     for (i, m) in usage.by_model.iter().take(3).enumerate() {
         usage_card = usage_card.child(kv_row(
             format!("agents-model-{i}"),
             &m.model,
-            format!("{} · ${:.2}", format_tokens(m.tokens_24h), m.cost_usd_24h),
+            format!(
+                "{} · {}",
+                format_tokens(m.tokens_24h),
+                format_cost(m.cost_usd_24h, m.unpriced_tokens_24h)
+            ),
             palette.text_secondary,
             palette,
         ));
@@ -491,5 +518,13 @@ mod tests {
         assert_eq!(format_tokens(450), "450");
         assert_eq!(format_tokens(12_400), "12.4k");
         assert_eq!(format_tokens(2_410_000), "2.41M");
+    }
+
+    #[test]
+    fn an_unknown_cost_is_not_shown_as_zero_or_as_the_whole() {
+        assert_eq!(format_cost(Some(0.0), 0), "$0.00");
+        assert_eq!(format_cost(Some(1.2), 0), "$1.20");
+        assert_eq!(format_cost(Some(1.2), 500), "≥ $1.20");
+        assert_eq!(format_cost(None, 500), "unknown");
     }
 }

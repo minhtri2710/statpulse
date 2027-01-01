@@ -4,6 +4,7 @@ mod cache_cleanup;
 mod cache_cost_fixture;
 mod developer_tools;
 mod devices;
+mod model_pricing;
 mod network;
 mod storage;
 
@@ -1924,11 +1925,12 @@ Pages occupied by compressor:                 131072.
             last_tool: None,
         });
         snap.ai_token_usage.window_5h_tokens = 150_000;
-        snap.ai_token_usage.estimated_cost_usd_1h = 1.25;
+        snap.ai_token_usage.estimated_cost_usd_1h = Some(1.25);
         snap.ai_token_usage.by_model.push(AiModelUsageBreakdown {
             model: "sonnet".into(),
             tokens_24h: 150_000,
-            cost_usd_24h: 1.25,
+            cost_usd_24h: Some(1.25),
+            unpriced_tokens_24h: 0,
         });
 
         let mut keep_alerts = snap.clone();
@@ -1942,7 +1944,7 @@ Pages occupied by compressor:                 131072.
         assert!(keep_alerts.audio.camera_in_use);
         assert_eq!(keep_alerts.agents.len(), 1);
         assert_eq!(keep_alerts.ai_token_usage.window_5h_tokens, 150_000);
-        assert_eq!(keep_alerts.ai_token_usage.estimated_cost_usd_1h, 1.25);
+        assert_eq!(keep_alerts.ai_token_usage.estimated_cost_usd_1h, Some(1.25));
         assert!(keep_alerts.caches.is_empty());
         assert!(keep_alerts.containers.is_empty());
         assert!(keep_alerts.ai_token_usage.by_model.is_empty());
