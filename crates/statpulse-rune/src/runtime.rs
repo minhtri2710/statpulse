@@ -1373,6 +1373,8 @@ pub struct StatPulseRuntime {
     island_update: PendingUpdate,
     app_data_dir: std::path::PathBuf,
     preferences_seen: Mutex<Option<FileVersion>>,
+    /// The message about the last change, if it could not be saved.
+    save_error: Mutex<Option<String>>,
     policy_seen: Mutex<Option<FileVersion>>,
 }
 
@@ -1543,6 +1545,7 @@ impl StatPulseRuntime {
             island_update: PendingUpdate::default(),
             app_data_dir,
             preferences_seen: Mutex::new(None),
+            save_error: Mutex::new(None),
             policy_seen: Mutex::new(None),
         }))
     }
@@ -2241,11 +2244,19 @@ impl StatPulseRuntime {
                     let current = preferences.current();
                     drop(preferences);
                     self.live.lock().unwrap().preferences = current;
-                    self.show_status(format!("Setting not saved: {error}"));
+                    let message = format!("Setting not saved: {error}");
+                    *self.save_error.lock().unwrap() = Some(message.clone());
+                    self.show_status(message);
                     return Err(error);
                 }
             }
         };
+        if let Some(message) = self.save_error.lock().unwrap().take() {
+            let mut live = self.live.lock().unwrap();
+            if live.status_message.as_ref() == Some(&message) {
+                live.status_message = None;
+            }
+        }
         let show_window = self.publish_preferences(previous, next);
         drop(_pub_guard);
         if show_window || adopted_window {
@@ -4044,7 +4055,19 @@ mod tests {
         assert!(!window.state.live.preferences.traffic_light_menu_bar);
         let message = window.state.live.status_message.as_deref();
         assert!(message.is_some_and(|message| message.starts_with("Setting not saved: ")));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+
+        // The next change that is saved takes the message back, and no other one.
+        std::fs::remove_file(path).unwrap();
+        let change = |value| ApplicationPreferenceChange::SetTrafficLightMenuBar { value };
+        runtime.apply_preference(change(true)).unwrap();
+        window.frame(0.2);
+        assert_eq!(window.state.live.status_message, None);
+        runtime.show_status("Cache cleaned".into());
+        runtime.apply_preference(change(false)).unwrap();
+        window.frame(0.3);
+        let message = window.state.live.status_message.as_deref();
+        assert_eq!(message, Some("Cache cleaned"));
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
