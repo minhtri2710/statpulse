@@ -482,7 +482,7 @@ impl AppState {
             ApplicationPreferenceChange::SetWorkspaceRoots { value } => {
                 p.workspace_roots = value.clone()
             }
-            ApplicationPreferenceChange::SetChargeLimit { value } => p.charge_limit = *value,
+            ApplicationPreferenceChange::SetChargeLimit { value } => p.charge_limit.apply(*value),
             ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
                 p.auto_duck_media_on_call = *value
             }

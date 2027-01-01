@@ -1,6 +1,6 @@
 use super::contract::{
-    ApplicationPreferenceChange, ApplicationPreferences, CustomShortcutBinding,
-    GlobalShortcutPreset, SUPPORTED_TELEMETRY_INTERVALS_MS,
+    ApplicationPreferenceChange, ApplicationPreferences, ChargeLimitPreferences,
+    CustomShortcutBinding, GlobalShortcutPreset, SUPPORTED_TELEMETRY_INTERVALS_MS,
 };
 
 pub trait PreferencesStore {
@@ -162,7 +162,7 @@ impl<S: PreferencesStore, A: AutostartAdapter> ApplicationPreferencesModule<S, A
                     updated.workspace_roots = value;
                 }
                 ApplicationPreferenceChange::SetChargeLimit { value } => {
-                    updated.charge_limit = value;
+                    updated.charge_limit.apply(value);
                 }
                 ApplicationPreferenceChange::SetAutoDuckMediaOnCall { value } => {
                     updated.auto_duck_media_on_call = value;
@@ -280,13 +280,15 @@ pub fn validate(preferences: &ApplicationPreferences) -> Result<(), String> {
             ));
         }
     }
-    if !(50..=100).contains(&preferences.charge_limit.limit_percent) {
+    if !ChargeLimitPreferences::LIMIT_PERCENT.contains(&preferences.charge_limit.limit_percent) {
         return Err("charge limit must be between 50% and 100%".into());
     }
     if !(3..=15).contains(&preferences.charge_limit.sailing_delta_percent) {
         return Err("sailing mode band must be between 3% and 15%".into());
     }
-    if !(34..=45).contains(&preferences.charge_limit.heat_protection_celsius) {
+    if !ChargeLimitPreferences::HEAT_CELSIUS
+        .contains(&preferences.charge_limit.heat_protection_celsius)
+    {
         return Err("battery heat protection threshold must be between 34°C and 45°C".into());
     }
     if preferences.prometheus_exporter_port < 1024 {
@@ -298,6 +300,7 @@ pub fn validate(preferences: &ApplicationPreferences) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application_preferences::contract::ChargeLimitChange;
     use crate::application_preferences::contract::TemperatureUnit;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -357,10 +360,8 @@ mod tests {
         let store = MemoryStore::default();
         let mut app = module(store.clone());
         let mut cli = module(store.clone());
-        let mut charge_limit = cli.current().charge_limit;
-        charge_limit.enabled = true;
         cli.update(ApplicationPreferenceChange::SetChargeLimit {
-            value: charge_limit,
+            value: ChargeLimitChange::Enabled { value: true },
         })
         .unwrap();
 
@@ -935,18 +936,11 @@ mod tests {
 
     #[test]
     fn validates_charge_limit_and_prometheus_preferences() {
-        use crate::application_preferences::contract::ChargeLimitPreferences;
         let mut preferences = module(MemoryStore::default());
 
-        assert!(preferences
-            .update(ApplicationPreferenceChange::SetChargeLimit {
-                value: ChargeLimitPreferences {
-                    enabled: true,
-                    limit_percent: 45,
-                    ..Default::default()
-                },
-            })
-            .is_err());
+        let mut too_low = ApplicationPreferences::default();
+        too_low.charge_limit.limit_percent = 45;
+        assert!(validate(&too_low).is_err());
 
         assert!(preferences
             .update(ApplicationPreferenceChange::SetPrometheusExporter {
@@ -955,20 +949,26 @@ mod tests {
             })
             .is_err());
 
-        let updated = preferences
-            .update(ApplicationPreferenceChange::SetChargeLimit {
-                value: ChargeLimitPreferences {
-                    enabled: true,
-                    limit_percent: 80,
-                    sailing_enabled: true,
-                    sailing_delta_percent: 5,
-                    heat_protection_enabled: true,
-                    heat_protection_celsius: 38,
-                },
-            })
-            .unwrap();
-        assert!(updated.charge_limit.enabled);
-        assert_eq!(updated.charge_limit.limit_percent, 80);
+        // Steps stop at the ends of the valid range.
+        for (step, limit, heat) in [(-5, 50, 34), (5, 100, 45)] {
+            for _ in 0..12 {
+                for value in [
+                    ChargeLimitChange::StepLimit {
+                        percent: step,
+                        enable: true,
+                    },
+                    ChargeLimitChange::StepHeat { celsius: step },
+                ] {
+                    preferences
+                        .update(ApplicationPreferenceChange::SetChargeLimit { value })
+                        .unwrap();
+                }
+            }
+            let updated = preferences.current().charge_limit;
+            assert!(updated.enabled);
+            assert_eq!(updated.limit_percent, limit);
+            assert_eq!(updated.heat_protection_celsius, heat);
+        }
 
         let prom = preferences
             .update(ApplicationPreferenceChange::SetPrometheusExporter {

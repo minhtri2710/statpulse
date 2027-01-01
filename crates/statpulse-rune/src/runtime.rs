@@ -4070,6 +4070,75 @@ mod tests {
         assert_eq!(message, Some("Cache cleaned"));
     }
 
+    #[test]
+    fn charge_limit_buttons_keep_what_the_mcp_server_saved_meanwhile() {
+        use rune::{App, AppSpec, Env};
+
+        // Tab, button, and what the click changes in the limit that is stored.
+        type Expect = fn(&mut ChargeLimitPreferences);
+        let buttons: [(AppTab, &str, Expect); 5] = [
+            (AppTab::Settings, "set-cl-up", |c| c.limit_percent = 65),
+            (AppTab::Settings, "set-cl-h-dn", |c| {
+                c.heat_protection_celsius = 40
+            }),
+            (AppTab::Settings, "set-cl-h-tog", |c| {
+                c.heat_protection_enabled = false
+            }),
+            (AppTab::Devices, "dev-cap-dn", |c| c.limit_percent = 55),
+            (AppTab::Devices, "dev-charge-limit-btn", |_| {}),
+        ];
+        let mut wrong = Vec::new();
+        for (tab, button, expect) in buttons {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(profile_files::PREFERENCES_FILE);
+            let runtime = StatPulseRuntime::with_profile(dir.path().into(), true).unwrap();
+            assert!(runtime.refresh_gate.claim());
+            let rt = runtime.clone();
+            let size = (460.0, 2_400.0);
+            let app = App::new(AppSpec::new(
+                "StatPulse",
+                size,
+                || AppState::new(None, headless_fixture(), true),
+                crate::shell::view,
+            ))
+            .init(move || {
+                let mut state = AppState::new(Some(rt), headless_fixture(), true);
+                state.active_tab = tab;
+                state.live.preferences = ApplicationPreferences::default();
+                state
+            });
+            let mut window = app.headless_runtime(size, Env::default());
+            window.frame(0.0);
+
+            // Saved after the window was drawn.
+            let mut files = ProfileFiles::new(dir.path().to_path_buf());
+            let mut stored = ApplicationPreferences::default();
+            stored.charge_limit.enabled = true;
+            stored.charge_limit.limit_percent = 60;
+            stored.charge_limit.heat_protection_celsius = 42;
+            PreferencesStore::save(&mut files, &stored).unwrap();
+            let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+            let (x, y) = window.find(button).expect(button);
+            window.pointer_move(x, y);
+            window.pointer_down(x, y);
+            window.pointer_up(x, y);
+            window.frame(0.02);
+            wait_until(button, || {
+                std::fs::metadata(&path)
+                    .and_then(|file| file.modified())
+                    .is_ok_and(|at| at != saved)
+            });
+
+            expect(&mut stored.charge_limit);
+            let saved = PreferencesStore::load(&files).unwrap().unwrap();
+            if saved.charge_limit != stored.charge_limit {
+                wrong.push((button, saved.charge_limit));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn inspect_refuses_a_row_whose_pid_was_reused() {
